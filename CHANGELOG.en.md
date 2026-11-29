@@ -4,7 +4,7 @@
 
 This changelog records user-visible changes; implementation details belong in Git history.
 
-## Unreleased
+## 5.7.1 - 2026-11-29
 
 - **Keepalive servers no longer let idle leases hold cards at 0% load.** Claiming a GPU stops ServerPilot's keepalive worker on that card; if the lease runs nothing, the host can be shut down for low utilization. On servers with idle keepalive enabled, cards with no observed compute process for 10 minutes (`keepalive_idle_reclaim_seconds`) are now reclaimed unconditionally — neither `gpu_status(task)` heartbeats nor repeating `gpu_apply` can extend them — and `gpu_apply` and the MCP rules state this limit upfront. Servers without keepalive keep the existing 30/60-minute windows and postponement behavior.
 - **Keepalive failures are now visible in the App.** Previously, when keepalive was enabled but the remote helper failed to start (for example, after its Python environment was removed), the overview tile and server table still read as idle ("空闲 / —"). The overview, server table row, and server details now call out "占卡异常" in red with the reason, and repeated identical reconcile failures are throttled in the daemon log instead of flooding it every collection cycle.
