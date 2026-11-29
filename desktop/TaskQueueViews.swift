@@ -160,7 +160,7 @@ struct LaneTimeline: View {
                         .frame(width: 26, height: 26)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(address)
-                            .font(Typography.label)
+                            .font(Typography.rowPrimary)
                             .foregroundStyle(DesignTokens.ink)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -219,9 +219,11 @@ struct LaneTimeline: View {
             job.waitingFor.isEmpty ? job.position.map { "排队 #\($0)" } : "等 \(job.waitingFor.joined(separator: "、"))"
         }
         return HStack(spacing: 6) {
+            // A name is a name whatever the task's state: the dashed bar and
+            // the note beside it say it is waiting.
             Text(block.title)
-                .font(Typography.identity)
-                .foregroundStyle(block.kind == .queued ? DesignTokens.mutedInk : DesignTokens.ink)
+                .font(Typography.rowPrimary)
+                .foregroundStyle(DesignTokens.ink)
                 .lineLimit(1)
                 .truncationMode(.middle)
             Text([queued, "\(block.rows.count) 卡"].compactMap { $0 }.joined(separator: " · "))
@@ -244,19 +246,42 @@ struct LaneTimeline: View {
         let done: Double? = block.kind == .running
             ? Double(min(max((x(for: now, width: width) - left) / length, 0), 1))
             : nil
-        HStack(spacing: 6) {
+        ZStack(alignment: .leading) {
             Bar(kind: block.kind, color: color, done: done, openEnded: block.end == nil || (block.end ?? windowEnd) > windowEnd)
                 .frame(width: length, height: Self.barHeight)
-            if let caption = caption(block, progress: progress), right + 60 < width {
-                Text(caption)
-                    .font(Typography.annotation)
-                    .monospacedDigit()
-                    .foregroundStyle(DesignTokens.mutedInk)
-                    .fixedSize()
+                .help(tooltip(block))
+                .offset(x: left)
+            if let caption = caption(block, progress: progress) {
+                // After the bar where the text fits, before it where it does
+                // not, and only in the tooltip when neither side has room:
+                // a caption never runs past the chart's edge.
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 0) {
+                        Color.clear.frame(width: left + length + 6)
+                        captionText(caption, block: block)
+                        Spacer(minLength: 0)
+                    }
+                    HStack(spacing: 0) {
+                        Spacer(minLength: 0)
+                        captionText(caption, block: block)
+                        Color.clear.frame(width: max(width - left, 0) + 6)
+                    }
+                    Color.clear.frame(width: 0)
+                }
+                .frame(width: width, height: Self.barHeight)
             }
         }
-        .offset(x: left)
-        .help(tooltip(block))
+        .frame(width: width, height: Self.barHeight, alignment: .leading)
+    }
+
+    private func captionText(_ caption: String, block: TaskLane.Block) -> some View {
+        Text(caption)
+            .font(Typography.annotation)
+            .monospacedDigit()
+            .foregroundStyle(DesignTokens.mutedInk)
+            .lineLimit(1)
+            .fixedSize()
+            .help(tooltip(block))
     }
 
     private func caption(_ block: TaskLane.Block, progress: Double?) -> String? {

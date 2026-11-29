@@ -48,7 +48,7 @@ struct ResourceUsageDashboard: View {
                 TimelineView(.periodic(from: .now, by: 30)) { context in
                     VStack(alignment: .leading, spacing: 18) {
                         Text(summaryLine)
-                            .font(Typography.body)
+                            .font(Typography.annotation)
                             .monospacedDigit()
                             .foregroundStyle(DesignTokens.mutedInk)
                         if !queuedJobs.isEmpty || !runningJobs.isEmpty {
@@ -156,8 +156,11 @@ private struct TaskCard: View {
                     VStack(alignment: .leading, spacing: 10) {
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                // A task's name reads the same here, in the
+                                // job rows and on the chart; 15 pt belongs to
+                                // section titles and this card's figures.
                                 Text(title)
-                                    .font(Typography.sectionTitle)
+                                    .font(Typography.rowPrimary)
                                     .foregroundStyle(DesignTokens.ink)
                                     .lineLimit(2)
                                     .help(title)
