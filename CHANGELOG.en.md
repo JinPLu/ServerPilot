@@ -4,7 +4,9 @@
 
 This changelog records user-visible changes; implementation details belong in Git history.
 
-## Unreleased
+## 6.0.0 - 2026-11-29
+
+**Upgrade notes:** This release adds the job queue: agents get a fourth tool, and `server_id` inside a group now changes what is assigned. After upgrading, restart each MCP client and run `serverpilot mcp policy --install` to refresh the global rule files; the database migrates itself when the daemon starts. From this release ServerPilot starts the commands handed to it through `gpu_queue`, and still touches no other process.
 
 - **A task can name the one server in a group it must run on.** Naming a grouped server with `server_id` used to be ignored and another member was chosen, so a task whose data or container lived on one machine kept getting the wrong one; an agent gave each back and asked again, one task 80 times over 25 hours. `server_id` now limits the claim to that server (its group is implied when none is named), answers "no capacity" with an estimate while it has no free cards, and makes a queued job wait for it; a server outside the named group is refused with the reason.
 - **SSH failures say why.** A server that dropped the connection used to be recorded as a bare "255", hiding whether it was authentication, a changed host key or a dead service; one extra connection now brings back SSH's own message, shown in the App.
