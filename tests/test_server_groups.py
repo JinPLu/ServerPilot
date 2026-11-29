@@ -390,29 +390,41 @@ def test_group_selection_required_and_does_not_create_request(tmp_path: Path) ->
         assert session.scalars(select(IdempotencyRecord)).all() == []
 
 
-def test_grouped_direct_pin_cannot_bypass_group_selection(tmp_path: Path) -> None:
+def test_a_named_server_narrows_its_group_to_that_machine(tmp_path: Path) -> None:
+    """A task whose data lives on one machine must get that machine or wait.
+
+    2026-11-29: grouped pins used to be ignored, and an agent that needed one
+    host was handed its sibling eighty times over twenty-five hours.
+    """
+
     service, admin = grouped_service(tmp_path)
     service.ingest_observation(observation(endpoint_id="small-a", count=8))
     service.ingest_observation(observation(endpoint_id="small-b", count=2))
-    with pytest.raises(BrokerError) as error:
+    alone = service.create_request(
+        admin, claim(task_ref="pin-alone", same_host=True, endpoint_ids=["small-b"]), idempotency_key="pin-alone",
+    )
+    assert alone["lease"]["resources"][0]["endpoint"]["id"] == "small-b"
+    with_group = service.create_request(
+        admin,
+        claim(task_ref="pin-group", same_host=True, server_group_ids=["group-small"], endpoint_ids=["small-b"], gpu_count=1),
+        idempotency_key="pin-group",
+    )
+    assert with_group["lease"]["resources"][0]["endpoint"]["id"] == "small-b"
+    # small-b is now full: the pin waits rather than taking small-a.
+    with pytest.raises(BrokerError) as busy:
         service.create_request(
             admin,
-            claim(task_ref="pin-grouped", same_host=True, endpoint_ids=["small-a"]),
-            idempotency_key="pin-grouped",
+            claim(task_ref="pin-full", same_host=True, server_group_ids=["group-small"], endpoint_ids=["small-b"], gpu_count=1),
+            idempotency_key="pin-full",
         )
-    assert error.value.code == "group_selection_required"
-    claimed = service.create_request(
-        admin,
-        claim(
-            task_ref="pin-ignored",
-            same_host=True,
-            server_group_ids=["group-small"],
-            endpoint_ids=["small-a"],
-            gpu_count=1,
-        ),
-        idempotency_key="pin-ignored",
-    )
-    assert claimed["lease"]["resources"][0]["endpoint"]["id"] == "small-b"
+    assert busy.value.code == "no_capacity"
+    with pytest.raises(BrokerError) as elsewhere:
+        service.create_request(
+            admin,
+            claim(task_ref="pin-wrong-group", same_host=True, server_group_ids=["group-large"], endpoint_ids=["small-a"]),
+            idempotency_key="pin-wrong-group",
+        )
+    assert elsewhere.value.code == "server_not_in_group"
 
 
 def test_no_cross_group_allocation_and_within_group_best_fit(tmp_path: Path) -> None:
@@ -968,7 +980,7 @@ def test_grouped_multi_host_request_does_not_mix_groups(tmp_path: Path) -> None:
     assert hosts == {"small-a", "small-b"}
 
 
-def test_routine_exact_grouped_pin_requires_group(build_app) -> None:
+def test_routine_exact_grouped_pin_implies_its_group(build_app) -> None:
     app = build_app("routine-exact", inventory_config=grouped_inventory())
     service = app.state.service
     service.ingest_observation(observation(endpoint_id="small-a", count=2))
@@ -991,10 +1003,9 @@ def test_routine_exact_grouped_pin_requires_group(build_app) -> None:
         },
         headers={"X-ServerPilot-Actor": "test-agent", "Idempotency-Key": "routine-exact"},
     )
-    assert refused.status_code == 409, refused.text
-    assert refused.json()["error"]["code"] == "group_selection_required"
-    assert service.list_leases(actor)["data"] == []
-    _no_idempotency(service)
+    # Naming the server is a choice of machine and of its group with it.
+    assert refused.status_code == 200, refused.text
+    assert [lease["gpu_ids"] for lease in service.list_leases(actor)["data"]] == [[gpu_id]]
 
 
 def test_ungrouped_create_requires_workspace_and_typed_path_is_override(build_app) -> None:

@@ -573,7 +573,7 @@ class JobSpec(StrictModel):
         description="How long it runs; without it the job never fills a gap ahead of others",
     )
     server_group_id: str | None = Field(default=None, description="A group from gpu_status(); required when servers are grouped")
-    server_id: str | None = Field(default=None, description="One ungrouped server, only when it must run there")
+    server_id: str | None = Field(default=None, description="One server, only when it must run there (its data or container lives there)")
     cwd: str | None = Field(
         default=None, min_length=1, max_length=4096,
         description="Working directory; the server's own when absent. Logs go to serverpilot-logs/ in it",

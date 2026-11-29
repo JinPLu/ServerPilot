@@ -178,3 +178,38 @@ def test_raw_ssh_adapter_times_out_and_reaps_a_hung_connected_probe(
 
     assert process is not None
     assert process.killed is True
+
+
+def test_a_silent_ssh_failure_is_explained_by_one_talkative_reconnect(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """ssh at LogLevel=ERROR exits 255 with nothing to say when the server drops the line."""
+
+    from serverpilot import collector
+    from serverpilot.adapters import RawSSHResult
+
+    seen: list[tuple[Any, ...]] = []
+
+    class Talkative:
+        returncode = 255
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return b"", b"** WARNING: connection is not using a post-quantum key exchange algorithm.\nConnection closed by 192.0.2.7 port 10022\n"
+
+    async def fake_create_subprocess_exec(*command: Any, **_kwargs: Any) -> Talkative:
+        seen.append(command)
+        return Talkative()
+
+    async def silent_probe(*_args: Any, **_kwargs: Any) -> RawSSHResult:
+        return RawSSHResult(returncode=255, stdout="", stderr="")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
+    monkeypatch.setattr(collector.RAW_SSH_OBSERVATION_ADAPTER, "run_probe", silent_probe)
+    endpoint = EndpointConfig(
+        id="endpoint-a", host="gpu.example.test", port=2202, ssh_user="gpu", workspace_path="/srv/a",
+    )
+    with pytest.raises(collector.ProbeFailed, match="Connection closed by 192.0.2.7 port 10022"):
+        asyncio.run(collector.default_runner(endpoint, "endpoint-telemetry", control_dir=tmp_path))
+    (argv,) = seen
+    assert "LogLevel=INFO" in argv and "ControlMaster=no" in argv and "ControlPath=none" in argv
+    assert argv[-1] == "true"

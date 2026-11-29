@@ -7724,11 +7724,14 @@ class BrokerService:
             if endpoint.observation_profile != "linux":
                 excluded["provider_managed"] += 1
                 continue
-            if selected_group_ids:
-                if endpoint.server_group_id not in selected_group_ids:
-                    excluded["server_group"] += 1
-                    continue
-            elif constraints.endpoint_ids and endpoint.id not in constraints.endpoint_ids:
+            if selected_group_ids and endpoint.server_group_id not in selected_group_ids:
+                excluded["server_group"] += 1
+                continue
+            # A named server narrows its group to that one machine: its data or
+            # its container may live only there, so another member is no
+            # substitute (2026-11-29: an agent spent 25 hours being handed a
+            # sibling it could not use).
+            if constraints.endpoint_ids and endpoint.id not in constraints.endpoint_ids:
                 excluded["endpoint_allowlist"] += 1
                 continue
             if endpoint.id in constraints.deny_endpoint_ids:
@@ -8039,10 +8042,10 @@ class BrokerService:
         )):
             return
         endpoints = session.scalars(select(Endpoint).order_by(Endpoint.id)).all()
-        if constraints.server_group_ids:
-            reach = [item for item in endpoints if item.server_group_id in constraints.server_group_ids]
-        elif constraints.endpoint_ids:
+        if constraints.endpoint_ids:
             reach = [item for item in endpoints if item.id in constraints.endpoint_ids]
+        elif constraints.server_group_ids:
+            reach = [item for item in endpoints if item.server_group_id in constraints.server_group_ids]
         else:
             reach = list(endpoints)
         reach = [item for item in reach if item.id not in constraints.deny_endpoint_ids]
@@ -8231,24 +8234,28 @@ class BrokerService:
     ) -> None:
         if constraints.gpu_count <= 0:
             return
+        pinned = [session.get(Endpoint, endpoint_id) for endpoint_id in constraints.endpoint_ids]
         if constraints.server_group_ids:
+            # A named server must belong to the group named with it; naming a
+            # server in another group is a mistake, not a narrower choice.
+            outside = [
+                endpoint.id for endpoint in pinned
+                if endpoint is not None and endpoint.server_group_id not in constraints.server_group_ids
+            ]
+            if outside:
+                raise BrokerError(
+                    "server_not_in_group",
+                    f"{', '.join(outside)} is not in {', '.join(constraints.server_group_ids)}",
+                    status_code=409,
+                    details={"server_ids": outside, "server_group_ids": list(constraints.server_group_ids)},
+                )
+            return
+        # A named server is a choice of machine, and of its group with it.
+        if pinned:
             return
         groups = self._server_groups_by_id(session)
         if not groups:
             return
-        pinned_ids = list(constraints.endpoint_ids)
-        if pinned_ids:
-            from serverpilot.plugins import is_plugin_profile
-
-            grouped_pins: list[str] = []
-            for endpoint_id in pinned_ids:
-                endpoint = session.get(Endpoint, endpoint_id)
-                if is_plugin_profile(endpoint.observation_profile):
-                    continue
-                if endpoint.server_group_id is not None:
-                    grouped_pins.append(endpoint.id)
-            if not grouped_pins:
-                return
         raise BrokerError(
             "group_selection_required",
             "select a server_group_id before claiming GPUs",

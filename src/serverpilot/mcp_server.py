@@ -870,7 +870,7 @@ DOCUMENTED_REFUSALS = frozenset({
     "conflict_observation_incomplete", "lease_has_no_resources", "lease_endpoint_mismatch",
     # The job queue.
     "task_is_job", "duplicate_task", "invalid_gpu_range", "no_direct_server", "job_not_found", "job_forbidden",
-    "unknown_dependency",
+    "unknown_dependency", "server_not_in_group",
 })
 RETRYABLE_REFUSALS = frozenset({
     "no_capacity", "allocation_unconfirmed", "keepalive_helper_unreachable",
@@ -1147,7 +1147,7 @@ async def gpu_apply(
     task: Annotated[str, Field(min_length=1, max_length=255, description="What this work is, stable across restarts")],
     gpu_count: Annotated[int, Field(ge=1, le=1024, description=ROUTINE_GPU_COUNT_DESCRIPTION)] = 1,
     server_group_id: Annotated[str | None, Field(description="A group from gpu_status(); required when its servers are grouped")] = None,
-    server_id: Annotated[str | None, Field(description="One ungrouped server, only when the work must run there")] = None,
+    server_id: Annotated[str | None, Field(description="One server, only when the work must run there (its data or container lives there); narrows a group to it")] = None,
     duration_seconds: Annotated[int | None, Field(ge=60, le=2592000, description="Required on clusters, whose jobs end at this limit")] = None,
     change: Annotated[bool, Field(description="The count differs from what this task holds, on purpose")] = False,
     take_over: Annotated[bool, Field(description="Take this task from a session that is gone")] = False,

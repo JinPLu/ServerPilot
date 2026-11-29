@@ -319,6 +319,50 @@ async def run_sealed_ssh(
     )
 
 
+#: How long one extra connection may take to say why a probe failed silently.
+SILENT_FAILURE_DIAGNOSIS_SECONDS = 15.0
+
+
+async def explain_silent_ssh_failure(endpoint: EndpointConfig, *, control_dir: Path) -> str | None:
+    """Why ssh exited 255 without a word, from one fresh connection allowed to talk.
+
+    The sealed options carry ``LogLevel=ERROR`` so a login banner cannot crowd a
+    probe's bounded output. OpenSSH reports a server that drops the connection
+    ("Connection closed by ...") at INFO, though, so a dead sshd behind a live
+    port forward read as a bare 255 for days. One connection outside the shared
+    master, at INFO, running ``true``, says what happened; only its last line
+    is kept.
+    """
+
+    replaced = {"LogLevel=ERROR": "LogLevel=INFO", "ControlMaster=auto": "ControlMaster=no"}
+    argv = [
+        "ControlPath=none" if item.startswith("ControlPath=") else replaced.get(item, item)
+        for item in endpoint_ssh_argv(endpoint, control_dir=control_dir, remote_command="true")
+    ]
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except OSError:
+        return None
+    try:
+        _stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=SILENT_FAILURE_DIAGNOSIS_SECONDS)
+    except TimeoutError:
+        with contextlib.suppress(ProcessLookupError):
+            process.kill()
+        await process.wait()
+        return None
+    lines = [
+        line.strip() for line in (stderr or b"").decode("utf-8", "replace").splitlines()
+        # OpenSSH's own advisories are not the reason a connection failed.
+        if line.strip() and not line.lstrip().startswith("**")
+    ]
+    return lines[-1][:300] if lines else None
+
+
 class RawSSHObservationAdapter:
     id: AdapterId = "raw-ssh"
 

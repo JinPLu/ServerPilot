@@ -30,6 +30,7 @@ from serverpilot.adapters import (
     RAW_SSH_COMBINED_QUERY,
     RAW_SSH_OBSERVATION_ADAPTER,
     RawSSHProbe,
+    explain_silent_ssh_failure,
 )
 from serverpilot.collector_protocol import (
     SERVER_SCRIPT_SCHEMA_VERSION,
@@ -699,6 +700,12 @@ async def default_runner(
         raise CollectionError(f"SSH probe output exceeded bounded limits for {endpoint.id}")
     if result.returncode != 0:
         detail = result.stderr.strip().replace("\n", " ")[:500]
+        if not detail and result.returncode == 255:
+            said = await explain_silent_ssh_failure(endpoint, control_dir=control_dir)
+            detail = (
+                f"ssh exited 255 without a message; a fresh connection said: {said}"
+                if said else "ssh exited 255 without a message, and a fresh connection said nothing either"
+            )
         raise ProbeFailed(
             f"SSH probe failed for {endpoint.id}: {detail or result.returncode}",
             returncode=result.returncode,

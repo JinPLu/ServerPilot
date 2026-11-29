@@ -70,6 +70,25 @@ logger = logging.getLogger(__name__)
 COLLECTOR_SUPERVISOR_INTERVAL_SECONDS = 10
 #: How often the job queue looks at what ended and what can start.
 JOB_DISPATCH_INTERVAL_SECONDS = 10
+#: A server failing this long is probed every LONG_FAILURE_PROBE_SECONDS.
+LONG_FAILURE_SECONDS = 30 * 60
+LONG_FAILURE_PROBE_SECONDS = 5 * 60
+
+
+def probe_delay(interval: float, failing_for: float | None) -> float:
+    """Seconds until an endpoint's next probe.
+
+    A server that has failed every probe for half an hour is usually a
+    container whose port moved or a host that is off; asking every few seconds
+    found nothing new and wrote tens of thousands of log lines a day. It is
+    asked every five minutes instead, and a person can still collect it at
+    once from the App; the first success restores the normal interval.
+    """
+
+    if failing_for is not None and failing_for >= LONG_FAILURE_SECONDS:
+        return max(interval, LONG_FAILURE_PROBE_SECONDS)
+    return interval * random.uniform(0.9, 1.1)
+
 #: Claims that may succeed on a later pass; anything else fails the job.
 RETRYABLE_JOB_CLAIM_CODES = frozenset({"no_capacity", "keepalive_helper_unreachable", "allocation_unconfirmed"})
 
@@ -1113,9 +1132,12 @@ def create_app(
             int.from_bytes(hashlib.sha256(endpoint.id.encode()).digest()[:4], "big") % 1000
         ) / 1000
         await asyncio.sleep(phase)
+        failing_since: float | None = None
         while True:
             result = await shared_collector.observe_and_ingest(service, endpoint)
-            if isinstance(result, dict) and "error" not in result:
+            failed = not isinstance(result, dict) or "error" in result
+            failing_since = (failing_since or time.monotonic()) if failed else None
+            if not failed:
                 # A reconcile outlives the probe that noticed it needed doing.
                 # Awaited inline, a shutdown that cancels this probe loop would
                 # cancel a helper start already in flight, leaving a worker
@@ -1128,14 +1150,17 @@ def create_app(
                 keepalive_reconcile_tasks.add(task)
                 task.add_done_callback(keepalive_reconcile_tasks.discard)
             interval = service.collector_interval_seconds()
-            await asyncio.sleep(interval * random.uniform(0.9, 1.1))
+            await asyncio.sleep(probe_delay(
+                interval, None if failing_since is None else time.monotonic() - failing_since,
+            ))
 
     async def collector_supervisor() -> None:
         """Keep one probe task alive per endpoint, and prune the retired ones.
 
-        A failing endpoint is not backed off. Back-off existed to keep a shared
-        cycle short, and there is no shared cycle now; a dead host's own task
-        simply cannot re-probe faster than its connect budget allows.
+        Each endpoint's own task paces itself (``probe_delay``): a briefly
+        failing host is retried at the normal interval, since there is no shared
+        cycle for it to hold up, and only one failing for half an hour is asked
+        less often.
         """
 
         tasks: dict[str, asyncio.Task[None]] = {}

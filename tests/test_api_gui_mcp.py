@@ -1152,3 +1152,11 @@ def test_a_process_the_collector_could_not_name_is_looked_for_by_its_cards(build
     assert plan.unseen == [(3_467_697, "[Not Found]")]
     assert [(card.index, card.uuid) for card in plan.cards] == [(gpu["gpu_index"], gpu["gpu_uuid"])]
     assert 0 <= plan.task_age_seconds < 60
+
+
+def test_a_server_failing_for_half_an_hour_is_probed_every_five_minutes() -> None:
+    from serverpilot.api import LONG_FAILURE_PROBE_SECONDS, LONG_FAILURE_SECONDS, probe_delay
+
+    assert 9 <= probe_delay(10, None) <= 11
+    assert 9 <= probe_delay(10, LONG_FAILURE_SECONDS - 1) <= 11
+    assert probe_delay(10, LONG_FAILURE_SECONDS) == LONG_FAILURE_PROBE_SECONDS

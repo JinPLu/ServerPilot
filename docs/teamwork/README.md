@@ -8,6 +8,7 @@
 
 ## Project current state
 
+- **未发布（11 月 29 日，派发排查）**：用户反映 Agent“老是起不动任务”。查明主因是分组内 `server_id` 被忽略，数据只在某台机器上的任务反复拿到同组别的机器（一个任务空转 25 小时、80 次）；用户选“允许指定”，并要求记下 SSH 报错原文、长期失败的服务器降频探测，均已实现。证据与未验证项见[状态文档](../IMPLEMENTATION_STATUS_zh.md)同日条目。
 - **未发布（11 月 29 日）**：任务排队（MCP `gpu_queue`，ServerPilot 在直连服务器上启动、看守、归还）、按服务器排线路（单卡作业铺满空卡、卡数范围、保守补空隙）、任务页甘特图，均已实现并通过测试，未提交；方向由用户选定并推翻“不排队”。第二轮按推荐补上作业依赖 `after`、项目轮流、`gpu_apply` 不占排队预留、登录 shell、重试、启动中途重启接回、有作业时阻止 Mac 空闲睡眠。远端命令尚未在真实服务器上执行。见[计划](plans/task-queue-and-lanes.md)。
 - **5.7.1（11 月 29 日）**：占卡服务器空卡回收、异常可见性与轻量跨用户部署加固——对开启 `idle_keepalive` 的服务器，无计算进程的卡连续空闲 10 分钟（`keepalive_idle_reclaim_seconds`）即强制回收，`gpu_status(task)` 心跳与重复 `gpu_apply` 不可续留空卡，`gpu_apply` 与 Agent 契约同步说明；App 总览、服务器列表行与详情页显式标红「占卡异常」并修复 `coverageSummary` 漏报异常的缺陷，后台重复 keepalive 失败日志改为节流单行告警；新增 `serverpilot keepalive install` / `wrapper`（~80 KB 轻量包、零硬编码路径、已删环境按驱动 CUDA 版本自愈探测）。见[空闲回收记录](records/idle-lease-reclaim.md)与[状态文档](../IMPLEMENTATION_STATUS_zh.md)顶部条目。
 - **5.7.0（11 月 21 日）**：占卡加入 CPU 目标（默认 0%，口径同服务器表“CPU 负载”，与内存同一套按卡分摊、按余量步进的算法，烧 CPU 用释放 GIL 的哈希线程），并修掉补内存时持有 GIL、启动后约 1 分钟 GPU 利用率接近 0 的问题。原话与取舍见[记录](records/keepalive-target-utilization.md)。同版带上 11 月 19 日的改动：按用户要求删除“提醒”（App 页面、总览卡、菜单栏数字、系统通知、`alerts` 表与接口全部去掉），并改写 Agent 规则为用卡前再申请、不跑就归还，见[状态文档](../IMPLEMENTATION_STATUS_zh.md)同日条目。
