@@ -40,6 +40,7 @@ from serverpilot.daemon import (
 )
 from serverpilot.database import Database
 from serverpilot.importer import import_servers_files, write_inventory
+from serverpilot.keepalive_install import install_keepalive_helper, render_keepalive_wrapper
 from serverpilot.logging_setup import configure_logging
 from serverpilot.mcp_entry import (
     CLAUDE_ALLOW_RULE,
@@ -92,7 +93,7 @@ app.add_typer(lease_app, name="lease")
 plugin_app = typer.Typer(no_args_is_help=True, help="Discover and install local server plugins.")
 keepalive_app = typer.Typer(
     no_args_is_help=True,
-    help="Inspect or stop remote keepalive workers without the control plane.",
+    help="Install, inspect, or stop remote keepalive helpers.",
 )
 mcp_app = typer.Typer(
     no_args_is_help=True,
@@ -695,6 +696,56 @@ def _keepalive_target(endpoint_id: str) -> tuple[Any, Any, list[str]]:
         typer.echo(f"endpoint {endpoint_id} reported no GPUs", err=True)
         raise typer.Exit(code=1)
     return endpoint, adapter, gpu_uuids
+
+
+@keepalive_app.command("wrapper")
+def keepalive_wrapper() -> None:
+    """Print the portable, path-independent serverpilot-keepalive wrapper script."""
+
+    typer.echo(render_keepalive_wrapper(), nl=False)
+
+
+@keepalive_app.command("install")
+def keepalive_install(
+    endpoint: Annotated[str, typer.Option("--endpoint", help="Registered endpoint id to deploy to.")],
+    python: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--python",
+            help="Preferred remote Python path(s) with CUDA PyTorch; repeat for fallback order.",
+        ),
+    ] = None,
+    url: Annotated[str | None, typer.Option("--url")] = None,
+    actor: Annotated[str | None, typer.Option("--actor")] = None,
+) -> None:
+    """Deploy the portable keepalive helper (~75 KB) into one endpoint's workspace and verify it."""
+
+    from serverpilot.adapters import AdapterCommandError
+    from serverpilot.config import EndpointConfig
+
+    client = _client(url, actor)
+    endpoints_payload = _call(lambda: client.get("/api/v2/endpoints"))
+    items = endpoints_payload.get("data", []) if isinstance(endpoints_payload, dict) else []
+    record = next((item for item in items if isinstance(item, dict) and item.get("id") == endpoint), None)
+    if record is None:
+        typer.echo(f"endpoint not found: {endpoint}", err=True)
+        raise typer.Exit(code=1)
+    if not record.get("workspace_path"):
+        typer.echo(f"endpoint {endpoint} has no workspace_path configured", err=True)
+        raise typer.Exit(code=1)
+    target = EndpointConfig(
+        id=str(record["id"]),
+        host=str(record["host"]),
+        port=int(record["port"]),
+        ssh_user=str(record["ssh_user"]),
+        workspace_path=str(record["workspace_path"]),
+    )
+    try:
+        result = asyncio.run(install_keepalive_helper(target, python_paths=python or ()))
+    except (AdapterCommandError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+    _print({"data": result}, as_json=True)
 
 
 @keepalive_app.command("inspect")

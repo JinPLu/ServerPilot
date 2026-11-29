@@ -85,9 +85,15 @@ ssh user@host nvidia-smi -L
 
 ## 5. 单独部署占卡 helper
 
-占卡不走 PATH。adapter 只执行工作目录里的固定入口 `${workspace_path}/serverpilot-keepalive`（也就是 `./serverpilot-keepalive`）。仓库没有把 helper 自动分发到远端的命令。
+占卡不走 PATH。adapter 只执行工作目录里的固定入口 `${workspace_path}/serverpilot-keepalive`（也就是 `./serverpilot-keepalive`）。
 
-在每台要开占卡的服务器上，把与控制面同版本的 helper 放到该机生效工作目录下，并确认：
+在每台要开占卡的服务器上，可直接用内置命令按该服务器/分组自己的 `workspace_path` 分发约 80 KB 的轻量 helper 与零硬编码路径包装脚本（支持重复 `--python` 指定优先与备选解释器，缺省或失效时自动探测兼容宿主驱动 CUDA 版本的 PyTorch，不复制虚拟环境）：
+
+```bash
+serverpilot keepalive install --endpoint <endpoint_id> [--python /path/to/python]
+```
+
+如需离线/手工放置包装脚本，可用 `serverpilot keepalive wrapper` 输出通用脚本。部署完成后也可单独核对：
 
 ```bash
 ssh user@host 'cd -- <workspace_path> && ./serverpilot-keepalive --protocol-info'

@@ -204,6 +204,8 @@ GPU 计算只用单个 PyTorch CPU 线程，等待时用阻塞事件而不空转
 
 | 命令 | 作用 |
 | --- | --- |
+| `serverpilot keepalive install --endpoint <id> [--python <path>]` | 将约 80 KB 的同版本 helper 与零硬编码路径包装脚本部署到该服务器的工作目录并校验 `--protocol-info` 与驱动 CUDA 兼容的 PyTorch |
+| `serverpilot keepalive wrapper` | 打印零硬编码路径的通用 `serverpilot-keepalive` 包装脚本 |
 | `serverpilot keepalive inspect --endpoint <id>` | 只读，经固定 `--inspect --schema-version 3` 报告远端仍在跑的 worker 及其 PID |
 | `serverpilot keepalive stop --endpoint <id>` | 对该 endpoint 当前观测到的全部 GPU 执行固定停止命令 |
 | `serverpilot daemon reclaim` | 端口被非 launchd 托管的 ServerPilot 占住时停止它并交还给 LaunchAgent |

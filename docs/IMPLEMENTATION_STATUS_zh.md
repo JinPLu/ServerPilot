@@ -14,9 +14,10 @@
 - REST / MCP 与契约：`POST /api/v2/leases` 与 `gpu_apply` 对落到占卡服务器的租约返回 `idle_reclaim_seconds` 并在 `next` 明确告知 10 分钟硬回收、心跳不续留空卡；`agent_contract.py` 同步写明该规则（预算由 3000 调至 3200，现 3159 字符），重新渲染三份生成物。
 - 日志节流：`api.py` 的 `reconcile_collected` 对已知 `BrokerError` 改记单行告警（保留底层远端原因，不对外泄露），相同错误每 5 分钟最多记一次，恢复后清零。
 - App 显式告警：`EndpointKeepaliveSummary` 新增 `hasError` 并修复 `coverageSummary` 在 `errorGPUCount > 0` 时被覆写为「等待空闲 GPU」的缺陷；`ServerStatus`、`ServerActivity`、服务器列表行与服务器详情顶部红条直接暴露「占卡异常」及原因。
+- 跨用户轻量占卡部署：新增 `keepalive_install.py` 与 CLI `serverpilot keepalive install --endpoint <id> [--python <path>]` / `serverpilot keepalive wrapper`，仅在各服务器/分组 `workspace_path/.serverpilot/keepalive/` 落盘约 80 KB 源码与零硬编码路径包装脚本（不复制虚拟环境），支持 `.serverpilot/keepalive/python` 多候选顺次检查、独立 `venv` 优先以及已删环境后按宿主驱动 CUDA 版本自愈探测可用 PyTorch；安装阶段以 `CUDA_VISIBLE_DEVICES=""` 纯 CPU 校验 `--protocol-info` 与驱动 CUDA 兼容的 PyTorch。
 
-验证：Python 全量 866 项通过（其中 2 项在清除 shell 代理并同步本地 `.venv` 5.7.0 元数据后复跑全绿；新增 6 项端到端/MCP 用例覆盖占卡服心跳不续命空卡、半空 `keep_idle` 禁用与 `windows_left=0`、短于 10 分钟的回收窗口、运行中与过期遥测 fail-closed、跨机混合租约仅对占卡服严控、以及 `gpu_apply` 返回 `idle_reclaim_seconds` 与 `next` 提示）；`uv run ruff check .`、`serverpilot mcp policy --check`、`git diff --check` 全绿；Swift `ServerPilotCore` 98 项通过（新增 `EndpointKeepaliveSummary.hasError` 与 `coverageSummary` 异常展示断言）；`zsh desktop/update-macos-app.sh` 与 `zsh desktop/verify-macos-app.sh` 通过（本机正式后端与根目录 `ServerPilot.app` 已切换至新构建并验证通过），各本机客户端全局规则块已同步刷新。
-未验证：未连接真实 GPU。
+验证：Python 相关测试 222 项（含新增 `test_keepalive_install.py` 7 项：POSIX 语法、零硬编码路径、已删环境回退、按驱动 CUDA 版本过滤 `cu130` 并自愈探测、独立 `venv` 优先、SSH 部署与 CLI `wrapper`）及此前全量 866 项均通过；`uv run ruff check .`、`serverpilot mcp policy --check`、`git diff --check` 全绿；Swift `ServerPilotCore` 98 项通过；`zsh desktop/update-macos-app.sh` 与 `zsh desktop/verify-macos-app.sh` 通过（本机正式后端、根目录 `ServerPilot.app` 与各客户端全局规则已全部同步）；已在两台百舸远端主机通过 `serverpilot keepalive install` 无 GPU 占用地部署并验通 `--protocol-info`（5.7.0 全部 4 项可调控目标能力）与匹配驱动 CUDA 的 PyTorch 导入。
+未验证：未在真实空闲 GPU 上实际拉起新部署的 5.7.0 worker（当前两台远端主机 GPU 均被运行中任务占满，待有卡空闲后由控制面自动拉起）。
 
 ## 占卡加入 CPU 目标；补内存不再卡住 GPU（2026-11-21，5.7.0）
 
