@@ -12,6 +12,7 @@ from serverpilot import mcp_server
 from serverpilot.agent_contract import AGENT_TOOLS, CARD_STATUS_BY_STATE, render_mcp_instructions
 from serverpilot.client import BrokerClientError
 from serverpilot.models import GPUDevice, Lease, LeaseResource
+from serverpilot.schemas import JobSpec
 from serverpilot.timeutil import utcnow
 from tests.helpers import observation, process_for_gpu, tools
 
@@ -59,6 +60,20 @@ def test_a_server_with_two_models_says_which_selector_is_which(mcp_agent) -> Non
         {"name": "Other GPU", "vram_mib": 24_576, "count": 1},
         {"name": "Test GPU", "vram_mib": 100_000, "count": 2},
     ]
+
+
+def test_a_queue_is_one_call_and_each_job_is_read_and_cancelled_by_its_task(mcp_agent) -> None:  # type: ignore[no-untyped-def]
+    fleet(mcp_agent, ("endpoint-a",), 2)
+    queued = tools.gpu_queue(jobs=[
+        JobSpec(task=f"lr-{index}", command="python train.py", duration_seconds=3600) for index in range(3)
+    ])
+    assert queued["ok"], queued
+    assert [job["state"] for job in queued["jobs"]] == ["queued"] * 3
+    assert [job["task"] for job in tools.gpu_status()["jobs"]["active"]] == ["lr-0", "lr-1", "lr-2"]
+    assert tools.gpu_status(task="lr-1")["job"]["position"] == 2
+    assert tools.gpu_release(task="lr-2")["job"]["state"] == "cancelled"
+    refused = tools.gpu_apply(task="lr-0")["error"]
+    assert refused["code"] == "task_is_job" and refused["next"]["tool"] == "gpu_status"
 
 
 def test_a_direct_lease_can_be_recovered_after_context_loss(mcp_agent) -> None:  # type: ignore[no-untyped-def]

@@ -662,3 +662,78 @@ class NodeObservationState(Base):
     last_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     error_code: Mapped[str | None] = mapped_column(String(64))
     message: Mapped[str | None] = mapped_column(String(500))
+
+
+#: Where a queued job is in its life. ``starting`` holds cards while its
+#: command is being launched; ``stopping`` is a cancel the server has not yet
+#: confirmed; ``skipped`` never ran because a job it waited for did not
+#: succeed. The last five are final.
+JOB_STATES = ("queued", "starting", "running", "stopping", "succeeded", "failed", "cancelled", "lost", "skipped")
+ACTIVE_JOB_STATES = ("queued", "starting", "running", "stopping")
+
+
+class Job(Base):
+    """A command handed to ServerPilot to run, unattended, when its cards are free.
+
+    While it runs it holds an ordinary workload lease whose owner is the job
+    (``job:<id>``), so admission, keepalive yielding and the audit trail are
+    the lease's; only starting the command, watching it and returning the
+    cards when it exits are the job's.
+    """
+
+    __tablename__ = "jobs"
+    __table_args__ = (
+        Index("ix_job_state_sequence", "state", "sequence"),
+        Index(
+            "uq_active_job_task",
+            "project_id",
+            "task_ref",
+            unique=True,
+            sqlite_where=text("ended_at IS NULL"),
+        ),
+        CheckConstraint(
+            "state IN ('queued', 'starting', 'running', 'stopping', 'succeeded', 'failed', 'cancelled', 'lost', 'skipped')",
+            name="ck_job_state",
+        ),
+        CheckConstraint("gpu_min >= 1 AND gpu_max >= gpu_min", name="ck_job_gpus"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    #: Queue order: lower goes first.
+    sequence: Mapped[int] = mapped_column(Integer, nullable=False, unique=True)
+    #: The jobs handed over in one call, which the App shows as one batch.
+    batch_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    actor_id: Mapped[str] = mapped_column(ForeignKey("actors.id"), nullable=False)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), nullable=False, index=True)
+    task_ref: Mapped[str] = mapped_column(String(255), nullable=False)
+    command: Mapped[str] = mapped_column(Text, nullable=False)
+    #: Where the command runs; null means the server's working directory.
+    cwd: Mapped[str | None] = mapped_column(Text)
+    gpu_min: Mapped[int] = mapped_column(Integer, nullable=False)
+    gpu_max: Mapped[int] = mapped_column(Integer, nullable=False)
+    server_group_id: Mapped[str | None] = mapped_column(String(128))
+    #: A server the job was pinned to, as gpu_apply's server_id.
+    pinned_endpoint_id: Mapped[str | None] = mapped_column(String(128))
+    #: How long the job says it runs. Null holds its cards with no end.
+    duration_seconds: Mapped[int | None] = mapped_column(Integer)
+    #: Ids of the jobs that must succeed before this one starts, as JSON.
+    after_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    #: How many times a failed run is queued again.
+    retries: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    #: Runs that have ended so far; a retry is attempt ``attempts + 1``.
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    state: Mapped[str] = mapped_column(String(16), nullable=False, default="queued")
+    submitted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    lease_id: Mapped[str | None] = mapped_column(ForeignKey("leases.id", ondelete="SET NULL"))
+    endpoint_id: Mapped[str | None] = mapped_column(String(128))
+    gpu_count: Mapped[int | None] = mapped_column(Integer)
+    #: The launched process: its PID is also its process group.
+    pid: Mapped[int | None] = mapped_column(Integer)
+    boot_id: Mapped[str | None] = mapped_column(String(64))
+    start_ticks: Mapped[int | None] = mapped_column(BigInteger)
+    log_path: Mapped[str | None] = mapped_column(Text)
+    exit_code: Mapped[int | None] = mapped_column(Integer)
+    #: Why it ended, in the words the App shows.
+    end_reason: Mapped[str | None] = mapped_column(String(500))

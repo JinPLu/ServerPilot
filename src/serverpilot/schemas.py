@@ -556,6 +556,45 @@ class ApplyBody(StrictModel):
     take_over: bool = False
 
 
+class JobSpec(StrictModel):
+    """One command for the queue: run it, unattended, when its cards are free."""
+
+    task: str = Field(min_length=1, max_length=255, description="What this run is, unique among your live tasks")
+    command: str = Field(
+        min_length=1, max_length=20_000,
+        description="Shell command run with bash in cwd; CUDA_VISIBLE_DEVICES and SERVERPILOT_GPU_COUNT are set",
+    )
+    gpu_count: int = Field(default=1, ge=1, le=1024, description="Cards it needs; with max_gpus, the fewest it runs on")
+    max_gpus: int | None = Field(
+        default=None, ge=1, le=1024, description="Take up to this many free cards on one server",
+    )
+    duration_seconds: int | None = Field(
+        default=None, ge=60, le=60 * 60 * 24 * 30,
+        description="How long it runs; without it the job never fills a gap ahead of others",
+    )
+    server_group_id: str | None = Field(default=None, description="A group from gpu_status(); required when servers are grouped")
+    server_id: str | None = Field(default=None, description="One ungrouped server, only when it must run there")
+    cwd: str | None = Field(
+        default=None, min_length=1, max_length=4096,
+        description="Working directory; the server's own when absent. Logs go to serverpilot-logs/ in it",
+    )
+    after: list[str] = Field(
+        default_factory=list, max_length=50,
+        description="Tasks of this project that must succeed first; if one fails, this job is skipped",
+    )
+    retries: int = Field(default=0, ge=0, le=5, description="Queue it again this many times if it fails")
+
+
+class JobsBody(StrictModel):
+    project: str = Field(min_length=1, max_length=64)
+    jobs: list[JobSpec] = Field(min_length=1, max_length=200)
+
+
+class JobCancelBody(StrictModel):
+    project: str = Field(min_length=1, max_length=64)
+    task: str = Field(min_length=1, max_length=255)
+
+
 class HeartbeatBody(StrictModel):
     lease_id: str | None = None
     task: str | None = None

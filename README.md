@@ -63,11 +63,23 @@ shown group → server → SKU, not as a menu of individual free cards.
 
 ### 🧩 Agents allocate for themselves
 
-The MCP surface is exactly three tools:
+The MCP surface is exactly four tools:
 
-- 🔎 `gpu_status` — free cards and your tasks, or one task, or one server
+- 🔎 `gpu_status` — free cards, your tasks and your queue, or one task, or one server
 - 🎯 `gpu_apply` — declare what a task needs and get how to enter its cards
-- 🧹 `gpu_release` — return a task's cards, all of them or some
+- 📋 `gpu_queue` — hand over a batch of commands to run unattended, each when its cards are free
+- 🧹 `gpu_release` — return a task's cards, all of them or some, or cancel or stop a queued job
+
+ServerPilot starts a queued job on the server as the SSH login account, with
+`CUDA_VISIBLE_DEVICES` and `SERVERPILOT_GPU_COUNT` set and its output in
+`serverpilot-logs/` under the working directory; when the process exits it
+records success or failure from the exit code, returns the cards and starts the
+next. A job can wait for others with `after` and rerun a failure with `retries`.
+Independent single-card runs spread over every free card at once; a job
+with `max_gpus` takes as many cards as one server has free; a short job that
+declares its duration fills a gap, but never delays a bigger job ahead of it.
+The app's Tasks page draws each server as a Gantt chart, with progress on
+running jobs and waiting jobs where the plan puts them.
 
 A successful request returns the SSH connection, the remote working directory,
 a CUDA selector, and a `lease_id`, so an agent never has to guess a server, a

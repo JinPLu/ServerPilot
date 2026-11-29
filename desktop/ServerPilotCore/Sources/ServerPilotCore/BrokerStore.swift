@@ -143,6 +143,7 @@ public final class BrokerStore: ObservableObject {
     @Published public private(set) var mcpEntryLoading = false
     @Published public private(set) var mutatingEndpointIDs: Set<String> = []
     @Published public private(set) var releasingLeaseIDs: Set<String> = []
+    @Published public private(set) var cancellingJobIDs: Set<String> = []
     @Published public private(set) var reassigningLeaseIDs: Set<String> = []
     @Published public private(set) var endpointTelemetryHistory: [String: EndpointTelemetryHistory] = [:]
     @Published public private(set) var endpointTelemetryHistoryLoading: Set<String> = []
@@ -1173,6 +1174,55 @@ public final class BrokerStore: ObservableObject {
                 self.raiseMinimumRequiredSnapshotRevision(from: data)
                 let stopped = (self.apiPayload(from: data)?["stopped_processes"] as? [[String: Any]]) ?? []
                 self.notice = "已归还任务。" + (Self.processStopSummary(stopped).map { " \($0)" } ?? "")
+                self.errorMessage = nil
+                self.reload()
+                completion(true, nil)
+            }
+        }.resume()
+    }
+
+    /// Take a job out of the queue, or have its running command stopped:
+    /// TERM to its process group, KILL ten seconds later if it is still there.
+    public func cancelJob(_ job: JobRecord, completion: @escaping @MainActor @Sendable (Bool, String?) -> Void) {
+        guard allowsMutations else {
+            let message = mutationUnavailableMessage
+            errorMessage = message
+            completion(false, message)
+            return
+        }
+        guard let url = baseURL?.appendingPathComponent("api/v2/jobs/cancel"),
+              let body = try? JSONSerialization.data(withJSONObject: ["project": job.projectID, "task": job.task])
+        else {
+            let message = "本机服务尚未连接。"
+            errorMessage = message
+            completion(false, message)
+            return
+        }
+        guard !cancellingJobIDs.contains(job.id) else {
+            completion(false, "这个作业正在取消，请稍候。")
+            return
+        }
+        cancellingJobIDs.insert(job.id)
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.httpBody = body
+        request.timeoutInterval = 30
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(actorID, forHTTPHeaderField: "X-ServerPilot-Actor")
+        request.setValue("desktop-app", forHTTPHeaderField: "X-ServerPilot-Client")
+        mutationSession.dataTask(with: request) { [weak self] data, response, error in
+            Task { @MainActor in
+                guard let self else { return }
+                self.cancellingJobIDs.remove(job.id)
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                guard error == nil, (200..<300).contains(status) else {
+                    let reason = error?.localizedDescription ?? self.apiErrorMessage(from: data) ?? "服务拒绝了此操作。"
+                    let message = "取消失败：\(reason)"
+                    self.errorMessage = message
+                    completion(false, message)
+                    return
+                }
+                self.notice = job.isQueued ? "已从队列中取消 \(job.task)。" : "正在停止 \(job.task)。"
                 self.errorMessage = nil
                 self.reload()
                 completion(true, nil)

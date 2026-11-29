@@ -7,16 +7,31 @@ struct ResourceUsageDashboard: View {
     @ObservedObject var store: BrokerStore
     let claimGPU: () -> Void
 
+    /// A queued job's lease is drawn with its job, not as a task card.
+    private var jobLeaseIDs: Set<String> { Set(store.snapshot.jobs.compactMap(\.leaseID)) }
+
     private var ordered: [LeaseRecord] {
-        store.snapshot.leases.sorted { ($0.issuedAt ?? "") > ($1.issuedAt ?? "") }
+        store.snapshot.leases
+            .filter { !jobLeaseIDs.contains($0.id) }
+            .sorted { ($0.issuedAt ?? "") > ($1.issuedAt ?? "") }
     }
 
     /// A task holding cards with nothing running is what a person can act on.
     private var quiet: [LeaseRecord] { ordered.filter { $0.runtimeState != "RUNNING" } }
     private var running: [LeaseRecord] { ordered.filter { $0.runtimeState == "RUNNING" } }
 
+    private var queuedJobs: [JobRecord] {
+        store.snapshot.jobs.filter(\.isQueued).sorted { ($0.position ?? .max) < ($1.position ?? .max) }
+    }
+    private var runningJobs: [JobRecord] { store.snapshot.jobs.filter(\.isRunning) }
+    private var endedJobs: [JobRecord] {
+        store.snapshot.jobs.filter(\.hasEnded).sorted { ($0.endedAt ?? .distantPast) > ($1.endedAt ?? .distantPast) }
+    }
+
+    private var heldCards: Int { store.snapshot.leases.reduce(0) { $0 + $1.gpuCount } }
+
     var body: some View {
-        if ordered.isEmpty {
+        if ordered.isEmpty && store.snapshot.jobs.isEmpty {
             VStack(spacing: 12) {
                 ContentUnavailableView("当前没有资源分配。", systemImage: "square.stack.3d.up.slash")
                     .frame(maxHeight: 180)
@@ -28,23 +43,46 @@ struct ResourceUsageDashboard: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    Text("\(ordered.count) 个任务 · 占用 \(ordered.reduce(0) { $0 + $1.gpuCount }) 张卡")
-                        .font(Typography.body)
-                        .monospacedDigit()
-                        .foregroundStyle(DesignTokens.mutedInk)
-                    section("需要留意", leases: quiet)
-                    section("运行中", leases: running)
+                // Progress and the line at now move with the clock, not only
+                // when the server's data changes.
+                TimelineView(.periodic(from: .now, by: 30)) { context in
+                    VStack(alignment: .leading, spacing: 18) {
+                        Text(summaryLine)
+                            .font(Typography.body)
+                            .monospacedDigit()
+                            .foregroundStyle(DesignTokens.mutedInk)
+                        if !queuedJobs.isEmpty || !runningJobs.isEmpty {
+                            // The queue runs in this Mac's ServerPilot, not on the servers.
+                            Label("有作业在排队或运行时，ServerPilot 会让这台 Mac 保持唤醒；合盖或关机时队列暂停，醒来后继续。", systemImage: "moon.zzz")
+                                .font(Typography.annotation)
+                                .foregroundStyle(DesignTokens.mutedInk)
+                        }
+                        LaneTimeline(store: store, now: context.date)
+                        JobListSection(store: store, title: "运行中的作业", jobs: runningJobs, now: context.date)
+                        JobListSection(store: store, title: "排队中", jobs: queuedJobs, now: context.date)
+                        section("需要留意", leases: quiet)
+                        section("运行中的任务", leases: running)
+                        JobListSection(store: store, title: "今天结束的作业", jobs: endedJobs, now: context.date)
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.top, 20)
+                    .padding(.bottom, 20)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(.horizontal, 24)
-                .padding(.top, 20)
-                .padding(.bottom, 20)
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
             // The sidebar item and the page title already name this page; a
             // label here would collapse it into one leaf.
             .accessibilityElement(children: .contain)
         }
+    }
+
+    private var summaryLine: String {
+        var parts: [String] = []
+        if !ordered.isEmpty { parts.append("\(ordered.count) 个任务") }
+        if !runningJobs.isEmpty { parts.append("\(runningJobs.count) 个作业在运行") }
+        if !queuedJobs.isEmpty { parts.append("\(queuedJobs.count) 个排队") }
+        parts.append("占用 \(heldCards) 张卡")
+        return parts.joined(separator: " · ")
     }
 
     @ViewBuilder

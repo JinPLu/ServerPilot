@@ -21,7 +21,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from serverpilot import API_CAPABILITIES, SCHEMA_VERSION, __version__
+from serverpilot import API_CAPABILITIES, SCHEMA_VERSION, __version__, job_runner
 from serverpilot.adapters import (
     AdapterCommandError,
     clear_control_sockets,
@@ -43,6 +43,8 @@ from serverpilot.schemas import (
     EndpointKeepaliveRequest,
     EndpointUpdate,
     HeartbeatBody,
+    JobCancelBody,
+    JobsBody,
     LeaseGPUAssignment,
     ReleaseBody,
     RequestCreate,
@@ -59,12 +61,17 @@ from serverpilot.service import (
     BrokerError,
     BrokerService,
 )
+from serverpilot.sleep_guard import SleepGuard
 from serverpilot.timeutil import utcnow
 
 logger = logging.getLogger(__name__)
 
 # How often the supervisor notices an endpoint that was added or removed.
 COLLECTOR_SUPERVISOR_INTERVAL_SECONDS = 10
+#: How often the job queue looks at what ended and what can start.
+JOB_DISPATCH_INTERVAL_SECONDS = 10
+#: Claims that may succeed on a later pass; anything else fails the job.
+RETRYABLE_JOB_CLAIM_CODES = frozenset({"no_capacity", "keepalive_helper_unreachable", "allocation_unconfirmed"})
 
 
 class RateLimiter:
@@ -1169,6 +1176,147 @@ def create_app(
                 logging.getLogger(__name__).exception("connection state maintenance failed")
             await asyncio.sleep(COLLECTOR_SUPERVISOR_INTERVAL_SECONDS)
 
+    # ---- the job queue ---------------------------------------------------------
+    #
+    # The only place ServerPilot starts and stops a workload: a command handed
+    # to its queue. Each pass first reads back the jobs already started, so
+    # the cards of one that ended are free for the next, then starts the jobs
+    # whose turn has come through the same claim an agent makes.
+
+    sleep_guard = SleepGuard()
+
+    async def finish_job(job_id: str, state: str, *, reason: str, exit_code: int | None = None) -> None:
+        await service.in_domain(service.finish_job, job_id, state, reason=reason, exit_code=exit_code)
+
+    async def settle_job(endpoint: Any, flight: dict[str, Any], seen: job_runner.Observed) -> None:
+        job_id = flight["job_id"]
+        stopping = flight["state"] == "stopping"
+        ended_by_itself = "cancelled" if stopping else "lost"
+        if seen.boot_id != flight["boot_id"]:
+            await finish_job(job_id, ended_by_itself, reason="the server restarted while it ran")
+            return
+        sighting = seen.jobs.get(flight["run_id"])
+        if sighting is None:
+            return
+        if sighting.kind == "exit":
+            code = sighting.value
+            state = "cancelled" if stopping else "succeeded" if code == 0 else "failed"
+            await finish_job(job_id, state, reason=f"exited with code {code}", exit_code=code)
+            return
+        same = sighting.kind == "alive" and flight["start_ticks"] in (None, sighting.value)
+        if not same:
+            await finish_job(job_id, ended_by_itself, reason="its process ended without leaving an exit code")
+            return
+        if stopping:
+            await job_runner.stop(
+                app.state.job_command_runner, endpoint, pid=flight["pid"],
+                boot_id=flight["boot_id"], start_ticks=flight["start_ticks"],
+            )
+            await finish_job(job_id, "cancelled", reason="stopped on request")
+
+    async def adopt_job(flight: dict[str, Any]) -> None:
+        """A job whose cards were claimed but whose start was never heard back.
+
+        Only a pass of this loop launches, so the daemon stopped mid-start.
+        What the launch left on the server says which: a PID means it runs
+        and is taken back; nothing means it never started and goes back in line.
+        """
+
+        try:
+            endpoint = await service.in_domain(service.collector_endpoint, flight["server_id"])
+            launched = await job_runner.recover(app.state.job_command_runner, endpoint, flight["run_id"])
+        except Exception:
+            logger.warning("could not check a starting job on %s", flight["server_id"], exc_info=True)
+            return
+        if launched is None:
+            await service.in_domain(service.requeue_unstarted, flight["job_id"])
+            return
+        await service.in_domain(
+            service.job_launched, flight["job_id"], pid=launched.pid, boot_id=launched.boot_id,
+            start_ticks=launched.start_ticks, log_path=launched.log_path,
+        )
+
+    async def watch_jobs() -> None:
+        by_server: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for flight in await service.in_domain(service.jobs_in_flight):
+            if flight["pid"] is None:
+                await adopt_job(flight)
+                continue
+            by_server[flight["server_id"]].append(flight)
+        for server_id, flights in by_server.items():
+            try:
+                endpoint = await service.in_domain(service.collector_endpoint, server_id)
+                seen = await job_runner.observe(
+                    app.state.job_command_runner, endpoint,
+                    [(flight["run_id"], flight["pid"]) for flight in flights],
+                )
+            except Exception:
+                # An unreachable server says nothing about its jobs; ask again next pass.
+                logger.warning("could not check queued jobs on %s", server_id, exc_info=True)
+                continue
+            for flight in flights:
+                await settle_job(endpoint, flight, seen)
+
+    async def start_jobs() -> None:
+        for start in await service.in_domain(service.jobs_to_start):
+            job_id = start["job_id"]
+            constraints: dict[str, Any] = {
+                "gpu_count": start["gpu_count"], "same_host": True, "endpoint_ids": [start["server_id"]],
+            }
+            if start["server_group_id"] is not None:
+                constraints["server_group_ids"] = [start["server_group_id"]]
+            request = RequestCreate(
+                project_id=start["project_id"], task_ref=start["task"],
+                purpose=f"queued job {start['task']}"[:1000],
+                duration_seconds=start["duration_seconds"] or UNDECLARED_DURATION_SECONDS,
+                constraints=constraints,
+            )
+            try:
+                claimed = await claim_request_now(
+                    start["actor"], request, idempotency_key=None, persistent_lease=True,
+                )
+            except BrokerError as exc:
+                if exc.code in RETRYABLE_JOB_CLAIM_CODES:
+                    continue
+                await finish_job(job_id, "failed", reason=f"its cards could not be claimed: {exc}")
+                continue
+            launch = await service.in_domain(service.begin_job, job_id, claimed["lease"]["id"])
+            if launch is None:
+                # Cancelled between the plan and the claim.
+                await service.in_domain(
+                    service.release_lease, start["actor"], claimed["lease"]["id"],
+                    reason="workload_abandoned", idempotency_key=None,
+                )
+                continue
+            try:
+                endpoint = await service.in_domain(service.collector_endpoint, launch["endpoint_id"])
+                launched = await job_runner.launch(app.state.job_command_runner, endpoint, **launch["launch"])
+            except Exception as exc:
+                logger.warning("could not start queued job %s", job_id, exc_info=True)
+                await finish_job(job_id, "failed", reason=f"it could not be started: {exc}")
+                continue
+            await service.in_domain(
+                service.job_launched, job_id, pid=launched.pid, boot_id=launched.boot_id,
+                start_ticks=launched.start_ticks, log_path=launched.log_path,
+            )
+
+    async def dispatch_jobs() -> None:
+        await watch_jobs()
+        await service.in_domain(service.settle_queue)
+        await start_jobs()
+
+    async def job_supervisor() -> None:
+        try:
+            while True:
+                try:
+                    await dispatch_jobs()
+                    sleep_guard.hold(await service.in_domain(service.queue_is_active))
+                except Exception:
+                    logger.exception("job queue pass failed")
+                await asyncio.sleep(JOB_DISPATCH_INTERVAL_SECONDS)
+        finally:
+            sleep_guard.hold(False)
+
     @contextlib.asynccontextmanager
     async def lifespan(application: FastAPI):
         task = None
@@ -1181,9 +1329,18 @@ def create_app(
             task = asyncio.create_task(collector_supervisor(), name="serverpilot-collector")
         application.state.collector_task = task
         connection_task = asyncio.create_task(connection_supervisor(), name="serverpilot-connections")
+        # Without collection there are no free cards to start anything on.
+        job_task = (
+            asyncio.create_task(job_supervisor(), name="serverpilot-jobs")
+            if inventory.collector.enabled else None
+        )
         try:
             yield
         finally:
+            if job_task is not None:
+                job_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await job_task
             connection_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await connection_task
@@ -1198,6 +1355,12 @@ def create_app(
 
     app = FastAPI(title="ServerPilot", version=__version__, lifespan=lifespan)
     app.state.service = service
+
+    async def run_job_command(endpoint: Any, command: str) -> Any:
+        return await job_runner.sealed_runner(shared_collector.control_dir)(endpoint, command)
+
+    app.state.job_command_runner = run_job_command
+    app.state.dispatch_jobs = dispatch_jobs
     app.state.settings = settings
     # A narrow integration hook for the collector/recovery path.  It accepts
     # an endpoint only; callers cannot inject a remote target or worker
@@ -1555,6 +1718,18 @@ def create_app(
             if strict_idle is not None:
                 response["idle_reclaim_seconds"] = strict_idle
         return response
+
+    @app.post("/api/v2/jobs")
+    def submit_jobs(body: JobsBody, actor: ApiActor) -> dict[str, Any]:
+        return service.submit_jobs(actor, project_id=body.project, jobs=body.jobs)
+
+    @app.get("/api/v2/jobs")
+    def list_jobs(actor: ApiActor, project: str | None = None) -> dict[str, Any]:
+        return {"jobs": service.jobs(actor, project)}
+
+    @app.post("/api/v2/jobs/cancel")
+    def cancel_job(body: JobCancelBody, actor: ApiActor) -> dict[str, Any]:
+        return {"job": service.cancel_job(actor, project_id=body.project, task=body.task)}
 
     @app.post("/api/v2/leases/heartbeat")
     def heartbeat(body: HeartbeatBody, actor: ApiActor) -> dict[str, Any]:

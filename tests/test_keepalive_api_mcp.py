@@ -2388,7 +2388,7 @@ def test_keepalive_capability_and_mcp_instructions() -> None:
     listed = asyncio.run(mcp.list_tools())
     assert all(item.name != "gpu_set_keepalive" for item in listed)
     instructions = mcp_server.MCP_INSTRUCTIONS.lower()
-    assert "three tools cover gpu work" in instructions
+    assert "four tools cover gpu work" in instructions
     assert "serverpilot's own keepalive hold" in instructions
     assert "stopped before allocation" in instructions
     assert "cwd is a working directory" in instructions

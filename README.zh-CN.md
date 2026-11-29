@@ -52,11 +52,14 @@
 
 ### 🧩 Agent 自主调度：有空卡，Agent 自己领
 
-MCP 正好三个工具：
+MCP 正好四个工具：
 
-- 🔎 `gpu_status`：查看空闲卡和自己的任务，或某个任务、某台服务器
+- 🔎 `gpu_status`：查看空闲卡、自己的任务和队列，或某个任务、某台服务器
 - 🎯 `gpu_apply`：声明任务要几张卡，返回进入方式
-- 🧹 `gpu_release`：归还任务的全部或部分卡
+- 📋 `gpu_queue`：一次交给 ServerPilot 一批命令，轮到就启动，不用 Agent 盯着
+- 🧹 `gpu_release`：归还任务的全部或部分卡，或取消、停止排队的作业
+
+排队的作业由 ServerPilot 在服务器上以 SSH 登录账号启动：设好 `CUDA_VISIBLE_DEVICES` 和 `SERVERPILOT_GPU_COUNT`，日志写到工作目录下的 `serverpilot-logs/`，进程退出后按退出码记成功或失败并归还卡，再启动下一个。作业可以写 `after` 等前面的任务成功再开始、写 `retries` 失败后重跑；互不依赖的单卡实验会同时铺到所有空卡上；写了 `max_gpus` 的作业在一台服务器上尽量多拿卡；写了预计时长的小作业可以先补空隙，但不会推迟排在前面的大作业。App 的任务页按服务器画出甘特图：运行中的作业带进度，排队的作业画在预计开始的位置。
 
 申请成功后，Agent 会拿到 SSH 连接、远端工作目录、CUDA selector 和 `lease_id`，不用再猜服务器、目录或 GPU 编号。删除服务器只在 App 和 REST，不是 MCP 工具；该服务器还有进行中租约时会拒绝。
 

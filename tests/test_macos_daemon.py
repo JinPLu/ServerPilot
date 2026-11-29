@@ -973,12 +973,14 @@ def test_macos_task_page_lists_leases_without_claiming_a_tasks_own_telemetry() -
 
     assert "ResourceUsageDashboard(store: store, claimGPU: claimGPU)" in window_source
     assert 'case "resource-usage", "leases": .leases' in window_source
-    # Nothing is ever queued, so the page reads leases and nothing else.
+    # The page reads leases and the job queue, nothing older.
     assert "store.snapshot.leases" in usage_source
+    assert "store.snapshot.jobs" in usage_source
+    assert "LaneTimeline(store: store" in usage_source
     assert "snapshot.requests" not in usage_source
     assert "snapshot.resourceClaims" not in usage_source
     # A held task with nothing running is what a person can act on, so it leads.
-    assert usage_source.index('section("需要留意"') < usage_source.index('section("运行中"')
+    assert usage_source.index('section("需要留意"') < usage_source.index('section("运行中的任务"')
     assert '$0.runtimeState != "RUNNING"' in usage_source
     # The line belongs to the server: nothing measures one task's own share.
     assert "所在服务器" in usage_source

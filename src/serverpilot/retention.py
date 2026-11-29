@@ -43,6 +43,10 @@ PROCESS_OBSERVATION_SECONDS: Final = 7 * DAY
 # somebody stopped using does not keep answering for itself.
 ENDPOINT_OBSERVATION_FACT_SECONDS: Final = 30 * DAY
 
+# A finished queued job: what ran, where, and how it ended. The views show the
+# last day; a week keeps a weekend's sweep explainable on Monday.
+JOB_SECONDS: Final = 7 * DAY
+
 # Reclaiming free pages costs a full rewrite of the file, so it is worth doing
 # only when enough of the file is free to matter. Checked after each pass;
 # in a steady state it is false and nothing happens.

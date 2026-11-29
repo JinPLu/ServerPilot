@@ -1245,6 +1245,8 @@ public struct BrokerSnapshot: Equatable, Sendable {
     public var gpus: [GPURecord]
     public var leases: [LeaseRecord]
     public var pendingAllocations: [ResourceAllocationRecord] = []
+    /// The job queue: what waits, what runs, and what ended today.
+    public var jobs: [JobRecord] = []
     public var reservations: [ReservationRecord]
     public var history: BrokerStateHistory
     public var dataAgeSeconds: Double?
@@ -1316,6 +1318,7 @@ public struct BrokerSnapshot: Equatable, Sendable {
         }.count
         summary.attentionResources = max(summary.attentionResources, endpointAttention + gpuAttention)
         leases = (payload["leases"] as? [[String: Any]] ?? []).compactMap(LeaseRecord.init)
+        jobs = (payload["jobs"] as? [[String: Any]] ?? []).compactMap(JobRecord.init)
         reservations = (payload["reservations"] as? [[String: Any]] ?? []).compactMap(ReservationRecord.init)
         dataAgeSeconds = payload.optionalDouble("data_age_seconds")
         freshnessSeconds = payload.optionalDouble("freshness_seconds")
@@ -1363,6 +1366,7 @@ public struct BrokerSnapshot: Equatable, Sendable {
             && serverGroups == other.serverGroups
             && gpus == other.gpus
             && leases == other.leases
+            && jobs == other.jobs
             && reservations == other.reservations
             && history == other.history
             && dataAgeSeconds == other.dataAgeSeconds

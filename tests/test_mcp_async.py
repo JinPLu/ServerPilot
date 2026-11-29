@@ -171,13 +171,14 @@ def test_in_flight_tool_calls_overlap_on_the_event_loop(
 
 def test_tool_parameter_names_match_the_contract() -> None:
     listed = {tool.name: tool for tool in asyncio.run(mcp.list_tools())}
-    assert set(listed) == {"gpu_status", "gpu_apply", "gpu_release"}
+    assert set(listed) == {"gpu_status", "gpu_apply", "gpu_queue", "gpu_release"}
     assert set(listed["gpu_status"].inputSchema["properties"]) == {"task", "server_id", "telemetry"}
     assert set(listed["gpu_apply"].inputSchema["properties"]) == {
         "task", "gpu_count", "server_group_id", "server_id", "duration_seconds", "change",
         "take_over", "project",
     }
     assert set(listed["gpu_release"].inputSchema["properties"]) == {"task", "lease_id", "gpu_ids", "outcome"}
+    assert set(listed["gpu_queue"].inputSchema["properties"]) == {"jobs", "project"}
 
 
 def test_async_broker_claim_waits_out_the_server_budget() -> None:

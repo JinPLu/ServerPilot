@@ -21,7 +21,7 @@ from serverpilot import __version__
 from serverpilot.config import InventoryConfig
 
 ROOT = Path(__file__).resolve().parents[1]
-ROUTINE_TOOLS = ("gpu_status", "gpu_apply", "gpu_release")
+ROUTINE_TOOLS = ("gpu_status", "gpu_apply", "gpu_queue", "gpu_release")
 
 
 def _unused_loopback_port() -> int:

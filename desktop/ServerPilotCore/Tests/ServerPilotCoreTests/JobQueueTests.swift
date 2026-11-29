@@ -1,0 +1,85 @@
+import Foundation
+import Testing
+@testable import ServerPilotCore
+
+struct JobQueueTests {
+    private let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+    private func iso(_ minutes: Double) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.string(from: now.addingTimeInterval(minutes * 60))
+    }
+
+    private func job(_ task: String, state: String, count: Int = 1, started: Double? = nil, expected: Double? = nil,
+                     duration: Int? = 3_600, lease: String? = nil) -> JobRecord {
+        var raw: [String: Any] = [
+            "job_id": "job-\(task)", "task": task, "project_id": "vision", "state": state,
+            "gpu_count": count, "server_id": "a",
+        ]
+        if let started { raw["started_at"] = iso(started) }
+        if let expected { raw["expected_start"] = iso(expected) }
+        if let duration { raw["duration_seconds"] = duration }
+        if let lease { raw["lease_id"] = lease }
+        return JobRecord(raw: raw)!
+    }
+
+    private func gpus(_ count: Int) -> [GPURecord] {
+        (0..<count).compactMap { index in
+            GPURecord(raw: ["id": "a:\(index)", "endpoint_id": "a", "gpu_index": index, "name": "Test GPU",
+                            "total_vram_mib": 81_920, "state": "AVAILABLE"])
+        }
+    }
+
+    private func lease(_ id: String, cards: [Int], started: Double, duration: Int?) -> LeaseRecord {
+        var raw: [String: Any] = [
+            "id": id, "actor_id": "claude-code", "project_id": "vision", "task_ref": id,
+            "gpu_ids": cards.map { "a:\($0)" }, "issued_at": iso(started),
+        ]
+        if let duration {
+            raw["duration_seconds"] = duration
+            raw["duration_declared"] = true
+        }
+        return LeaseRecord(raw: raw)!
+    }
+
+    @Test func aRunningJobsProgressIsItsShareOfTheTimeItDeclared() {
+        #expect(job("half", state: "running", started: -30).progress(at: now) == 0.5)
+        #expect(job("open", state: "running", started: -30, duration: nil).progress(at: now) == nil)
+        #expect(job("waiting", state: "queued", expected: 20).progress(at: now) == nil)
+        #expect(job("done", state: "succeeded", started: -90).progress(at: now) == 1)
+        #expect(job("late", state: "running", started: -90).isOverdue(at: now))
+    }
+
+    @Test func aJobSaysWhatItWaitsForWhichRunItIsAndWhenItWasSkipped() {
+        let waiting = JobRecord(raw: ["job_id": "2", "task": "eval", "project_id": "vision", "state": "queued",
+                                      "after": ["train"], "waiting_for": ["train"], "attempt": 2, "retries": 1])!
+        #expect(waiting.waitingFor == ["train"] && waiting.attempt == 2)
+        let skipped = JobRecord(raw: ["job_id": "3", "task": "report", "project_id": "vision", "state": "skipped"])!
+        #expect(skipped.stateLabel == "已跳过" && skipped.attempt == 1)
+    }
+
+    @Test func aQueuedJobSaysItsPlaceAndTheSnapshotCarriesTheQueue() {
+        let snapshot = BrokerSnapshot(payload: ["jobs": [
+            ["job_id": "1", "task": "lr-1", "project_id": "vision", "state": "queued", "position": 2],
+        ]])
+        #expect(snapshot.jobs.first?.stateLabel == "排队 #2")
+    }
+
+    @Test func aStartedJobSitsOnItsOwnCardsAndAWaitingOneOnCardsFreeThroughItsWindow() {
+        let running = job("sweep", state: "running", count: 2, started: -30, lease: "lease-sweep")
+        let waiting = job("ddp", state: "queued", count: 5, expected: 10)
+        let lanes = TaskLane.lanes(
+            gpus: gpus(8),
+            leases: [lease("lease-sweep", cards: [0, 1], started: -30, duration: 3_600),
+                     lease("agent", cards: [2], started: -60, duration: nil)],
+            jobs: [running, waiting],
+            now: now, horizon: 7 * 3_600
+        )
+        let blocks = Dictionary(uniqueKeysWithValues: lanes[0].blocks.map { ($0.title, $0) })
+        #expect(lanes[0].cardCount == 8)
+        #expect(blocks["sweep"]?.kind == .running && blocks["sweep"]?.rows == [0, 1])
+        #expect(blocks["agent"]?.kind == .task && blocks["agent"]?.end == nil)
+        #expect(blocks["ddp"]?.kind == .queued && blocks["ddp"]?.rows == [3, 4, 5, 6, 7])
+    }
+}

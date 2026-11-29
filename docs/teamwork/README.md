@@ -8,6 +8,7 @@
 
 ## Project current state
 
+- **未发布（11 月 29 日）**：任务排队（MCP `gpu_queue`，ServerPilot 在直连服务器上启动、看守、归还）、按服务器排线路（单卡作业铺满空卡、卡数范围、保守补空隙）、任务页甘特图，均已实现并通过测试，未提交；方向由用户选定并推翻“不排队”。第二轮按推荐补上作业依赖 `after`、项目轮流、`gpu_apply` 不占排队预留、登录 shell、重试、启动中途重启接回、有作业时阻止 Mac 空闲睡眠。远端命令尚未在真实服务器上执行。见[计划](plans/task-queue-and-lanes.md)。
 - **5.7.1（11 月 29 日）**：占卡服务器空卡回收、异常可见性与轻量跨用户部署加固——对开启 `idle_keepalive` 的服务器，无计算进程的卡连续空闲 10 分钟（`keepalive_idle_reclaim_seconds`）即强制回收，`gpu_status(task)` 心跳与重复 `gpu_apply` 不可续留空卡，`gpu_apply` 与 Agent 契约同步说明；App 总览、服务器列表行与详情页显式标红「占卡异常」并修复 `coverageSummary` 漏报异常的缺陷，后台重复 keepalive 失败日志改为节流单行告警；新增 `serverpilot keepalive install` / `wrapper`（~80 KB 轻量包、零硬编码路径、已删环境按驱动 CUDA 版本自愈探测）。见[空闲回收记录](records/idle-lease-reclaim.md)与[状态文档](../IMPLEMENTATION_STATUS_zh.md)顶部条目。
 - **5.7.0（11 月 21 日）**：占卡加入 CPU 目标（默认 0%，口径同服务器表“CPU 负载”，与内存同一套按卡分摊、按余量步进的算法，烧 CPU 用释放 GIL 的哈希线程），并修掉补内存时持有 GIL、启动后约 1 分钟 GPU 利用率接近 0 的问题。原话与取舍见[记录](records/keepalive-target-utilization.md)。同版带上 11 月 19 日的改动：按用户要求删除“提醒”（App 页面、总览卡、菜单栏数字、系统通知、`alerts` 表与接口全部去掉），并改写 Agent 规则为用卡前再申请、不跑就归还，见[状态文档](../IMPLEMENTATION_STATUS_zh.md)同日条目。
 - **5.6.0（11 月 15 日）**：每台服务器可分别设置占卡时的 GPU 利用率、显存占用率、内存占用率（用户选定三项分开设、内存按占住的卡分摊；默认都是 85%，内存可设 0 不占）。worker 按目标比例计算、显存补到目标、内存每 5 秒按余量收放并设 `oom_score_adj=1000`；改目标时先停后起。helper 需在各服务器升级后才生效，真实服务器读数未测。原话与取舍见[记录](records/keepalive-target-utilization.md)。同版应用户要求，`gpu_apply` 的每张卡带型号与显存（逐卡写，因为挑卡不分型号），`gpu_status(task)` 按型号合并列出，集群任务的卡数不再报 0，见[状态文档](../IMPLEMENTATION_STATUS_zh.md)同日条目。
@@ -96,6 +97,7 @@
 
 ### plans/
 
+- [任务排队、按服务器排线路与任务进度](plans/task-queue-and-lanes.md) — 用户 11 月 29 日选定：ServerPilot 启动经队列提交的作业、单卡作业并行铺满空卡且可写卡数范围、补空隙不推迟排头作业、进度按时长与作业数；推翻 4.0 的“不排队”。
 - [4.0 Agent 与 App 重设计](plans/v4-agent-and-app-redesign.md) — 已批准并合入 `master`；含决定表、P0 实测与分阶段计划。
 - [Gpu Broker Keepalive Extension](plans/gpu-broker-keepalive-extension.md) — 把 keepalive 做成可选 endpoint capability + 显式 `gpu_set_keepalive(enabled)` 原语,已选方向。
 - [原生 macOS UI 下一阶段可执行计划](plans/native-macos-ui-next-stage-execution-plan.md) — 已接受的原生 macOS UI 方向的下一阶段可执行计划,只描述设计,未执行 Swift/MCP/迁移/构建改动。

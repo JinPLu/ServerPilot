@@ -33,6 +33,7 @@ from serverpilot.client import (
 )
 from serverpilot.config import control_plane_url
 from serverpilot.daemon import ensure_broker_ready_for_mcp
+from serverpilot.schemas import JobSpec
 
 ROUTINE_UNNAMED_TASK = "unnamed task"
 
@@ -867,6 +868,9 @@ DOCUMENTED_REFUSALS = frozenset({
     # Clearing another project's abandoned task: the App's release, refused.
     "lease_holder_recently_alive", "conflict_process_present", "conflict_observation_stale",
     "conflict_observation_incomplete", "lease_has_no_resources", "lease_endpoint_mismatch",
+    # The job queue.
+    "task_is_job", "duplicate_task", "invalid_gpu_range", "no_direct_server", "job_not_found", "job_forbidden",
+    "unknown_dependency",
 })
 RETRYABLE_REFUSALS = frozenset({
     "no_capacity", "allocation_unconfirmed", "keepalive_helper_unreachable",
@@ -877,6 +881,10 @@ _ASK_A_PERSON = "Ask a person to return this task in the ServerPilot app"
 
 
 def _next_step(code: str, details: dict[str, Any]) -> dict[str, Any] | None:
+    if code == "task_already_held" and "tasks" in details:
+        return {"tool": "gpu_queue", "args": {"jobs": "<the same jobs under task names not in details.tasks>"}}
+    if code == "task_is_job":
+        return {"tool": "gpu_status", "args": {"task": "<this task>"}}
     if code == "task_already_held":
         flag = "change" if details.get("held_by_you") else "take_over"
         return {"tool": "gpu_apply", "args": {flag: True}}
@@ -890,7 +898,7 @@ def _next_step(code: str, details: dict[str, Any]) -> dict[str, Any] | None:
         return {"tool": "gpu_status", "args": {}}
     if code == "no_capacity":
         return {"tool": "gpu_apply", "args": "repeat the same call after retry_after_seconds"}
-    if code in {"lease_not_found", "endpoint_not_found", "server_group_not_found"}:
+    if code in {"lease_not_found", "endpoint_not_found", "server_group_not_found", "job_not_found"}:
         return {"tool": "gpu_status", "args": {}}
     if code == "card_not_held":
         return {"tool": "gpu_release", "args": {"gpu_ids": "<gpu_id values from details.held>"}}
@@ -1100,9 +1108,13 @@ async def gpu_status(
         client, project = await _identity(context)
         if task is not None:
             view = await _task_view(client, project, task)
-            if telemetry and "ended" not in view:
+            if "job" in view:
+                view["job"] = _job_view(view["job"])
+            lease_id = view["job"].get("lease_id") if "job" in view else view.get("lease_id")
+            running = view["job"]["state"] == "running" if "job" in view else "ended" not in view
+            if telemetry and running and lease_id:
                 payload = await _client_call(client, "snapshot")
-                detail = _routine_gpu_status(payload, lease_id=view["lease_id"])
+                detail = _routine_gpu_status(payload, lease_id=lease_id)
                 view["telemetry"] = {
                     "cards": [
                         {key: value for key, value in row.items() if key not in {"name", "server_id"}}
@@ -1184,6 +1196,48 @@ async def gpu_apply(
     return answer
 
 
+#: What an agent reads of a job: where it stands, not who filed it or how.
+JOB_VIEW_KEYS = (
+    "task", "state", "position", "waiting_for", "attempt", "server_id", "gpu_count", "expected_start",
+    "started_at", "expected_end", "progress", "ended_at", "exit_code", "end_reason", "log_path", "lease_id",
+)
+
+
+def _job_view(job: dict[str, Any]) -> dict[str, Any]:
+    view = {key: job[key] for key in JOB_VIEW_KEYS if key in job and (job[key] is not None or key == "ended_at")}
+    # A first attempt and an empty wait say nothing.
+    if view.get("attempt") == 1:
+        view.pop("attempt")
+    if not view.get("waiting_for"):
+        view.pop("waiting_for", None)
+    return view
+
+
+@mcp.tool(annotations=_ACTS)
+async def gpu_queue(
+    jobs: Annotated[list[JobSpec], Field(min_length=1, max_length=200, description="Runs to queue, in order")],
+    project: Annotated[str | None, Field(description="Only when this client gives no project root; normally derived")] = None,
+    context: Context | None = None,
+) -> dict[str, Any]:
+    """Hand over commands to run unattended: each starts when its cards are free and returns them when it exits."""
+
+    try:
+        client, resolved = await _identity(context, project)
+        payload = await _client_call(client, "post", "/api/v2/jobs", {
+            "project": resolved, "jobs": [job.model_dump(exclude_none=True) for job in jobs],
+        })
+    except BrokerClientError as exc:
+        return _refusal(exc)
+    return {
+        "ok": True,
+        "jobs": [_job_view(job) for job in payload["jobs"]],
+        "next": (
+            "Nothing to watch: gpu_status() lists your queue, gpu_status(task) shows one job, "
+            "gpu_release(task) cancels or stops it."
+        ),
+    }
+
+
 @mcp.tool(annotations=_RETURNS)
 async def gpu_release(
     task: Annotated[str | None, Field(description="The task name you applied with")] = None,
@@ -1208,6 +1262,12 @@ async def gpu_release(
             if exc.code != "lease_forbidden":
                 raise
             return await _release_abandoned(client, project, name)
+        if "job" in view:
+            # A queued job: drop it from the queue, or have its command stopped.
+            if view["job"]["ended_at"] is not None:
+                return {"ok": True, "job": _job_view(view["job"]), "ended": True}
+            payload = await _client_call(client, "post", "/api/v2/jobs/cancel", {"project": project, "task": name})
+            return {"ok": True, "job": _job_view(payload["job"])}
         lease_id = view["lease_id"]
         if "ended" in view:
             return {"ok": True, "lease_id": lease_id, "ended": True}
@@ -1256,7 +1316,7 @@ async def _release_abandoned(client: Any, project: str, lease_id: str) -> dict[s
     return {"ok": True, "lease_id": lease_id, "ended": True, "left_by": left["project"]}
 
 
-ROUTINE_MCP_TOOL_NAMES = ("gpu_status", "gpu_apply", "gpu_release")
+ROUTINE_MCP_TOOL_NAMES = ("gpu_status", "gpu_apply", "gpu_queue", "gpu_release")
 
 
 def main() -> None:
