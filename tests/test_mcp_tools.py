@@ -541,3 +541,12 @@ def test_a_granted_apply_says_what_to_do_next(scripted) -> None:  # type: ignore
     scripted(LEASE)
     reply = tools.gpu_apply(task="t", duration_seconds=60)
     assert "gpu_status(task)" in reply["next"] and "gpu_release(task" in reply["next"]
+    assert "idle_reclaim_seconds" not in reply
+
+
+def test_a_keepalive_apply_reports_its_hard_idle_reclaim_window(scripted) -> None:  # type: ignore[no-untyped-def]
+    scripted({**LEASE, "idle_reclaim_seconds": 600})
+    reply = tools.gpu_apply(task="t", duration_seconds=60)
+    assert reply["idle_reclaim_seconds"] == 600
+    assert "10 min" in reply["next"]
+    assert "heartbeats do not hold idle cards" in reply["next"]

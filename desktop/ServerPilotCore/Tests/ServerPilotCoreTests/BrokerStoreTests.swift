@@ -1205,6 +1205,7 @@ import Testing
         #expect(endpoint.keepalive.hasResidualLease)
         #expect(endpoint.keepalive.coverageSummary(totalGPUCount: 2, taskGPUCount: 1) == "已开启 · 1/2 占卡，1 卡任务中")
         #expect(endpoint.keepalive.coverageSummary(totalGPUCount: 0, taskGPUCount: 0) == "无 GPU")
+        #expect(!endpoint.keepalive.hasError)
         #expect(fixture.gpus.map(\.state) == ["KEEPALIVE", "RUNNING_MANAGED"])
         #expect(try #require(fixture.gpus.first).isPubliclyAvailable)
         #expect(fixture.gpus.first?.keepalive.desired == "ON")
@@ -1260,6 +1261,40 @@ import Testing
         #expect(!(conflictedKeeper.isPubliclyAvailable))
         #expect(conflictedKeeper.keepalive.desired == "ON")
         #expect(conflictedKeeper.keepalive.state == "ERROR")
+
+        let failingSummary = try #require(EndpointKeepaliveSummary(
+            raw: [
+                "configured": true,
+                "policy": "idle_keepalive",
+                "actual": "ERROR",
+                "state": "ERROR",
+                "active_gpu_count": 0,
+                "error_gpu_count": 8,
+                "eligible_idle_gpu_count": 0,
+                "reasons": [
+                    ["gpu_id": "fixture-1:GPU-0", "reason": "远端占卡 helper 版本或能力不匹配；请先完成该服务器的 helper 升级。"]
+                ],
+            ],
+            fallbackConfigured: true
+        ))
+        #expect(failingSummary.hasError)
+        #expect(failingSummary.label == "异常")
+        #expect(failingSummary.message == "远端占卡 helper 版本或能力不匹配；请先完成该服务器的 helper 升级。")
+        #expect(failingSummary.coverageSummary(totalGPUCount: 8, taskGPUCount: 0) == "已开启 · 0/8 占卡，8 卡异常")
+
+        let disabledErrorSummary = try #require(EndpointKeepaliveSummary(
+            raw: [
+                "configured": true,
+                "policy": "disabled",
+                "actual": "ERROR",
+                "state": "ERROR",
+                "active_gpu_count": 0,
+                "error_gpu_count": 1,
+                "eligible_idle_gpu_count": 0,
+            ],
+            fallbackConfigured: true
+        ))
+        #expect(!disabledErrorSummary.hasError)
 
         #expect(GPURecord(raw: [
             "id": "fixture-1:GPU-invalid-public-projection",

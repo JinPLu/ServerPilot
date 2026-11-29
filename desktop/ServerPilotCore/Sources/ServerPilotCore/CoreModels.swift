@@ -390,6 +390,7 @@ public struct EndpointKeepaliveSummary: Equatable, Sendable {
 
     public var isEnabled: Bool { policy == "idle_keepalive" }
     public var isActive: Bool { activeGPUCount > 0 || state == "ON" }
+    public var hasError: Bool { isEnabled && (errorGPUCount > 0 || state == "ERROR") }
     public var isTransitioning: Bool { false }
     public var hasResidualLease: Bool {
         activeGPUCount > 0 || errorGPUCount > 0
@@ -404,7 +405,7 @@ public struct EndpointKeepaliveSummary: Equatable, Sendable {
         var details: [String] = ["\(min(activeGPUCount, max(totalGPUCount, 0)))/\(totalGPUCount) 占卡"]
         if taskGPUCount > 0 { details.append("\(taskGPUCount) 卡任务中") }
         if errorGPUCount > 0 { details.append("\(errorGPUCount) 卡异常") }
-        if activeGPUCount == 0, taskGPUCount == 0, eligibleIdleGPUCount == 0 {
+        if activeGPUCount == 0, taskGPUCount == 0, eligibleIdleGPUCount == 0, errorGPUCount == 0 {
             details = ["等待空闲 GPU"]
         }
         return "已开启 · " + details.joined(separator: "，")

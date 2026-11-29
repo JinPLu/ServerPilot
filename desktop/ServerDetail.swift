@@ -144,6 +144,14 @@ struct ServerDetailSheet: View {
                             )
                         }
 
+                        if endpoint.monitorStatus == "ONLINE", endpoint.keepalive.hasError {
+                            DetailCallout(
+                                icon: "exclamationmark.triangle.fill",
+                                color: DesignTokens.danger,
+                                message: keepaliveErrorCalloutMessage(endpoint)
+                            )
+                        }
+
                         // Only the missing case is a callout.  A configured
                         // path is a fact, and it now sits with the other host
                         // facts instead of taking a full-width banner.
@@ -682,6 +690,12 @@ struct ServerDetailSheet: View {
         return occupancyActionStarts
             ? "开始这台服务器上空闲 GPU 的占卡"
             : "结束整台服务器的占卡：正在占卡的 GPU 会一起停止，不会停止正在运行的任务。腾卡不必关它——Agent 申请时会自动让出所需的卡"
+    }
+
+    private func keepaliveErrorCalloutMessage(_ endpoint: EndpointRecord) -> String {
+        let count = max(endpoint.keepalive.errorGPUCount, 1)
+        let reason = endpoint.keepalive.message.map(localizedStateReason) ?? "占卡程序未能运行"
+        return "有 \(count) 张 GPU 的空闲占卡异常（\(reason)）。这些空闲卡当前没有保活负载，请检查该服务器工作目录下的 serverpilot-keepalive 与 Python 环境。"
     }
 }
 

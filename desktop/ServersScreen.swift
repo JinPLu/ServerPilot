@@ -1361,7 +1361,11 @@ private struct EndpointTableRow: View {
 
     /// A host that stopped answering leaves greyed readings behind; this says how old.
     private var statusLine: String {
-        guard isSnapshotFresh, status.tone == .fault, let age = lastReadingAge(endpoint) else { return status.word }
+        guard isSnapshotFresh,
+              endpoint.monitorStatus != "ONLINE",
+              status.tone == .fault,
+              let age = lastReadingAge(endpoint)
+        else { return status.word }
         return "\(status.word) · \(age)"
     }
 
@@ -1369,7 +1373,7 @@ private struct EndpointTableRow: View {
         VStack(alignment: .leading, spacing: 2) {
             Text(assignmentPrimary)
                 .font(Typography.rowPrimary)
-                .foregroundStyle(assignmentIsUnassigned ? DesignTokens.mutedInk : DesignTokens.ink)
+                .foregroundStyle(assignmentPrimaryColor)
                 .lineLimit(1)
                 .truncationMode(.tail)
             if let assignmentSecondary {
@@ -1462,8 +1466,20 @@ private struct EndpointTableRow: View {
         return assignmentDetail
     }
 
+    private var showsKeepaliveError: Bool {
+        isSnapshotFresh && endpoint.monitorStatus == "ONLINE" && endpoint.keepalive.hasError
+    }
+
     private var assignmentIsUnassigned: Bool {
-        primaryLease == nil && !endpoint.keepalive.isActive && !endpoint.keepalive.isTransitioning
+        primaryLease == nil
+            && !endpoint.keepalive.isActive
+            && !endpoint.keepalive.isTransitioning
+            && !showsKeepaliveError
+    }
+
+    private var assignmentPrimaryColor: Color {
+        if primaryLease == nil, showsKeepaliveError { return DesignTokens.danger }
+        return assignmentIsUnassigned ? DesignTokens.mutedInk : DesignTokens.ink
     }
 
     /// A GPU host names its hardware.  A scheduler endpoint names the pool
@@ -1494,6 +1510,7 @@ private struct EndpointTableRow: View {
     private var assignmentTitle: String {
         if let primaryLease { return primaryLease.projectID }
         if endpoint.keepalive.isActive || endpoint.keepalive.isTransitioning { return "空闲 · 占卡中" }
+        if showsKeepaliveError { return "占卡异常" }
         if hasUnattributedWorkload { return "外部进程" }
         if !isSnapshotFresh { return "任务未确认" }
         return "—"
@@ -1508,6 +1525,9 @@ private struct EndpointTableRow: View {
         if endpoint.keepalive.isActive {
             return "\(gpus.filter { $0.state == "KEEPALIVE" }.count) 张 GPU"
         }
+        if showsKeepaliveError {
+            return endpoint.keepalive.message ?? "\(max(endpoint.keepalive.errorGPUCount, 1)) 张 GPU 占卡失败"
+        }
         if hasUnattributedWorkload { return "服务器上检测到任务" }
         if !isSnapshotFresh { return "显示上次数据" }
         return gpus.isEmpty ? "无 GPU 任务" : "暂无运行任务"
@@ -1517,11 +1537,19 @@ private struct EndpointTableRow: View {
         if endpoint.keepalive.isActive || endpoint.keepalive.isTransitioning {
             return "\(assignmentTitle) · \(assignmentDetail)"
         }
+        if primaryLease == nil, showsKeepaliveError {
+            return "\(assignmentTitle) · \(assignmentDetail)"
+        }
         guard !leases.isEmpty else { return "\(assignmentTitle) · \(assignmentDetail)" }
-        return leases.map { lease in
+        let base = leases.map { lease in
             let task = lease.taskReference ?? lease.purpose ?? "未命名任务"
             return "\(lease.projectID) · \(task) · \(lease.gpuCount) GPU"
         }.joined(separator: "\n")
+        if showsKeepaliveError {
+            let reason = endpoint.keepalive.message ?? "\(max(endpoint.keepalive.errorGPUCount, 1)) 张 GPU 占卡失败"
+            return "\(base)\n占卡异常：\(reason)"
+        }
+        return base
     }
 
     private var availableGPUCount: Int {

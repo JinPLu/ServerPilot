@@ -441,11 +441,21 @@ struct ServerStatus {
         let state = order.first { candidate in gpus.contains { $0.state == candidate } }
         let free = gpus.filter(\.isPubliclyAvailable).count
         if state == nil, free > 0 {
-            word = "空闲"
-            tone = .free
+            if endpoint.keepalive.hasError {
+                word = "空闲 · 占卡异常"
+                tone = .fault
+            } else {
+                word = "空闲"
+                tone = .free
+            }
             return
         }
         let label = CardVocabulary.label(forState: state ?? gpus.first?.state ?? "UNKNOWN_STALE")
+        if endpoint.keepalive.hasError, free > 0 {
+            word = "\(label) · 占卡异常"
+            tone = .fault
+            return
+        }
         word = free > 0 ? "\(label) · \(free) 张空闲" : label
         switch state {
         case "RUNNING_MANAGED": tone = .working

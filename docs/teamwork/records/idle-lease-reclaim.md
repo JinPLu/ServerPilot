@@ -2,7 +2,7 @@
 status: active
 superseded-by:
 created: 2026-08-21
-updated: 2026-08-21
+updated: 2026-11-29
 ---
 
 # Record: 空闲租约两阶段回收与占卡可见性
@@ -103,4 +103,13 @@ updated: 2026-08-21
 - 看不到达到 5 分钟，或者跨过一次睡眠：重新计时，原安全属性在这种情况下继续成立。
 - 集群分配会真正释放作业，所以保留“失败即清零”，只补上跨睡眠的重新计时。
 - 数据不明时提醒保持原状，不算恢复。
+
+### 2026-11-29 — 开启占卡的服务器收紧空卡回收（10 分钟硬上限，心跳与 `keep_idle` 不可续留）
+
+云平台低利用率强制关机事件后，用户要求在调度器与项目两端收紧占卡空转约束（原话：“GPU任务只有在使用GPU时才申请，暂时不用就释放，不然会因为利用率低被强制关机”）。开启 `idle_keepalive` 的服务器上，工作负载租约会停掉占卡，如果允许心跳或 `keep_idle` 续留空卡，卡会长期停在 0% 负载。
+
+- 新增 `keepalive_idle_reclaim_seconds`（默认 600s，可配置 60–3600s）：对 `keepalive_policy == "idle_keepalive"` 的端点，连续无计算进程达到 `min(常规窗口, keepalive_idle_reclaim_seconds)` 直接回收；`protected_endpoints` 不再因 `gpu_status(task)` 心跳豁免这类服务器上的全空租约，`_keep_idle_cards` 对其恒返回 `windows_left = 0` 且不写 `lease.keep_idle` 审计。
+- 移除 `_reconcile_idle_lease` 中提醒删除后残留的 `idle_seconds < alert_after` 早退，确保短于 10 分钟的 `keepalive_idle_reclaim_seconds` 可按期生效。
+- 运行中进程与采集过期 fail-closed 保护不变；未开启占卡的服务器保持 30/60 分钟与 3 个推迟窗口。
+- `gpu_apply` 与单源 `agent_contract.py` 明确声明该硬上限；同轮补齐 App 列表/总览/详情页的「占卡异常」显式告警，并对后台重复的相同 keepalive 失败日志按 5 分钟节流，避免 helper 失效静默数小时。
 

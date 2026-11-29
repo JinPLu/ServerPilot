@@ -375,6 +375,11 @@ class InventoryConfig(BaseModel):
     # and 4% ran past thirty, so this returns cards without taking many that
     # were about to be used again.
     idle_card_reclaim_seconds: int = Field(default=1800, ge=120, le=604800)
+    # On a server with keepalive enabled, a workload lease stops ServerPilot's
+    # own hold and leaves an idle card at 0% load, risking cloud low-utilization
+    # shutdown. Reclaim such idle cards unconditionally after this window;
+    # neither heartbeats nor repeating gpu_apply may postpone it.
+    keepalive_idle_reclaim_seconds: int = Field(default=600, ge=60, le=3600)
     # How long a GPU stays off limits to a fresh keepalive worker after the
     # workload lease that held it was released.  Releasing is the only "the
     # owner is done" signal the control plane has, and a staged job's gap

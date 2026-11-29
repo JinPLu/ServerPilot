@@ -6648,18 +6648,24 @@ class BrokerService:
             )).all()
             at_risk = []
             working_endpoints = self._working_endpoints(session, cards, now)
+            keepalive_endpoints = self._keepalive_enforced_endpoints(session, cards)
             for card in cards:
                 idle_since = self._idle_anchor(card, now)
                 if idle_since is None:
                     continue
+                endpoint_id = session.get(GPUDevice, card.gpu_id).endpoint_id
+                keepalive_enabled = endpoint_id in keepalive_endpoints
                 reclaim_at = idle_since + timedelta(seconds=self._card_reclaim_after_seconds(
                     card,
-                    working=session.get(GPUDevice, card.gpu_id).endpoint_id in working_endpoints,
+                    working=endpoint_id in working_endpoints,
+                    keepalive_enabled=keepalive_enabled,
                 ))
                 at_risk.append({
                     "gpu_id": self._gpu_uuid(session, card.gpu_id),
                     "reclaim_at": _iso(reclaim_at),
-                    "windows_left": MAX_KEEP_IDLE_WINDOWS - card.keep_idle_windows,
+                    "windows_left": (
+                        0 if keepalive_enabled else max(0, MAX_KEEP_IDLE_WINDOWS - card.keep_idle_windows)
+                    ),
                 })
             result: dict[str, Any] = {
                 "lease_id": lease.id, "state": lease.state, "task": lease.task_ref,
@@ -8845,10 +8851,58 @@ class BrokerService:
 
         return session.get(GPUDevice, gpu_id).gpu_uuid
 
+    @staticmethod
+    def _endpoint_enforces_keepalive_idle_reclaim(endpoint: Endpoint | None) -> bool:
+        """Whether idle workload cards on this server must be reclaimed strictly.
+
+        On a server with keepalive enabled, claiming a card stops ServerPilot's
+        own occupancy worker. Leaving that card idle exposes the host to 0% load
+        and forced shutdown, so idle cards here have a short hard reclaim window
+        and cannot be postponed by heartbeats or keep_idle.
+        """
+
+        return endpoint is not None and endpoint.keepalive_policy == "idle_keepalive"
+
+    def _keepalive_enforced_endpoints(
+        self, session: Session, resources: Iterable[LeaseResource]
+    ) -> set[str]:
+        """Servers among these cards whose keepalive policy forbids holding idle cards."""
+
+        endpoint_ids = {session.get(GPUDevice, resource.gpu_id).endpoint_id for resource in resources}
+        return {
+            endpoint_id
+            for endpoint_id in endpoint_ids
+            if self._endpoint_enforces_keepalive_idle_reclaim(session.get(Endpoint, endpoint_id))
+        }
+
+    def lease_keepalive_idle_reclaim_seconds(self, lease_id: str) -> int | None:
+        """Hard idle reclaim window when this lease holds cards on a keepalive server."""
+
+        def operation(session: Session) -> int | None:
+            cards = session.scalars(
+                select(LeaseResource).where(
+                    LeaseResource.lease_id == lease_id, LeaseResource.active.is_(True)
+                )
+            ).all()
+            if not cards or not self._keepalive_enforced_endpoints(session, cards):
+                return None
+            return min(
+                self.inventory.keepalive_idle_reclaim_seconds,
+                self.inventory.idle_card_reclaim_seconds,
+                self.inventory.idle_lease_reclaim_seconds,
+            )
+
+        return self._read(operation)
+
     def _keep_idle_cards(
         self, session: Session, lease: Lease, actor: ActorContext, now: datetime
     ) -> list[dict[str, Any]]:
-        """Extend each idle card one window past now, up to the limit."""
+        """Extend each idle card one window past now, up to the limit.
+
+        Cards on keepalive-enabled servers have zero extension windows: keeping
+        them idle stops ServerPilot's own hold and exposes the host to low-load
+        shutdown.
+        """
 
         window = self.inventory.idle_card_reclaim_seconds
         held = session.scalars(
@@ -8857,23 +8911,33 @@ class BrokerService:
             )
         ).all()
         working_endpoints = self._working_endpoints(session, held, now)
+        keepalive_endpoints = self._keepalive_enforced_endpoints(session, held)
         cards = [card for card in held if card.idle_since is not None]
         kept: list[dict[str, Any]] = []
         changed: list[str] = []
         for card in cards:
             idle_since = self._idle_anchor(card, now) or now
-            elapsed = int((now - idle_since).total_seconds())
-            windows = min(MAX_KEEP_IDLE_WINDOWS, elapsed // window + 2)
-            if windows > card.keep_idle_windows:
-                card.keep_idle_windows = windows
-                changed.append(card.gpu_id)
+            endpoint_id = session.get(GPUDevice, card.gpu_id).endpoint_id
+            keepalive_enabled = endpoint_id in keepalive_endpoints
+            working = endpoint_id in working_endpoints
+            if keepalive_enabled:
+                card.keep_idle_windows = 0
+                windows_left = 0
+            else:
+                elapsed = int((now - idle_since).total_seconds())
+                windows = min(MAX_KEEP_IDLE_WINDOWS, elapsed // window + 2)
+                if windows > card.keep_idle_windows:
+                    card.keep_idle_windows = windows
+                    changed.append(card.gpu_id)
+                windows_left = MAX_KEEP_IDLE_WINDOWS - card.keep_idle_windows
             kept.append({
                 "gpu_id": self._gpu_uuid(session, card.gpu_id),
                 "reclaim_at": _iso(idle_since + timedelta(seconds=self._card_reclaim_after_seconds(
                     card,
-                    working=session.get(GPUDevice, card.gpu_id).endpoint_id in working_endpoints,
+                    working=working,
+                    keepalive_enabled=keepalive_enabled,
                 ))),
-                "windows_left": MAX_KEEP_IDLE_WINDOWS - card.keep_idle_windows,
+                "windows_left": windows_left,
             })
         if changed:
             self._audit(
@@ -8888,12 +8952,19 @@ class BrokerService:
             )
         return kept
 
-    def _card_reclaim_after_seconds(self, resource: LeaseResource, *, working: bool) -> int:
+    def _card_reclaim_after_seconds(
+        self, resource: LeaseResource, *, working: bool, keepalive_enabled: bool = False
+    ) -> int:
         """Idle time after which this card goes, counting windows its holder kept.
 
         ``working`` says a card on the same server is in use. Then this card is
         one the job has stopped needing, not a pause in the job, and it goes
         sooner, whether or not the holder is still checking in.
+
+        ``keepalive_enabled`` says this server runs idle keepalive. Then holding
+        a card idle suppresses keepalive and exposes the host to low-utilization
+        shutdown, so the card is reclaimed after ``keepalive_idle_reclaim_seconds``
+        (never longer than the ordinary base) and ignores ``keep_idle_windows``.
         """
 
         base = (
@@ -8901,6 +8972,8 @@ class BrokerService:
             if working
             else self.inventory.idle_lease_reclaim_seconds
         )
+        if keepalive_enabled:
+            return min(base, self.inventory.keepalive_idle_reclaim_seconds)
         return base * max(1, resource.keep_idle_windows)
 
     def _working_endpoints(
@@ -8988,7 +9061,6 @@ class BrokerService:
         if not resources:
             return
 
-        alert_after = self.inventory.idle_lease_alert_seconds
         reclaim_after = self.inventory.idle_lease_reclaim_seconds
         # Asked per server, because a lease may span several. A card idle next
         # to a working card on its own server is a card this claim is not
@@ -8996,14 +9068,20 @@ class BrokerService:
         # between batches, or one still being prepared, and then the only
         # evidence left is whether the holder was heard from -- a process on
         # some other server says nothing about this one.
+        #
+        # Servers with keepalive enabled opt out of heartbeat protection: while
+        # a workload lease holds a card idle, ServerPilot's keepalive is stopped
+        # and the card sits at 0% load, so heartbeats must not hold idle cards.
         by_endpoint: dict[str, list[LeaseResource]] = defaultdict(list)
         for resource in resources:
             by_endpoint[session.get(GPUDevice, resource.gpu_id).endpoint_id].append(resource)
+        keepalive_endpoints = self._keepalive_enforced_endpoints(session, resources)
         working_endpoints = self._working_endpoints(session, resources, now)
         protected_endpoints = {
             endpoint_id
             for endpoint_id, cards in by_endpoint.items()
             if endpoint_id not in working_endpoints
+            and endpoint_id not in keepalive_endpoints
             and self._lease_liveness_age_seconds(session, lease, cards, now) < reclaim_after
         }
         endpoint_of = {
@@ -9019,16 +9097,18 @@ class BrokerService:
             if anchor is None:
                 resource.keep_idle_windows = 0
                 continue
-            idle_seconds = (now - anchor).total_seconds()
-            if idle_seconds < alert_after:
-                continue
             if idle is None:
                 # Nothing is known right now: not a recovery, and not grounds to act.
                 continue
-            working = endpoint_of[resource.id] in working_endpoints
+            endpoint_id = endpoint_of[resource.id]
+            keepalive_enabled = endpoint_id in keepalive_endpoints
+            working = endpoint_id in working_endpoints
+            idle_seconds = (now - anchor).total_seconds()
             if (
-                idle_seconds >= self._card_reclaim_after_seconds(resource, working=working)
-                and endpoint_of[resource.id] not in protected_endpoints
+                idle_seconds >= self._card_reclaim_after_seconds(
+                    resource, working=working, keepalive_enabled=keepalive_enabled
+                )
+                and endpoint_id not in protected_endpoints
             ):
                 reclaimed.append(resource)
 

@@ -12,7 +12,14 @@ from datetime import timedelta
 import pytest
 from sqlalchemy import select
 
-from serverpilot.models import GPUDevice, Lease, LeaseResource
+from serverpilot.models import (
+    AuditEvent,
+    Endpoint,
+    GPUDevice,
+    Lease,
+    LeaseResource,
+    TelemetryCurrent,
+)
 from serverpilot.schemas import RequestCreate
 from serverpilot.service import ActorContext, BrokerError
 from serverpilot.timeutil import utcnow
@@ -446,3 +453,146 @@ def test_take_over_never_claims_fresh_cards_for_another_projects_task(routine) -
     assert _free(tools.gpu_status()) == 1
     # Without take_over the name is simply this project's own new task.
     assert tools.gpu_apply(task="同名任务")["ok"] is True
+
+
+def _enable_keepalive_policy(service, endpoint_id: str = "endpoint-a") -> None:  # type: ignore[no-untyped-def]
+    def write(session) -> None:  # type: ignore[no-untyped-def]
+        endpoint = session.get(Endpoint, endpoint_id)
+        assert endpoint is not None
+        endpoint.keepalive_adapter_id = "server-script-v1"
+        endpoint.keepalive_policy = "idle_keepalive"
+
+    service._write(write)
+
+
+def test_keepalive_server_reclaims_wholly_idle_lease_despite_heartbeats(routine) -> None:  # type: ignore[no-untyped-def]
+    """On a keepalive-enabled server, heartbeats must not hold idle cards at 0% load."""
+
+    _enable_keepalive_policy(routine)
+    routine.ingest_observation(observation(count=2))
+    applied = tools.gpu_apply(task="保活服空转")
+    lease_id = applied["lease_id"]
+    limit = routine.inventory.keepalive_idle_reclaim_seconds
+    assert applied["idle_reclaim_seconds"] == limit
+    assert "heartbeats do not hold idle cards" in applied["next"]
+
+    # Even with a fresh heartbeat via gpu_status(task), crossing the keepalive
+    # idle window reclaims the lease on the next fresh empty observation.
+    _age_idle(routine, lease_id, limit + 5)
+    view = tools.gpu_status(task="保活服空转")
+    assert len(view["at_risk"]) == 1
+    assert view["at_risk"][0]["windows_left"] == 0
+
+    routine.ingest_observation(observation(count=2))
+    assert _active_gpu_ids(routine, lease_id) == set()
+    assert _free(tools.gpu_status()) == 2
+    ended = tools.gpu_status(task="保活服空转")
+    assert "ended" in ended
+    assert ended["changes"][0]["action"] == "idle_reclaimed"
+
+
+def test_keepalive_server_disallows_keep_idle_on_partial_idle_cards(routine) -> None:  # type: ignore[no-untyped-def]
+    """Repeating gpu_apply or keep_idle cannot postpone reclaim on a keepalive server."""
+
+    _enable_keepalive_policy(routine)
+    routine.ingest_observation(observation(count=2))
+    lease_id = tools.gpu_apply(task="保活服半空", gpu_count=2)["lease_id"]
+    routine.ingest_observation(_running_on_first_card(routine, lease_id, count=2))
+    idle = max(_active_gpu_ids(routine, lease_id))
+    limit = routine.inventory.keepalive_idle_reclaim_seconds
+
+    def age_card(seconds: int) -> None:
+        def write(session) -> None:  # type: ignore[no-untyped-def]
+            session.scalar(select(LeaseResource).where(
+                LeaseResource.lease_id == lease_id, LeaseResource.gpu_id == idle
+            )).idle_since = utcnow() - timedelta(seconds=seconds)
+
+        routine._write(write)
+
+    age_card(limit - 5)
+    # Repeat gpu_apply (sets keep_idle=True) and explicit keep_idle heartbeat.
+    repeated = tools.gpu_apply(task="保活服半空", gpu_count=2)
+    assert repeated["existing"] is True
+    assert repeated["idle_reclaim_seconds"] == limit
+    kept = routine.record_lease_heartbeat(ACTOR, lease_id, keep_idle=True)["kept_idle"]
+    assert [item["windows_left"] for item in kept if idle.endswith(item["gpu_id"])] == [0]
+    assert _card(routine, lease_id, idle).keep_idle_windows == 0
+    keep_idle_audits = routine._read(lambda session: session.scalars(
+        select(AuditEvent).where(
+            AuditEvent.resource_id == lease_id, AuditEvent.action == "lease.keep_idle"
+        )
+    ).all())
+    assert keep_idle_audits == []
+
+    # Crossing the keepalive idle window reclaims the idle card while keeping the busy one.
+    age_card(limit + 5)
+    routine.ingest_observation(_running_on_first_card(routine, lease_id, count=2))
+    assert idle not in _active_gpu_ids(routine, lease_id)
+    assert len(_active_gpu_ids(routine, lease_id)) == 1
+
+
+def test_keepalive_idle_reclaim_honors_window_shorter_than_alert_threshold(routine, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """A 5-minute keepalive idle limit must not be blocked by the 10-minute alert window."""
+
+    _enable_keepalive_policy(routine)
+    monkeypatch.setattr(routine.inventory, "keepalive_idle_reclaim_seconds", 300)
+    routine.ingest_observation(observation(count=1))
+    applied = tools.gpu_apply(task="五分钟回收")
+    lease_id = applied["lease_id"]
+    assert applied["idle_reclaim_seconds"] == 300
+
+    _age_idle(routine, lease_id, 305)
+    tools.gpu_status(task="五分钟回收")
+    routine.ingest_observation(observation(count=1))
+    assert _active_gpu_ids(routine, lease_id) == set()
+
+
+def test_keepalive_server_never_reclaims_running_or_stale_cards(routine) -> None:  # type: ignore[no-untyped-def]
+    """Fail-closed safety still holds: running cards and stale telemetry are never reclaimed."""
+
+    _enable_keepalive_policy(routine)
+    routine.ingest_observation(observation(count=2))
+    running_id = tools.gpu_apply(task="运行中不回收")["lease_id"]
+    idle_id = tools.gpu_apply(task="过期不回收")["lease_id"]
+    routine.ingest_observation(_running_on_first_card(routine, running_id, count=2))
+
+    # Running card has no idle streak and stays active even when aged on lease heartbeat.
+    _age_idle(routine, running_id, routine.inventory.keepalive_idle_reclaim_seconds + 5)
+    routine.ingest_observation(_running_on_first_card(routine, running_id, count=2))
+    assert len(_active_gpu_ids(routine, running_id)) == 1
+    assert _card(routine, running_id, next(iter(_active_gpu_ids(routine, running_id)))).idle_since is None
+
+    # Stale telemetry on the idle card prevents reclaim even past the keepalive window.
+    idle_gpu_id = next(iter(_active_gpu_ids(routine, idle_id)))
+    _age_idle(routine, idle_id, routine.inventory.keepalive_idle_reclaim_seconds + 5)
+
+    def make_stale(session) -> None:  # type: ignore[no-untyped-def]
+        telemetry = session.get(TelemetryCurrent, idle_gpu_id)
+        assert telemetry is not None
+        telemetry.observed_at = utcnow() - timedelta(seconds=routine.collector.stale_after_seconds + 60)
+
+    routine._write(make_stale)
+    # Ingesting another endpoint triggers global lease reconciliation while
+    # endpoint-a's telemetry remains stale.
+    routine.ingest_observation(observation("endpoint-b", count=1))
+    assert idle_gpu_id in _active_gpu_ids(routine, idle_id)
+
+
+def test_mixed_lease_enforces_strict_reclaim_only_on_keepalive_server(routine) -> None:  # type: ignore[no-untyped-def]
+    """On a multi-server lease, only cards on the keepalive-enabled server lose heartbeat protection."""
+
+    _enable_keepalive_policy(routine, "endpoint-a")
+    routine.ingest_observation(observation(count=1))
+    lease_id = tools.gpu_apply(task="混合两机")["lease_id"]
+    second = _hold_cards_on_second_server(routine, lease_id)
+    routine.ingest_observation(observation("endpoint-b", count=1))
+    first = (_active_gpu_ids(routine, lease_id) - {second}).pop()
+
+    limit = routine.inventory.keepalive_idle_reclaim_seconds
+    _age_idle(routine, lease_id, limit + 5)
+    routine.record_lease_heartbeat(ACTOR, lease_id)
+    routine.ingest_observation(observation(count=1))
+    routine.ingest_observation(observation("endpoint-b", count=1))
+
+    assert first not in _active_gpu_ids(routine, lease_id)
+    assert second in _active_gpu_ids(routine, lease_id)

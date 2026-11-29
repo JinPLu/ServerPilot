@@ -1154,18 +1154,30 @@ async def gpu_apply(
     except BrokerClientError as exc:
         return _refusal(exc)
     lease = payload["lease"]
+    idle_reclaim = payload.get("idle_reclaim_seconds")
+    if isinstance(idle_reclaim, int) and idle_reclaim > 0:
+        minutes = max(1, idle_reclaim // 60)
+        next_step = (
+            f"Enter each server in servers[] and start the job now. This server has keepalive "
+            f"enabled: cards without a running process are reclaimed after {minutes} min "
+            f"(heartbeats do not hold idle cards). Call gpu_release(task, outcome) when it ends."
+        )
+    else:
+        next_step = (
+            "Enter each server in servers[] and start the job now. While it runs, call "
+            "gpu_status(task) within heartbeat_within_seconds; call gpu_release(task, outcome) "
+            "when it ends, or if the next run will not start soon."
+        )
     answer = {
         "ok": True,
         "lease_id": lease["id"],
         "existing": bool(payload.get("existing")),
         "heartbeat_within_seconds": payload.get("heartbeat_within_seconds"),
         "servers": _cards_by_server(lease),
-        "next": (
-            "Enter each server in servers[] and start the job now. While it runs, call "
-            "gpu_status(task) within heartbeat_within_seconds; call gpu_release(task, outcome) "
-            "when it ends, or if the next run will not start soon."
-        ),
+        "next": next_step,
     }
+    if isinstance(idle_reclaim, int) and idle_reclaim > 0:
+        answer["idle_reclaim_seconds"] = idle_reclaim
     if payload.get("added_gpu_ids"):
         # A running process cannot see cards that were not there when it started.
         answer["restart_required"] = True

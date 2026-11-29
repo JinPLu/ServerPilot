@@ -1054,6 +1054,11 @@ def create_app(
         project_ids=frozenset(),
     )
 
+    # Throttle repeated identical keepalive reconcile failures per endpoint so
+    # a broken helper does not flood daemon.log every collection cycle while
+    # still preserving the first diagnostic and any change in cause.
+    reconcile_failure_log: dict[str, tuple[str, float]] = {}
+
     async def reconcile_collected(endpoint: Any, result: dict[str, Any]) -> None:
         # An explicit action or the previous collection cycle may still be
         # coordinating this endpoint. Do not queue a duplicate; the next
@@ -1068,9 +1073,24 @@ def create_app(
                 endpoint.id,
                 idempotency_key=f"keepalive-reconcile:{endpoint.id}:{key_suffix}",
             )
+        except BrokerError as exc:
+            cause = str(exc.__context__) if exc.__context__ is not None else exc.message
+            signature = f"{exc.code}:{cause}"
+            now_mono = time.monotonic()
+            previous = reconcile_failure_log.get(endpoint.id)
+            if previous is None or previous[0] != signature or now_mono - previous[1] >= 300.0:
+                logger.warning(
+                    "keepalive reconcile failed for %s (%s): %s",
+                    endpoint.id,
+                    exc.code,
+                    cause,
+                )
+                reconcile_failure_log[endpoint.id] = (signature, now_mono)
         except Exception:
             # The next collection tries again; say so rather than fail in silence.
             logger.exception("keepalive reconcile failed for %s", endpoint.id)
+        else:
+            reconcile_failure_log.pop(endpoint.id, None)
 
     async def observe_endpoint_forever(endpoint: Any) -> None:
         """One endpoint's own probe loop. Nothing here is shared with another.
@@ -1521,8 +1541,20 @@ def create_app(
                     raise
                 raise explained_no_capacity(actor, exc, body.gpu_count) from None
         # Only a quiet lease needs this, and a holder cannot pace itself
-        # against a limit nobody told it.
-        return {**claimed, "heartbeat_within_seconds": service.inventory.idle_lease_reclaim_seconds}
+        # against a limit nobody told it. Keepalive servers also carry a strict
+        # idle-reclaim cap that heartbeats cannot extend.
+        response: dict[str, Any] = {
+            **claimed,
+            "heartbeat_within_seconds": service.inventory.idle_lease_reclaim_seconds,
+        }
+        lease_data = claimed.get("lease")
+        if isinstance(lease_data, dict) and isinstance(lease_data.get("id"), str):
+            strict_idle = await service.in_domain(
+                service.lease_keepalive_idle_reclaim_seconds, lease_data["id"]
+            )
+            if strict_idle is not None:
+                response["idle_reclaim_seconds"] = strict_idle
+        return response
 
     @app.post("/api/v2/leases/heartbeat")
     def heartbeat(body: HeartbeatBody, actor: ApiActor) -> dict[str, Any]:

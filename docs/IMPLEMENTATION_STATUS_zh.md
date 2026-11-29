@@ -1,9 +1,22 @@
 # ServerPilot 当前实现与验证状态
 
-更新时间：2026-11-21（Asia/Taipei）
+更新时间：2026-11-29（Asia/Taipei）
 
-当前包装版本为 `5.7.0`。下方最新条目是当前交付状态，
+当前包装版本为 `5.7.0`（含 `Unreleased` 加固改动）。下方最新条目是当前交付状态，
 更早日期的验证条目保留为实施证据，不能替代本轮现场结论。
+
+## 开启占卡的服务器收紧空卡回收并显式暴露占卡异常（2026-11-29，Unreleased）
+
+起因：云主机在低 GPU 利用率下会被平台强制关机；用户明确要求“GPU 任务只有在使用 GPU 时才申请，暂时不用就释放”。对当前实现排查出两处缺口：一是开启 `idle_keepalive` 的服务器上，租约会先停掉占卡，但原有空卡回收窗口为 30 / 60 分钟且允许心跳无限保活全空租约或重复 `gpu_apply` 最多推迟 3 个窗口；二是远端占卡 helper 失效时，App 列表与总览仍显示「空闲 / —」、详情页无顶部红条，且后台每轮采集打印完整 traceback 刷爆日志。
+
+改动：
+- 调度与配置：`InventoryConfig` 新增 `keepalive_idle_reclaim_seconds`（默认 600 秒，范围 60–3600）。`service.py` 通过 `_endpoint_enforces_keepalive_idle_reclaim` 统一判定：在 `keepalive_policy == "idle_keepalive"` 的服务器上，无计算进程的卡按 `min(常规窗口, keepalive_idle_reclaim_seconds)` 硬回收；`protected_endpoints` 不再因心跳豁免此类服务器上的空租约；`_keep_idle_cards` 不允许增加 `keep_idle_windows` 且 `windows_left` 恒为 0；移除 `_reconcile_idle_lease` 中残留的 `idle_seconds < alert_after` 拦截，避免短回收窗口被 600 秒阈值挡住。保留原有运行中进程与采集过期 fail-closed 保护。未开启占卡的服务器行为不变。
+- REST / MCP 与契约：`POST /api/v2/leases` 与 `gpu_apply` 对落到占卡服务器的租约返回 `idle_reclaim_seconds` 并在 `next` 明确告知 10 分钟硬回收、心跳不续留空卡；`agent_contract.py` 同步写明该规则（预算由 3000 调至 3200，现 3159 字符），重新渲染三份生成物。
+- 日志节流：`api.py` 的 `reconcile_collected` 对已知 `BrokerError` 改记单行告警（保留底层远端原因，不对外泄露），相同错误每 5 分钟最多记一次，恢复后清零。
+- App 显式告警：`EndpointKeepaliveSummary` 新增 `hasError` 并修复 `coverageSummary` 在 `errorGPUCount > 0` 时被覆写为「等待空闲 GPU」的缺陷；`ServerStatus`、`ServerActivity`、服务器列表行与服务器详情顶部红条直接暴露「占卡异常」及原因。
+
+验证：Python 全量 866 项通过（其中 2 项在清除 shell 代理并同步本地 `.venv` 5.7.0 元数据后复跑全绿；新增 6 项端到端/MCP 用例覆盖占卡服心跳不续命空卡、半空 `keep_idle` 禁用与 `windows_left=0`、短于 10 分钟的回收窗口、运行中与过期遥测 fail-closed、跨机混合租约仅对占卡服严控、以及 `gpu_apply` 返回 `idle_reclaim_seconds` 与 `next` 提示）；`uv run ruff check .`、`serverpilot mcp policy --check`、`git diff --check` 全绿；Swift `ServerPilotCore` 98 项通过（新增 `EndpointKeepaliveSummary.hasError` 与 `coverageSummary` 异常展示断言）；`zsh desktop/update-macos-app.sh` 与 `zsh desktop/verify-macos-app.sh` 通过（本机正式后端与根目录 `ServerPilot.app` 已切换至新构建并验证通过），各本机客户端全局规则块已同步刷新。
+未验证：未连接真实 GPU。
 
 ## 占卡加入 CPU 目标；补内存不再卡住 GPU（2026-11-21，5.7.0）
 
