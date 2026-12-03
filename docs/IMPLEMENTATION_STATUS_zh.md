@@ -1,9 +1,18 @@
 # ServerPilot 当前实现与验证状态
 
-更新时间：2026-11-29（Asia/Taipei）
+更新时间：2026-12-04（Asia/Taipei）
 
-当前包装版本为 `5.7.1`。下方最新条目是当前交付状态，
+当前包装版本为 `6.1.0`。下方最新条目是当前交付状态，
 更早日期的验证条目保留为实施证据，不能替代本轮现场结论。
+
+## MCP 多项目隔离、Antigravity/Gemini CLI 接入与代码/App 精简（2026-12-04，6.1.0）
+
+改动：
+- MCP 与项目会话隔离：`gpu_status`、`gpu_apply`、`gpu_queue`、`gpu_release` 全部支持显式传入 `project`，会话按 `(MCP 进程, project)` 隔离，修复无 MCP roots/workspace cwd 客户端（如 Antigravity）的 `project_required` 死锁与共享进程跨项目串租约，并为缺失项目等错误补充可执行 `error.next`；同步更新契约与三份生成物。
+- Antigravity 与 Gemini CLI 一等支持：`serverpilot mcp install` / `mcp config` / `mcp policy` 支持直接配置 Antigravity（`~/.gemini/antigravity/mcp_config.json`、`~/.gemini/config/mcp_config.json`，含悬空符号链接与非 UTF-8 配置容错）与 Gemini CLI（`~/.gemini/settings.json`），规则去重同步至 `~/.gemini/GEMINI.md`；更新 README 与 MCP 指南。
+- 桌面端、CLI 与后端精简：App 移除未使用的手动申请 GPU 与手动改派界面（保留总览、服务器池、单机历史趋势图、菜单栏弹窗、任务甘特图/归还/取消、占卡管理及 Slurm/插件视图），剥离正式 `ServerPilot.app` 中的测试夹具并去掉 `UserNotifications` 链接；CLI 移除冗余手动操作子命令与旧版 `import-servers` / `gpu-broker` 兼容入口；移除未使用的 `prometheus-client` 依赖并同步 `uv.lock`；清理已被取代的历史文档。
+
+验证：全量 Python 测试（含 `test_release_metadata.py`）、Ruff、`serverpilot mcp policy --check`、Swift 测试、`scripts/release_metadata.py` tag 与发布说明校验，以及本机 `update-macos-app.sh` / `verify-macos-app.sh` 与 `mcp policy --install` 闭环验证均通过。
 
 ## Agent 派发任务“起不动”的排查与修复（2026-11-29，6.0.0）
 

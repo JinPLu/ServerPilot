@@ -8,6 +8,7 @@
 
 ## Project current state
 
+- **6.1.0（12 月 4 日）**：四个 MCP 工具全部支持显式 `project` 并按 `(MCP 进程, project)` 隔离多项目会话，修复 Antigravity 等无 workspace root 客户端的 `project_required` 死锁；`mcp install` / `config` / `policy` 原生支持 Antigravity 与 Gemini CLI（含 `~/.gemini/GEMINI.md` 规则同步与悬空符号链接/非 UTF-8 容错）；按批准范围精简 App（移除手动申请/改派 UI、测试夹具与 `UserNotifications` 链接）、CLI（移除冗余手动命令及 `import-servers`/`gpu-broker` 兼容）与 `prometheus-client` 依赖，并重写 6.0.0/6.1.0 更新日志。
 - **6.0.0（11 月 29 日，派发排查）**：用户反映 Agent“老是起不动任务”。查明主因是分组内 `server_id` 被忽略，数据只在某台机器上的任务反复拿到同组别的机器（一个任务空转 25 小时、80 次）；用户选“允许指定”，并要求记下 SSH 报错原文、长期失败的服务器降频探测，均已实现。证据与未验证项见[状态文档](../IMPLEMENTATION_STATUS_zh.md)同日条目。
 - **6.0.0（11 月 29 日）**：任务排队（MCP `gpu_queue`，ServerPilot 在直连服务器上启动、看守、归还）、按服务器排线路（单卡作业铺满空卡、卡数范围、保守补空隙）、任务页甘特图，方向由用户选定并推翻“不排队”。第二轮按推荐补上作业依赖 `after`、项目轮流、`gpu_apply` 不占排队预留、登录 shell、重试、启动中途重启接回、有作业时阻止 Mac 空闲睡眠。真实服务器试跑通过，已随 6.0.0 发布；待定项第 5、7–12 项未做。见[计划](plans/task-queue-and-lanes.md)。
 - **5.7.1（11 月 29 日）**：占卡服务器空卡回收、异常可见性与轻量跨用户部署加固——对开启 `idle_keepalive` 的服务器，无计算进程的卡连续空闲 10 分钟（`keepalive_idle_reclaim_seconds`）即强制回收，`gpu_status(task)` 心跳与重复 `gpu_apply` 不可续留空卡，`gpu_apply` 与 Agent 契约同步说明；App 总览、服务器列表行与详情页显式标红「占卡异常」并修复 `coverageSummary` 漏报异常的缺陷，后台重复 keepalive 失败日志改为节流单行告警；新增 `serverpilot keepalive install` / `wrapper`（~80 KB 轻量包、零硬编码路径、已删环境按驱动 CUDA 版本自愈探测）。见[空闲回收记录](records/idle-lease-reclaim.md)与[状态文档](../IMPLEMENTATION_STATUS_zh.md)顶部条目。
