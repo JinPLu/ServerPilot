@@ -357,8 +357,6 @@ func formattedTimestamp(_ value: String?) -> String {
 // ---- shared across the overview, the server table and the menu bar ----
 
 extension Notification.Name {
-    /// The menu bar asks the window to open its claim sheet.
-    static let serverPilotRequestClaim = Notification.Name("serverPilotRequestClaim")
     static let serverPilotOpenSettings = Notification.Name("serverPilotOpenSettings")
 }
 

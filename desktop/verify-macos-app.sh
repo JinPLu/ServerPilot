@@ -7,6 +7,7 @@ app_bundle="${1:-${project_root}/ServerPilot.app}"
 frontend="${app_bundle}/Contents/MacOS/ServerPilot"
 inventory="${app_bundle}/Contents/Resources/configs/inventory.yaml"
 runtime_root="${app_bundle}/Contents/Resources/ServerPilotRuntime"
+fixtures_root="${app_bundle}/Contents/Resources/Fixtures"
 info_plist="${app_bundle}/Contents/Info.plist"
 
 if [[ "${app_bundle:a}" != "${project_root}/ServerPilot.app" ]]; then
@@ -29,6 +30,10 @@ if [[ ! -x "${frontend}" ]]; then
 fi
 if [[ -e "${runtime_root}" ]]; then
   print -u2 "App must not bundle ServerPilotRuntime; the installed CLI is the only backend"
+  exit 1
+fi
+if [[ -e "${fixtures_root}" ]]; then
+  print -u2 "App must not bundle Fixtures"
   exit 1
 fi
 

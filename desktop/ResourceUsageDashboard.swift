@@ -5,7 +5,6 @@ import SwiftUI
 /// project hid exactly the thing a person came to read.
 struct ResourceUsageDashboard: View {
     @ObservedObject var store: BrokerStore
-    let claimGPU: () -> Void
 
     /// A queued job's lease is drawn with its job, not as a task card.
     private var jobLeaseIDs: Set<String> { Set(store.snapshot.jobs.compactMap(\.leaseID)) }
@@ -32,15 +31,8 @@ struct ResourceUsageDashboard: View {
 
     var body: some View {
         if ordered.isEmpty && store.snapshot.jobs.isEmpty {
-            VStack(spacing: 12) {
-                ContentUnavailableView("当前没有资源分配。", systemImage: "square.stack.3d.up.slash")
-                    .frame(maxHeight: 180)
-                Button("申请 GPU", action: claimGPU)
-                    .buttonStyle(PrimaryActionButtonStyle())
-                    .disabled(!store.allowsMutations)
-                    .help(store.allowsMutations ? "申请空闲 GPU" : store.mutationUnavailableReason)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            ContentUnavailableView("当前没有资源分配。", systemImage: "square.stack.3d.up.slash")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ScrollView {
                 // Progress and the line at now move with the clock, not only
@@ -103,7 +95,6 @@ struct ResourceUsageDashboard: View {
 
 private struct TaskCard: View {
     @ObservedObject var store: BrokerStore
-    @State private var showsReassignment = false
     let lease: LeaseRecord
 
     private var isRunning: Bool { lease.runtimeState == "RUNNING" }
@@ -229,21 +220,11 @@ private struct TaskCard: View {
                         .accessibilityLabel("所在服务器近 1 小时的 GPU 利用率")
                         .accessibilityValue(percentageLabel(serverTrend.latest))
                     }
-                    VStack(spacing: 6) {
-                        Button(store.releasingLeaseIDs.contains(lease.id) ? "归还中" : "归还", action: release)
-                            .buttonStyle(SecondaryActionButtonStyle())
-                            .disabled(!store.allowsMutations || store.releasingLeaseIDs.contains(lease.id))
-                            .help(store.allowsMutations ? (lease.allocations.contains { $0.releaseGranularity == "allocation" } ? "归还整个分配，提供方可能终止其中的程序" : "归还 GPU，并结束这个任务卡上的进程") : store.mutationUnavailableReason)
-                        Button("改派") { showsReassignment = true }
-                            .buttonStyle(SecondaryActionButtonStyle())
-                            .disabled(
-                                !store.allowsMutations
-                                    || store.reassigningLeaseIDs.contains(lease.id)
-                                    || lease.gpuIDs.isEmpty
-                            )
-                            .help(store.allowsMutations ? "选择同等数量的目标 GPU" : store.mutationUnavailableReason)
-                    }
-                    .fixedSize()
+                    Button(store.releasingLeaseIDs.contains(lease.id) ? "归还中" : "归还", action: release)
+                        .buttonStyle(SecondaryActionButtonStyle())
+                        .disabled(!store.allowsMutations || store.releasingLeaseIDs.contains(lease.id))
+                        .help(store.allowsMutations ? (lease.allocations.contains { $0.releaseGranularity == "allocation" } ? "归还整个分配，提供方可能终止其中的程序" : "归还 GPU，并结束这个任务卡上的进程") : store.mutationUnavailableReason)
+                        .fixedSize()
                 }
                 ForEach(lease.allocations.filter { $0.releaseGranularity == "allocation" }) { allocation in
                     AllocationFactsView(allocation: allocation)
@@ -251,9 +232,6 @@ private struct TaskCard: View {
             }
         }
         .accessibilityElement(children: .contain)
-        .sheet(isPresented: $showsReassignment) {
-            LeaseReassignmentSheet(store: store, lease: lease)
-        }
     }
 
     private func release() {

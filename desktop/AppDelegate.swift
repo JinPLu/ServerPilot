@@ -53,15 +53,10 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         configureMainMenu()
 
         let visibleSize = NSScreen.main?.visibleFrame.size ?? NSSize(width: 1440, height: 820)
-        var initialSize = NSSize(
+        let initialSize = NSSize(
             width: max(1024, min(1440, visibleSize.width - 48)),
             height: max(640, min(820, visibleSize.height - 48))
         )
-#if DEBUG || DESKTOP_FIXTURES
-        if let fixtureViewport = fixtureViewportIfRequested() {
-            initialSize = fixtureViewport
-        }
-#endif
         let contentRect = NSRect(origin: .zero, size: initialSize)
         let createdWindow = NSWindow(
             contentRect: contentRect,
@@ -89,12 +84,6 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         window = createdWindow
         createdWindow.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-#if DEBUG || DESKTOP_FIXTURES
-        if configureFixtureModeIfRequested() {
-            captureFixtureScreenshotIfRequested(from: view)
-            return
-        }
-#endif
         ensureDaemon()
         statusItem = StatusItemController(store: brokerStore) { [weak self] in self?.showMainWindow() }
     }
@@ -263,7 +252,8 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             // Do not surface a false "incompatible service" dialog for a
             // ServerPilot process that simply predates the current runtime
             // capability floor.
-            guard info.schemaVersion == "v1", info.capabilities.contains("instant_claims") else {
+            guard info.schemaVersion == "v1",
+                  info.capabilities.contains("control_plane_state") || info.capabilities.contains("instant_claims") else {
                 completion(.incompatible("127.0.0.1:\(port) 上有服务响应，但它不是当前 ServerPilot 服务。桌面应用不会关闭或替换这个外部服务。"))
                 return
             }
@@ -312,136 +302,6 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             }
         }
     }
-
-#if DEBUG || DESKTOP_FIXTURES
-    private func fixtureViewportIfRequested() -> NSSize? {
-        guard let rawValue = ProcessInfo.processInfo.environment["SERVERPILOT_DESKTOP_VIEWPORT"] else {
-            return nil
-        }
-        let components = rawValue.lowercased().split(separator: "x", maxSplits: 1)
-        guard
-            components.count == 2,
-            let width = Double(components[0]),
-            let height = Double(components[1]),
-            width >= 900,
-            height >= 640,
-            width <= 1440,
-            height <= 820
-        else {
-            return nil
-        }
-        return NSSize(width: width, height: height)
-    }
-
-    private func configureFixtureModeIfRequested() -> Bool {
-        let environment = ProcessInfo.processInfo.environment
-        guard let fixture = environment["SERVERPILOT_DESKTOP_FIXTURE"], !fixture.isEmpty else {
-            return false
-        }
-        do {
-            let fixturesRoot = desktopFixturesRoot()
-            let fixtureURL = try FixtureSnapshots.resolve(
-                fixture,
-                fixturesRoot: fixturesRoot,
-                projectRoot: projectRoot
-            )
-            let snapshot = try FixtureSnapshots.load(from: fixtureURL)
-            if let historyFixture = environment["SERVERPILOT_DESKTOP_HISTORY_FIXTURE"], !historyFixture.isEmpty {
-                let historyURL = try FixtureSnapshots.resolve(
-                    historyFixture,
-                    fixturesRoot: fixturesRoot,
-                    projectRoot: projectRoot
-                )
-                let history = try FixtureSnapshots.loadEndpointTelemetryHistory(from: historyURL)
-                guard snapshot.endpoints.contains(where: { $0.id == history.endpointID }) else {
-                    throw FixtureSnapshotError.invalid(historyURL)
-                }
-                let serviceInfo = ServiceInfo(
-                    schemaVersion: ServiceInfo.fixture.schemaVersion,
-                    version: ServiceInfo.fixture.version,
-                    capabilities: ServiceInfo.fixture.capabilities.union(["endpoint_telemetry_history"])
-                )
-                brokerStore.useFixture(
-                    snapshot: snapshot,
-                    serviceInfo: serviceInfo,
-                    endpointTelemetryHistoryClient: FixtureEndpointTelemetryHistoryClient(history: history)
-                )
-            } else if let extrasFixture = environment["SERVERPILOT_DESKTOP_EXTRAS_FIXTURE"], !extrasFixture.isEmpty {
-                let trends = try FixtureSnapshots.loadDashboardExtras(from: FixtureSnapshots.resolve(
-                    extrasFixture,
-                    fixturesRoot: fixturesRoot,
-                    projectRoot: projectRoot
-                ))
-                brokerStore.useFixture(snapshot: snapshot, utilizationTrends: trends)
-            } else {
-                brokerStore.useFixture(snapshot: snapshot)
-            }
-            return true
-        } catch {
-            showFatalError(error.localizedDescription)
-            return true
-        }
-    }
-
-    private func desktopFixturesRoot() -> URL {
-        if let resourceURL = Bundle.main.resourceURL?.appendingPathComponent("Fixtures", isDirectory: true),
-           FileManager.default.fileExists(atPath: resourceURL.path) {
-            return resourceURL
-        }
-        if let root = projectRoot {
-            return root
-                .appendingPathComponent("desktop", isDirectory: true)
-                .appendingPathComponent("Fixtures", isDirectory: true)
-        }
-        return Bundle.main.bundleURL
-            .deletingLastPathComponent()
-            .appendingPathComponent("Fixtures", isDirectory: true)
-    }
-
-    private func captureFixtureScreenshotIfRequested(from view: NSView) {
-        let environment = ProcessInfo.processInfo.environment
-        guard let outputPath = environment["SERVERPILOT_DESKTOP_SCREENSHOT"], !outputPath.isEmpty else {
-            return
-        }
-        let captureDelay = TimeInterval(environment["SERVERPILOT_DESKTOP_SCREENSHOT_DELAY"] ?? "") ?? 0.5
-        DispatchQueue.main.asyncAfter(deadline: .now() + max(captureDelay, 0)) {
-            // A sheet presents in its own attached window, so capturing the
-            // main content view alone left the detail sheet — one of the
-            // largest surfaces in the app — with no visual evidence at all.
-            let view = view.window?.attachedSheet?.contentView ?? view
-            let bounds = view.bounds
-            guard
-                let representation = NSBitmapImageRep(
-                    bitmapDataPlanes: nil,
-                    pixelsWide: Int(bounds.width),
-                    pixelsHigh: Int(bounds.height),
-                    bitsPerSample: 8,
-                    samplesPerPixel: 4,
-                    hasAlpha: true,
-                    isPlanar: false,
-                    colorSpaceName: .deviceRGB,
-                    bytesPerRow: 0,
-                    bitsPerPixel: 0
-                )
-            else {
-                return
-            }
-            representation.size = bounds.size
-            view.cacheDisplay(in: bounds, to: representation)
-            guard let data = representation.representation(using: .png, properties: [:]) else {
-                return
-            }
-            do {
-                try data.write(to: URL(fileURLWithPath: outputPath), options: .atomic)
-                if environment["SERVERPILOT_DESKTOP_EXIT_AFTER_SCREENSHOT"] == "1" {
-                    NSApp.terminate(nil)
-                }
-            } catch {
-                fputs("Unable to write fixture screenshot: \(error)\n", stderr)
-            }
-        }
-    }
-#endif
 
     nonisolated private static func runCommand(
         executable: URL,

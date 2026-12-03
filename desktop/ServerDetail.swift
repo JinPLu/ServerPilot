@@ -9,7 +9,6 @@ struct ServerDetailSheet: View {
     @ObservedObject var store: BrokerStore
     @Environment(\.dismiss) private var dismiss
     let endpointID: String
-    let claim: () -> Void
     let edit: () -> Void
     /// This server's own action failures. The store's error is app-wide, and
     /// showing it here put another server's refusal, or a settings read that
@@ -80,24 +79,6 @@ struct ServerDetailSheet: View {
     private var isMutating: Bool {
         guard let endpoint else { return false }
         return store.mutatingEndpointIDs.contains(endpoint.id)
-    }
-
-    private var canApplyForGPU: Bool {
-        (availableGPUCount > 0 || schedulerApplyAvailable) && store.allowsMutations && !isMutating
-    }
-
-    private var schedulerApplyAvailable: Bool {
-        guard let endpoint, endpoint.monitorStatus == "ONLINE" else { return false }
-        if let free = endpoint.schedulerCapacity?.freeGPUCount { return free > 0 }
-        if let block = store.snapshot.serverGroup(for: endpoint)?.largestAllocatableBlock { return block > 0 }
-        return false
-    }
-
-    private var showsApplyAction: Bool {
-        if !gpus.isEmpty { return true }
-        guard let endpoint else { return false }
-        if endpoint.schedulerCapacity != nil { return true }
-        return store.snapshot.serverGroup(for: endpoint)?.allocation == .delegated
     }
 
     private var occupancyActionStarts: Bool {
@@ -227,8 +208,8 @@ struct ServerDetailSheet: View {
                                         : DesignTokens.interaction,
                                     message: conflict
                                         ? (legacyWorkloadReview
-                                            ? "有 \(gpuCount) 张 GPU 仍指派给 \(lease.projectID) · \(task)。当前观测到计算进程变更；worker 重启或替换不会被当作硬件故障，也不会自动归还或停止任务。它们暂不能申请，其余 \(availableGPUCount) 张仍可申请。如需更正实际任务-GPU 指派，请在“任务”页中选择任务后调整 GPU 分配。"
-                                            : "有 \(gpuCount) 张 GPU 的归属状态需要处理；它们暂不能申请，其余 \(availableGPUCount) 张仍可申请。请在“任务”页中核对任务-GPU 指派，并根据实际任务决定改派或在任务结束后归还。")
+                                            ? "有 \(gpuCount) 张 GPU 仍指派给 \(lease.projectID) · \(task)。当前观测到计算进程变更；worker 重启或替换不会被当作硬件故障，也不会自动归还或停止任务。它们暂不能申请，其余 \(availableGPUCount) 张仍可申请。如需结束占用，请在“任务”页归还任务。"
+                                            : "有 \(gpuCount) 张 GPU 的归属状态需要处理；它们暂不能申请，其余 \(availableGPUCount) 张仍可申请。请在“任务”页核对任务状态，并在任务结束后归还。")
                                         : (unreachable
                                             ? "这台服务器已停止应答，无法证明这 \(gpuCount) 张 GPU 上是否还有进程；确认任务确实结束后可结清这条记录。"
                                             : "有 \(gpuCount) 张 GPU 仍被租约占用，但当前采集没有观察到进程；可确认后归还。"),
@@ -251,8 +232,8 @@ struct ServerDetailSheet: View {
                                     ? DesignTokens.warning
                                     : DesignTokens.danger,
                                 message: legacyWorkloadReviewGPUCount == conflictedGPUCount
-                                    ? "有 \(conflictedGPUCount) 张 GPU 仍有任务归属待核对。任务运行中的 worker 可正常更换；请根据当前任务与显存、利用率观测判断。它们暂不能申请，其余 \(availableGPUCount) 张仍可申请；如需更正任务-GPU 指派，请在“任务”页中调整分配。"
-                                    : "有 \(conflictedGPUCount) 张 GPU 的状态需要人工处理；它们暂不能申请，其余 \(availableGPUCount) 张仍可申请。请在“任务”页中核对任务-GPU 指派。"
+                                    ? "有 \(conflictedGPUCount) 张 GPU 仍有任务归属待核对。任务运行中的 worker 可正常更换；请根据当前任务与显存、利用率观测判断。它们暂不能申请，其余 \(availableGPUCount) 张仍可申请；如需结束占用，请在“任务”页归还任务。"
+                                    : "有 \(conflictedGPUCount) 张 GPU 的状态需要人工处理；它们暂不能申请，其余 \(availableGPUCount) 张仍可申请。请在“任务”页核对任务状态。"
                             )
                         }
 
@@ -560,20 +541,6 @@ struct ServerDetailSheet: View {
     @ViewBuilder
     private func primaryServerActions(_ endpoint: EndpointRecord) -> some View {
         HStack(spacing: 9) {
-            if showsApplyAction {
-                Button {
-                    dismiss()
-                    DispatchQueue.main.async { claim() }
-                } label: {
-                    Label("申请 GPU", systemImage: "key.fill")
-                }
-                .buttonStyle(SoftButtonStyle(tint: DesignTokens.interaction, foreground: DesignTokens.onInteraction))
-                .accessibilityIdentifier("server-detail-claim")
-                .disabled(!canApplyForGPU)
-                .help(claimActionHelp)
-                .accessibilityHint(claimActionHelp)
-            }
-
             if store.supportsEndpointKeepalive {
                 Button {
                     if occupancyActionStarts || confirmKeepaliveEnd(activeGPUCount: endpoint.keepalive.activeGPUCount) {
@@ -666,22 +633,6 @@ struct ServerDetailSheet: View {
             .accessibilityLabel("服务器操作")
             .help("编辑或移除服务器")
         }
-    }
-
-    private var unavailableReason: String {
-        if !store.allowsMutations { return store.mutationUnavailableReason }
-        if isMutating { return "服务器操作正在处理中。" }
-        if !showsApplyAction { return "这台服务器没有 GPU。" }
-        if availableGPUCount == 0, !schedulerApplyAvailable { return "当前没有可申请的 GPU。" }
-        return "当前不可申请。"
-    }
-
-    private var claimActionHelp: String {
-        guard canApplyForGPU, let endpoint else { return unavailableReason }
-        if store.snapshot.serverGroup(for: endpoint) != nil {
-            return "在此服务器组内申请 GPU；由控制面选择服务器，不会启动任务"
-        }
-        return "只申请这台服务器上的 GPU；不会启动任务"
     }
 
     private var occupancyActionHelp: String {

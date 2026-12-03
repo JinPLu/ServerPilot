@@ -73,7 +73,6 @@ def build_identity(project_root: Path) -> dict[str, str]:
             project_root / "configs/inventory.yaml",
             *(project_root / "desktop").glob("*.swift"),
             *(project_root / "desktop/ServerPilotCore/Sources").rglob("*.swift"),
-            *(project_root / "desktop/Fixtures").glob("*.json"),
         }
         digest = hashlib.sha256()
         digest.update(b"backend-build-id\0" + backend_build_id.encode("ascii") + b"\0")
@@ -172,6 +171,8 @@ def verify_bundle(
     for key, value in fields.items():
         if info.get(key) != value:
             raise BundleError(f"Canonical app has stale or invalid {key}: {canonical}")
+    if (canonical / "Contents/Resources/Fixtures").exists():
+        raise BundleError(f"Canonical app must not bundle Fixtures: {canonical}")
     duplicates = duplicate_apps(project_root, home, applications)
     if duplicates:
         raise BundleError("Duplicate ServerPilot apps remain: " + ", ".join(map(str, duplicates)))
