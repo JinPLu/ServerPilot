@@ -124,13 +124,15 @@ zsh desktop/update-macos-app.sh
 ### 3. 🤖 接入 Agent
 
 ```bash
-serverpilot mcp install --client codex     # 或 claude、cursor
+serverpilot mcp install --client codex     # 或 claude、cursor、antigravity、gemini
 serverpilot mcp policy --install --client codex
 ```
 
-Claude Code 安装时会询问是否允许 Agent 调用这些工具时不再确认，`--allow-tools` 表示同意。不放行时，Claude Code 可能暂停询问，或在 auto mode 下拒绝归还 GPU，让无人值守的任务卡住。它只向 `~/.claude/settings.json` 添加 `mcp__serverpilot`。已安装的用户重新运行即可。Codex 和 Cursor 使用各自的审批设置，ServerPilot 不改动。
+Claude Code 安装时会询问是否允许 Agent 调用这些工具时不再确认，`--allow-tools` 表示同意。不放行时，Claude Code 可能暂停询问，或在 auto mode 下拒绝归还 GPU，让无人值守的任务卡住。它只向 `~/.claude/settings.json` 添加 `mcp__serverpilot`。已安装的用户重新运行即可。Codex、Cursor、Antigravity 和 Gemini CLI 使用各自的审批设置，ServerPilot 不改动。
 
-`serverpilot mcp install` 只写启动命令：Codex 与 Claude Code 调用它们的 `mcp add`，Cursor 合并进 `~/.cursor/mcp.json`，不会覆盖你已有的其他 server。它不刷新客户端已经缓存的工具列表；要重连该 server（Cursor：Disable → Enable，或重载窗口）才会重新 `tools/list`。
+`serverpilot mcp install` 只写启动命令：Codex 与 Claude Code 调用它们的 `mcp add`，Cursor 合并进 `~/.cursor/mcp.json`，Antigravity 合并进 `~/.gemini/antigravity/mcp_config.json`（若存在或指向 `~/.gemini/config/mcp_config.json` 则写入共享文件），Gemini CLI 合并进 `~/.gemini/settings.json`，都不会覆盖你已有的其他 server 或无关配置。`serverpilot mcp policy --install` 会为 Antigravity 和 Gemini CLI 更新共享的 `~/.gemini/GEMINI.md` 中 ServerPilot 受管块，不影响文件里的其他规则。安装不会刷新客户端已经缓存的工具列表；升级后要重连该 server（Cursor：Disable → Enable 或重载窗口；Antigravity：在 **MCP Servers** 中刷新/重连或重启；Gemini CLI：重启并用 `/mcp` 核对）才会重新 `tools/list`。
+
+对于不提供 MCP `roots` 且以 `/` 为工作目录的全局共享 MCP 客户端（如 Antigravity），每次调用按「显式 `project` → `roots` → `SERVERPILOT_PROJECT` → 工作目录」独立解析且不跨调用缓存：多项目共用同一份全局配置时不要写死 `SERVERPILOT_PROJECT`，而是让 Agent 在 `gpu_status`、`gpu_apply`、`gpu_queue`、`gpu_release` 上显式传 `project`（每个 `(MCP 进程, project)` 拥有独立 session，互不串用任务）。仅单项目专用配置才适合设置 `SERVERPILOT_PROJECT`。
 
 想自己粘贴配置就用 `serverpilot mcp config --client all`，它只打印不写盘。标准配置块是：
 
@@ -145,7 +147,7 @@ Claude Code 安装时会询问是否允许 Agent 调用这些工具时不再确�
 }
 ```
 
-三个客户端的完整说明见 [Agent / MCP 指南](docs/AGENT_MCP_zh.md)。
+各客户端的完整说明见 [Agent / MCP 指南](docs/AGENT_MCP_zh.md)。
 
 ## 🤖 Agent 用法
 
@@ -166,7 +168,7 @@ Claude Code 安装时会询问是否允许 Agent 调用这些工具时不再确�
 
 ## 🖥️ 打开桌面 App
 
-设置页会显示本机 MCP 入口的绝对路径和可直接粘贴的 `mcpServers` JSON。复制后即可交给 Codex、Claude Code 或 Cursor。找不到可执行文件时，同一处会说明原因并给出安装提示，而不会编造路径。
+设置页会显示本机 MCP 入口的绝对路径和可直接粘贴的 `mcpServers` JSON。复制后即可交给 Codex、Claude Code、Cursor、Antigravity 或 Gemini CLI。找不到可执行文件时，同一处会说明原因并给出安装提示，而不会编造路径。
 
 ### macOS
 

@@ -11,13 +11,14 @@ import json
 import os
 import shutil
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from serverpilot.config import CONTROL_PLANE_URL_VARIABLE, control_plane_url
 
 MCP_SERVER_NAME = "serverpilot"
-MCP_CLIENTS = ("codex", "claude", "cursor")
+MCP_CLIENTS = ("codex", "claude", "cursor", "antigravity", "gemini")
 #: Every tool of this server, in Claude Code's permission syntax.
 CLAUDE_ALLOW_RULE = f"mcp__{MCP_SERVER_NAME}"
 MCP_ENTRY_UNAVAILABLE_HINT = (
@@ -66,12 +67,46 @@ def mcp_servers_config(command: str) -> dict[str, Any]:
     return {MCP_SERVER_NAME: mcp_server_entry(command)}
 
 
+def cursor_mcp_config_path() -> Path:
+    return Path.home() / ".cursor" / "mcp.json"
+
+
+def antigravity_mcp_config_path() -> Path:
+    """Resolve Antigravity's global MCP config file without breaking its symlink layout.
+
+    Antigravity stores global MCP config in ``~/.gemini/antigravity/mcp_config.json``
+    and, on newer installs, symlinks that path to ``~/.gemini/config/mcp_config.json``.
+    Writing directly to the resolved shared file preserves the symlink during atomic replace.
+    """
+
+    home = Path.home()
+    antigravity = home / ".gemini" / "antigravity" / "mcp_config.json"
+    shared = home / ".gemini" / "config" / "mcp_config.json"
+    if antigravity.is_symlink() and antigravity.resolve() == shared.resolve():
+        return shared
+    if not antigravity.exists() and (shared.exists() or shared.parent.is_dir()):
+        return shared
+    return antigravity
+
+
+def gemini_mcp_config_path() -> Path:
+    return Path.home() / ".gemini" / "settings.json"
+
+
+JSON_MCP_CONFIG_PATHS: dict[str, Callable[[], Path]] = {
+    "cursor": cursor_mcp_config_path,
+    "antigravity": antigravity_mcp_config_path,
+    "gemini": gemini_mcp_config_path,
+}
+
+
 def mcp_registration(client: str, command: str) -> dict[str, Any]:
     entry = mcp_server_entry(command)
-    if client == "cursor":
+    config_path = JSON_MCP_CONFIG_PATHS.get(client)
+    if config_path is not None:
         return {
             "client": client,
-            "target": str(Path.home() / ".cursor" / "mcp.json"),
+            "target": str(config_path()),
             "config": {"mcpServers": {MCP_SERVER_NAME: entry}},
         }
     cli = {"codex": "codex", "claude": "claude"}[client]
