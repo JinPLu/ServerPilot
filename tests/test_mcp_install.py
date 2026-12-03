@@ -1,13 +1,23 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 import subprocess
 from pathlib import Path
 
 import pytest
 import typer
+from typer.testing import CliRunner
 
 from serverpilot import cli, mcp_entry
+
+runner = CliRunner()
+
+
+def _set_temp_home(monkeypatch: pytest.MonkeyPatch, home: Path) -> None:
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
 
 
 @pytest.fixture(autouse=True)
@@ -20,12 +30,65 @@ def resolved_command(monkeypatch: pytest.MonkeyPatch) -> str:
     return command
 
 
-def test_cursor_registration_targets_the_client_config_file(resolved_command: str) -> None:
+def test_cursor_registration_targets_the_client_config_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resolved_command: str
+) -> None:
+    _set_temp_home(monkeypatch, tmp_path)
     registration = cli._mcp_registration("cursor", resolved_command)
 
     target = Path(registration["target"])
-    assert target.name == "mcp.json"
-    assert target.parent.name == ".cursor"
+    assert target == tmp_path / ".cursor" / "mcp.json"
+    assert registration["config"]["mcpServers"]["serverpilot"]["command"] == resolved_command
+
+
+def test_antigravity_registration_targets_client_config_and_follows_shared_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resolved_command: str
+) -> None:
+    _set_temp_home(monkeypatch, tmp_path)
+    default_target = Path(cli._mcp_registration("antigravity", resolved_command)["target"])
+    assert default_target == tmp_path / ".gemini" / "antigravity" / "mcp_config.json"
+
+    shared = tmp_path / ".gemini" / "config" / "mcp_config.json"
+    shared.parent.mkdir(parents=True)
+    shared.write_text(json.dumps({"mcpServers": {"other": {"url": "https://example.invalid/mcp"}}}), encoding="utf-8")
+    default_target.parent.mkdir(parents=True)
+    default_target.symlink_to(shared)
+
+    resolved_target = Path(cli._mcp_registration("antigravity", resolved_command)["target"])
+    assert resolved_target == shared
+
+
+def test_antigravity_registration_prefers_shared_config_dir_when_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resolved_command: str
+) -> None:
+    _set_temp_home(monkeypatch, tmp_path)
+    shared_dir = tmp_path / ".gemini" / "config"
+    shared_dir.mkdir(parents=True)
+
+    target = Path(cli._mcp_registration("antigravity", resolved_command)["target"])
+    assert target == shared_dir / "mcp_config.json"
+
+
+def test_antigravity_registration_keeps_regular_legacy_file_when_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resolved_command: str
+) -> None:
+    _set_temp_home(monkeypatch, tmp_path)
+    legacy = tmp_path / ".gemini" / "antigravity" / "mcp_config.json"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text("{}", encoding="utf-8")
+    (tmp_path / ".gemini" / "config").mkdir(parents=True)
+
+    target = Path(cli._mcp_registration("antigravity", resolved_command)["target"])
+    assert target == legacy
+
+
+def test_gemini_registration_targets_settings_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resolved_command: str
+) -> None:
+    _set_temp_home(monkeypatch, tmp_path)
+    registration = cli._mcp_registration("gemini", resolved_command)
+
+    assert Path(registration["target"]) == tmp_path / ".gemini" / "settings.json"
     assert registration["config"]["mcpServers"]["serverpilot"]["command"] == resolved_command
 
 
@@ -57,7 +120,7 @@ def test_config_write_is_atomic_and_leaves_no_debris(tmp_path: Path, resolved_co
     target = tmp_path / "mcp.json"
     target.write_text(json.dumps({"mcpServers": {"other": {"command": "/usr/bin/other"}}}), encoding="utf-8")
 
-    cli._write_cursor_config(target, cli._mcp_server_entry(resolved_command))
+    cli._write_mcp_servers_config(target, cli._mcp_server_entry(resolved_command))
 
     assert [path.name for path in tmp_path.iterdir()] == ["mcp.json"]
     assert json.loads(target.read_text(encoding="utf-8"))["mcpServers"]["other"] == {
@@ -72,7 +135,7 @@ def test_install_keeps_other_servers_and_unrelated_keys(tmp_path: Path, resolved
         encoding="utf-8",
     )
 
-    cli._write_cursor_config(target, cli._mcp_server_entry(resolved_command))
+    cli._write_mcp_servers_config(target, cli._mcp_server_entry(resolved_command))
 
     document = json.loads(target.read_text(encoding="utf-8"))
     assert document["theme"] == "dark"
@@ -83,20 +146,177 @@ def test_install_keeps_other_servers_and_unrelated_keys(tmp_path: Path, resolved
 def test_install_creates_the_config_when_the_client_has_none(tmp_path: Path, resolved_command: str) -> None:
     target = tmp_path / "nested" / "mcp.json"
 
-    cli._write_cursor_config(target, cli._mcp_server_entry(resolved_command))
+    cli._write_mcp_servers_config(target, cli._mcp_server_entry(resolved_command))
 
     document = json.loads(target.read_text(encoding="utf-8"))
     assert list(document["mcpServers"]) == ["serverpilot"]
 
 
-def test_install_refuses_to_overwrite_an_unreadable_config(tmp_path: Path, resolved_command: str) -> None:
+@pytest.mark.parametrize("content", ["{not json", "[]", '{"mcpServers": []}', '{"mcpServers": "bad"}'])
+def test_install_refuses_to_overwrite_an_unreadable_config(
+    tmp_path: Path, resolved_command: str, content: str
+) -> None:
     target = tmp_path / "mcp.json"
-    target.write_text("{not json", encoding="utf-8")
+    target.write_text(content, encoding="utf-8")
 
     with pytest.raises(typer.Exit):
-        cli._write_cursor_config(target, cli._mcp_server_entry(resolved_command))
+        cli._write_mcp_servers_config(target, cli._mcp_server_entry(resolved_command))
 
-    assert target.read_text(encoding="utf-8") == "{not json"
+    assert target.read_text(encoding="utf-8") == content
+
+
+def test_antigravity_dangling_arbitrary_symlink_is_not_bypassed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resolved_command: str
+) -> None:
+    _set_temp_home(monkeypatch, tmp_path)
+    (tmp_path / ".gemini" / "config").mkdir(parents=True)
+    legacy = tmp_path / ".gemini" / "antigravity" / "mcp_config.json"
+    legacy.parent.mkdir(parents=True)
+    legacy.symlink_to(tmp_path / "missing-outside.json")
+
+    target = Path(cli._mcp_registration("antigravity", resolved_command)["target"])
+    assert target == legacy
+    result = runner.invoke(cli.app, ["mcp", "install", "--client", "antigravity"])
+    assert result.exit_code == 1
+    assert "refusing to replace symlink" in result.output
+    assert legacy.is_symlink()
+    assert not (tmp_path / ".gemini" / "config" / "mcp_config.json").exists()
+
+
+def test_install_refuses_to_overwrite_non_utf8_config(
+    tmp_path: Path, resolved_command: str
+) -> None:
+    target = tmp_path / "mcp.json"
+    raw = b"\xff\xfe\x00not-utf8"
+    target.write_bytes(raw)
+
+    with pytest.raises(typer.Exit):
+        cli._write_mcp_servers_config(target, cli._mcp_server_entry(resolved_command))
+
+    assert target.read_bytes() == raw
+
+
+def test_install_refuses_to_replace_an_arbitrary_symlink(
+    tmp_path: Path, resolved_command: str
+) -> None:
+    real_file = tmp_path / "outside.json"
+    real_file.write_text('{"keep": true}\n', encoding="utf-8")
+    link = tmp_path / "mcp.json"
+    link.symlink_to(real_file)
+
+    with pytest.raises(typer.Exit):
+        cli._write_mcp_servers_config(link, cli._mcp_server_entry(resolved_command))
+
+    assert link.is_symlink()
+    assert real_file.read_text(encoding="utf-8") == '{"keep": true}\n'
+
+
+@pytest.mark.skipif(
+    os.name != "posix",
+    reason="Windows has no POSIX mode bits for chmod to preserve",
+)
+def test_install_preserves_existing_json_config_mode(
+    tmp_path: Path, resolved_command: str
+) -> None:
+    target = tmp_path / "settings.json"
+    target.write_text("{}\n", encoding="utf-8")
+    target.chmod(0o640)
+
+    cli._write_mcp_servers_config(target, cli._mcp_server_entry(resolved_command))
+
+    assert stat.S_IMODE(target.stat().st_mode) == 0o640
+
+
+def test_cli_mcp_install_antigravity_preserves_symlink_and_other_servers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resolved_command: str
+) -> None:
+    _set_temp_home(monkeypatch, tmp_path)
+    shared = tmp_path / ".gemini" / "config" / "mcp_config.json"
+    shared.parent.mkdir(parents=True)
+    shared.write_text(
+        json.dumps({"mcpServers": {"other": {"url": "https://example.invalid/mcp"}}}),
+        encoding="utf-8",
+    )
+    link = tmp_path / ".gemini" / "antigravity" / "mcp_config.json"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(shared)
+
+    result = runner.invoke(cli.app, ["mcp", "install", "--client", "antigravity"])
+
+    assert result.exit_code == 0, result.output
+    assert link.is_symlink()
+    assert link.resolve() == shared.resolve()
+    document = json.loads(shared.read_text(encoding="utf-8"))
+    assert document["mcpServers"]["other"] == {"url": "https://example.invalid/mcp"}
+    assert document["mcpServers"]["serverpilot"]["command"] == resolved_command
+
+
+def test_cli_mcp_install_gemini_merges_into_settings_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resolved_command: str
+) -> None:
+    _set_temp_home(monkeypatch, tmp_path)
+    settings = tmp_path / ".gemini" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(
+        json.dumps(
+            {
+                "theme": "Default",
+                "mcpServers": {"other": {"command": "other-mcp", "args": ["serve"]}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = runner.invoke(cli.app, ["mcp", "install", "--client", "gemini"])
+
+    assert result.exit_code == 0, result.output
+    document = json.loads(settings.read_text(encoding="utf-8"))
+    assert document["theme"] == "Default"
+    assert document["mcpServers"]["other"] == {"command": "other-mcp", "args": ["serve"]}
+    assert document["mcpServers"]["serverpilot"]["command"] == resolved_command
+
+
+def test_cli_mcp_config_all_covers_all_clients_without_writing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resolved_command: str
+) -> None:
+    _set_temp_home(monkeypatch, tmp_path)
+
+    result = runner.invoke(cli.app, ["mcp", "config", "--client", "all"])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)["data"]
+    assert [item["client"] for item in payload] == list(cli.MCP_CLIENTS)
+    assert {"codex", "claude", "cursor", "antigravity", "gemini"} <= {item["client"] for item in payload}
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_cli_mcp_policy_install_deduplicates_shared_destination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _set_temp_home(monkeypatch, tmp_path)
+    shared = tmp_path / ".gemini" / "GEMINI.md"
+    calls: list[str] = []
+
+    def fake_destination(client: str) -> Path | None:
+        if client in ("antigravity", "gemini"):
+            return shared
+        return None
+
+    def fake_install(client: str, policy: str) -> Path:
+        calls.append(client)
+        shared.parent.mkdir(parents=True, exist_ok=True)
+        shared.write_text(policy, encoding="utf-8")
+        return shared
+
+    monkeypatch.setattr(cli, "policy_destination", fake_destination)
+    monkeypatch.setattr(cli, "install_policy", fake_install)
+
+    result = runner.invoke(cli.app, ["mcp", "policy", "--install", "--client", "all"])
+
+    assert result.exit_code == 0, result.output
+    assert calls == ["antigravity"]
+    assert f"[antigravity] installed: {shared}" in result.stdout
+    assert f"[gemini] installed: {shared}" in result.stdout
 
 
 def test_missing_entry_point_reports_how_to_get_one(monkeypatch: pytest.MonkeyPatch) -> None:

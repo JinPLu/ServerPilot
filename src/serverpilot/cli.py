@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -814,12 +815,21 @@ _mcp_registration = mcp_registration
 _mcp_server_entry = mcp_server_entry
 
 
-def _write_cursor_config(target: Path, entry: dict[str, Any]) -> None:
+def _write_mcp_servers_config(target: Path, entry: dict[str, Any]) -> None:
+    if target.is_symlink():
+        typer.echo(f"refusing to replace symlink: {target}", err=True)
+        raise typer.Exit(code=1)
     document: dict[str, Any] = {}
-    if target.is_file():
+    mode: int | None = None
+    if target.exists():
+        path_stat = target.stat()
+        if not stat.S_ISREG(path_stat.st_mode):
+            typer.echo(f"refusing to replace non-regular file: {target}", err=True)
+            raise typer.Exit(code=1)
+        mode = stat.S_IMODE(path_stat.st_mode)
         try:
             loaded = json.loads(target.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as exc:
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             typer.echo(f"{target} is not valid JSON: {exc}", err=True)
             raise typer.Exit(code=1) from exc
         if not isinstance(loaded, dict):
@@ -827,8 +837,11 @@ def _write_cursor_config(target: Path, entry: dict[str, Any]) -> None:
             raise typer.Exit(code=1)
         document = loaded
     servers = document.get("mcpServers")
-    if not isinstance(servers, dict):
+    if servers is None:
         servers = {}
+    elif not isinstance(servers, dict):
+        typer.echo(f"{target} has an unexpected mcpServers shape", err=True)
+        raise typer.Exit(code=1)
     servers[MCP_SERVER_NAME] = entry
     document["mcpServers"] = servers
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -841,6 +854,11 @@ def _write_cursor_config(target: Path, entry: dict[str, Any]) -> None:
             json.dump(document, handle, ensure_ascii=False, indent=2)
             handle.write("\n")
             staged = Path(handle.name)
+        if mode is not None:
+            staged.chmod(mode)
+        if target.is_symlink():
+            typer.echo(f"refusing to replace symlink: {target}", err=True)
+            raise typer.Exit(code=1)
         os.replace(staged, target)
         staged = None
     finally:
@@ -880,9 +898,9 @@ def mcp_install(
         raise typer.Exit(code=1)
     command = _mcp_command()
     registration = mcp_registration(client, command)
-    if client == "cursor":
+    if "target" in registration:
         target = Path(registration["target"])
-        _write_cursor_config(target, mcp_server_entry(command))
+        _write_mcp_servers_config(target, mcp_server_entry(command))
         typer.echo(f"registered {MCP_SERVER_NAME} in {target}")
         return
     argv = registration["command_line"]
@@ -996,20 +1014,26 @@ def mcp_policy(
         typer.echo(f"--client must be one of {', '.join(MCP_CLIENTS)}, or all", err=True)
         raise typer.Exit(code=1)
     policy = render_agent_policy()
+    written_destinations: dict[Path, Path] = {}
     for item in clients:
         if print_only:
             if client == "all":
                 typer.echo(f"[{item}] rules block")
             typer.echo(render_policy_block(policy), nl=False)
             continue
-        if policy_destination(item) is None:
+        destination = policy_destination(item)
+        if destination is None:
             typer.echo(f"[{item}] keeps its rules in its own settings UI; paste --print output there")
+            continue
+        if destination in written_destinations:
+            typer.echo(f"[{item}] installed: {written_destinations[destination]}")
             continue
         try:
             written = install_policy(item, policy)
         except ValueError as error:
             typer.echo(f"[{item}] {error}", err=True)
             raise typer.Exit(code=1) from error
+        written_destinations[destination] = written
         typer.echo(f"[{item}] installed: {written}")
 
 

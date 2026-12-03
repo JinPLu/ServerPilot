@@ -195,7 +195,7 @@ for the contract.
 ### 3. 🤖 Connect an agent
 
 ```bash
-serverpilot mcp install --client codex     # or claude, cursor
+serverpilot mcp install --client codex     # or claude, cursor, antigravity, gemini
 serverpilot mcp policy --install --client codex
 ```
 
@@ -203,14 +203,27 @@ For Claude Code, `mcp install` asks whether agents may call these tools without
 stopping for approval, and `--allow-tools` answers yes. Without it, Claude Code
 can pause or, in auto mode, refuse a GPU release, which stalls unattended work.
 It adds only `mcp__serverpilot` to `~/.claude/settings.json`. Run it again on an
-existing install to change your mind. Codex and Cursor keep their own approval
-settings, which ServerPilot does not touch.
+existing install to change your mind. Codex, Cursor, Antigravity, and Gemini CLI
+keep their own approval settings, which ServerPilot does not touch.
 
-`serverpilot mcp install` only writes the launch command: Codex and Claude
-Code get their `mcp add`, and Cursor is merged into `~/.cursor/mcp.json`
-without disturbing servers already there. It does not refresh a client's
-cached tool list — reconnect the server (Cursor: Disable → Enable, or reload
-the window) so it runs `tools/list` again.
+`serverpilot mcp install` only writes the launch command: Codex and Claude Code
+get their `mcp add`, Cursor is merged into `~/.cursor/mcp.json`, Antigravity is
+merged into `~/.gemini/antigravity/mcp_config.json` (or
+`~/.gemini/config/mcp_config.json` when present/symlinked), and Gemini CLI is
+merged into `~/.gemini/settings.json` without disturbing existing servers or
+other settings. `serverpilot mcp policy --install` updates the managed block in
+`~/.gemini/GEMINI.md` for both Antigravity and Gemini CLI without touching
+unrelated rules. Installing does not refresh a client's cached tool list —
+reconnect or reload the server (Cursor: Disable → Enable or reload window;
+Antigravity: refresh/reconnect in **MCP Servers** or reload; Gemini CLI: restart
+and check `/mcp`) so it runs `tools/list` again.
+
+Clients without MCP `roots` or a workspace `cwd` (such as Antigravity's single
+global `serverpilot-mcp` running with `cwd=/`) resolve `project` on every call
+rather than caching it: pass `project` on `gpu_status`, `gpu_apply`,
+`gpu_queue`, and `gpu_release` (each `(MCP process, project)` is isolated in its
+own session). Avoid setting a global `SERVERPILOT_PROJECT` when one config
+serves multiple projects; only set it for a single-project config.
 
 To paste it yourself, `serverpilot mcp config --client all` prints the
 registration without writing anything. The standard block is:
@@ -273,9 +286,9 @@ prepare code and data (no cards) → gpu_status → gpu_apply(duration_seconds=<
 ## 🖥️ The desktop app
 
 The Settings page shows this installation's MCP entry as an absolute path
-and the pasteable `mcpServers` JSON. Copy either into Codex, Claude Code, or
-Cursor. If the executable is missing, the same panel says so and repeats the
-install hint instead of inventing a path.
+and the pasteable `mcpServers` JSON. Copy either into Codex, Claude Code,
+Cursor, Antigravity, or Gemini CLI. If the executable is missing, the same panel
+says so and repeats the install hint instead of inventing a path.
 
 ### macOS
 

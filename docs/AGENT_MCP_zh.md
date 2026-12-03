@@ -15,12 +15,12 @@ serverpilot daemon status
 按客户端注册 MCP：
 
 ```bash
-serverpilot mcp install --client codex     # 或 claude、cursor
+serverpilot mcp install --client codex     # 或 claude、cursor、antigravity、gemini
 ```
 
-`install` 只写入该客户端的启动命令，不刷新客户端已经缓存的工具列表。Cursor 这类客户端要 Disable → Enable，或重载窗口，才会重新 `tools/list`。漏做这一步时，客户端仍按旧 schema 调工具（现场出现过源码已是 5 个工具、客户端仍按旧的 3 工具 schema 调用）。
+`install` 只写入该客户端的启动命令，不刷新客户端已经缓存的工具列表。升级后需要让客户端重连 MCP 并重新 `tools/list`：Cursor 在设置里 Disable → Enable 或重载窗口；Antigravity 在 **MCP Servers** 面板刷新/重连或重启客户端；Gemini CLI 重启会话（可用 `/mcp` 核对状态）。漏做这一步时，客户端仍按旧 schema 调工具。
 
-`install` 走客户端自己的机制：Codex 与 Claude Code 调用它们的 `mcp add`，Cursor 合并进 `~/.cursor/mcp.json`（保留已有的其他 server 和无关配置项）。客户端 CLI 不在 PATH 上时命令会明确失败，并提示改用 `config` 自行注册。
+`install` 走各客户端自己的配置机制：Codex 与 Claude Code 调用它们的 `mcp add`；Cursor 合并进 `~/.cursor/mcp.json`；Antigravity 合并进 `~/.gemini/antigravity/mcp_config.json`（若该路径已指向 `~/.gemini/config/mcp_config.json` 或存在 `~/.gemini/config/`，则直接更新共享文件并保持符号链接不断开）；Gemini CLI 合并进 `~/.gemini/settings.json`。写入 JSON 时保留已有的其他 server 和无关配置项，JSON 损坏或 `mcpServers` 结构异常时拒绝覆盖。客户端 CLI 不在 PATH 上时命令会明确失败，并提示改用 `config` 自行注册。
 
 `serverpilot mcp config --client all` 只打印不写盘，输出每个客户端的注册命令或配置文件内容，用于手工粘贴与核对。
 
@@ -29,6 +29,8 @@ serverpilot mcp install --client codex     # 或 claude、cursor
 | Codex | `serverpilot mcp install --client codex` | `serverpilot mcp policy --install --client codex` |
 | Claude Code | `serverpilot mcp install --client claude` | `serverpilot mcp policy --install --client claude` |
 | Cursor | `serverpilot mcp install --client cursor` | `serverpilot mcp policy --print --client cursor` 后粘贴到 User Rules |
+| Antigravity | `serverpilot mcp install --client antigravity` | `serverpilot mcp policy --install --client antigravity`（写入 `~/.gemini/GEMINI.md`） |
+| Gemini CLI | `serverpilot mcp install --client gemini` | `serverpilot mcp policy --install --client gemini`（与 Antigravity 共用 `~/.gemini/GEMINI.md`） |
 
 标准配置块（手工注册时使用）：
 
@@ -64,11 +66,14 @@ daemon 未运行时，macOS 上的 MCP 会尝试启动同一用户的 LaunchAgen
 
 返回体里每个字段的形状不属于契约文本：以 MCP 工具 schema 和 REST 响应为准。每个工具的响应大小有预算，由 `tests/test_mcp_tools.py` 约束。
 
-全局规则需要单独安装：`serverpilot mcp policy --install`。
+全局规则需要单独安装：`serverpilot mcp policy --install`（可加 `--client codex|claude|antigravity|gemini` 单独写入；仅替换 `<!-- SERVERPILOT_GLOBAL_START -->` 与 `<!-- SERVERPILOT_GLOBAL_END -->` 之间的块，保留文件里的其他内容）。
 
-工具权限：`serverpilot mcp install --client claude` 在终端里会询问是否放行，`--allow-tools` 直接同意，`--no-allow-tools` 不改动。放行只向 `~/.claude/settings.json` 的 `permissions.allow` 添加 `mcp__serverpilot`，其余内容不变，文件无法解析时拒绝写入。这会让该服务器的工具不再经过确认和 auto mode 分类器，默认不放行。Codex 和 Cursor 走各自的审批设置。
+工具权限：`serverpilot mcp install --client claude` 在终端里会询问是否放行，`--allow-tools` 直接同意，`--no-allow-tools` 不改动。放行只向 `~/.claude/settings.json` 的 `permissions.allow` 添加 `mcp__serverpilot`，其余内容不变，文件无法解析时拒绝写入。这会让该服务器的工具不再经过确认和 auto mode 分类器，默认不放行。Codex、Cursor、Antigravity 和 Gemini CLI 走各自的审批设置。
 
-身份来自客户端：Claude Code 和 Cursor 通过 roots 提供项目，Codex 没有 roots，取 `SERVERPILOT_PROJECT` 或工作目录；都拿不到时返回 `project_required`，由 Agent 传 `project`。
+身份与项目解析：四个工具（`gpu_status`、`gpu_apply`、`gpu_queue`、`gpu_release`）都接受可选参数 `project`，每次调用独立按「显式 `project` → 客户端 MCP `roots` → `SERVERPILOT_PROJECT` 环境变量 → 工作目录（排除 `/` 与 `~`）」解析，不在进程内跨调用缓存。
+
+- Claude Code 和 Cursor 通过 MCP `roots` 提供项目；Codex 和 Gemini CLI 通常以工作区目录为 `cwd`（在项目目录外启动时同样回退到 `SERVERPILOT_PROJECT` 或显式 `project`）。
+- Antigravity 以单一全局 `serverpilot-mcp` 进程服务多个工作区，启动目录为 `/` 且不提供 MCP `roots`：不要在全局 `mcp_config.json` 中固定写死 `SERVERPILOT_PROJECT`（否则多个项目会混成同一个项目，只有单项目专用配置才适合设置该环境变量）；让 Agent 在每次工具调用时显式传 `project`。缺省时会返回 `project_required` 与可执行的 `next` 提示；同一全局 MCP 进程上的不同 `project` 会隔离到各自的 session，互不串用 `mine` 任务与租约。
 
 ## 边界
 
