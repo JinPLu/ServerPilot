@@ -2,16 +2,16 @@
 
 Use the local `serverpilot` MCP.
 
-1. `gpu_status(task?, server_id?, telemetry?)`
+1. `gpu_status(task?, server_id?, telemetry?, project?)`
 2. `gpu_apply(task, gpu_count=1, server_group_id?, server_id?, duration_seconds?, change?, take_over?, project?)` — declares what a task needs once its job is ready to start (task=what this work is, stable across restarts)
 3. `gpu_queue(jobs, project?)` — hands over commands to run unattended, each when its cards are free
-4. `gpu_release(task|lease_id, gpu_ids?, outcome=completed)`
+4. `gpu_release(task|lease_id, gpu_ids?, outcome=completed, project?)`
 
 These four tools are the whole MCP surface; server deletion and other lifecycle work happen in the app or through REST.
 
 Work in this order: prepare code, data and environment first, which needs no cards; gpu_status(); gpu_apply(task, gpu_count) when the GPU job is ready to launch; enter servers[] and start it at once; while it runs, gpu_status(task) within heartbeat_within_seconds; gpu_release(task, outcome) when it ends.
 
-Every reply has ok. ok=false carries error{code,message,retryable,retry_after_seconds?,next?,details?}: an answer to act on. Follow error.next when present; next.human is a step only a person can take, so tell the user and stop retrying.
+Every reply has ok. ok=false carries error{code,message,retryable,retry_after_seconds?,next?,details?}: an answer to act on. Follow error.next when present; next.human is a step only a person can take, so tell the user and stop retrying. Pass project (your workspace or repo name) on every call when your client gives no project root.
 
 Apply only to start a GPU job now, never to reserve cards while coding, setting up or debugging: cards that run nothing are kept from everyone else. If your next run will not start soon, gpu_release and apply again when it is ready. gpu_apply gives cards now or says why; it never waits. gpu_count comes from your launch config, never from free capacity. Choose server_group_id for grouped hosts; add server_id only when the work must run on that one server (its data or container lives there): only its cards are given, so no_capacity until it has them. To wait, repeat it after retry_after_seconds; eta=null means no honest estimate. Repeating it is always safe: it returns your entry after a restart (and keeps idle cards where keepalive is off). change=true grows or shrinks the task, and a running process cannot see added cards. Sessions of one project share its tasks; take_over=true takes one from before sessions, never another project's. duration_seconds is required on clusters, whose jobs end at that limit.
 

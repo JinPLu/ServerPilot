@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import socket
 import sys
@@ -167,3 +168,68 @@ def test_stdio_initialize_reports_serverpilot_version(protocol_probe: ProtocolPr
     # low-level server reports the MCP SDK's version and a client cannot tell
     # which ServerPilot it reached.
     assert protocol_probe.initialize.serverInfo.version == __version__
+
+
+def _tool_json(result: CallToolResult) -> dict:
+    assert result.isError is False
+    text = "".join(block.text for block in result.content if hasattr(block, "text"))
+    return json.loads(text)
+
+
+def test_stdio_rootless_client_supports_explicit_project_and_avoids_leakage(
+    isolated_broker: tuple[str, Path],
+) -> None:
+    """Simulate a global rootless client (cwd=/, no roots, no SERVERPILOT_PROJECT)."""
+
+    broker_url, isolated_home = isolated_broker
+
+    async def run() -> None:
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "serverpilot.mcp_server"],
+            env={
+                "HOME": str(isolated_home),
+                "USERPROFILE": str(isolated_home),
+                "PATH": os.environ.get("PATH", ""),
+                "PYTHONPATH": os.pathsep.join(path for path in sys.path if path),
+                "SERVERPILOT_URL": broker_url,
+                "SERVERPILOT_AUTOSTART": "0",
+                "PYTHONUNBUFFERED": "1",
+            },
+            cwd=str(Path(isolated_home.anchor)),
+        )
+        async with (
+            stdio_client(params) as (read_stream, write_stream),
+            ClientSession(
+                read_stream,
+                write_stream,
+                read_timeout_seconds=timedelta(seconds=20),
+            ) as session,
+        ):
+                await session.initialize()
+                listed = {tool.name: tool for tool in (await session.list_tools()).tools}
+                for name in ROUTINE_TOOLS:
+                    assert "project" in listed[name].inputSchema["properties"], name
+
+                missing = _tool_json(await session.call_tool("gpu_status", {}))
+                assert missing["ok"] is False
+                assert missing["error"]["code"] == "project_required"
+                assert missing["error"]["next"] == {
+                    "tool": "gpu_status",
+                    "args": {"project": "<this workspace or repository name>"},
+                }
+
+                first = _tool_json(await session.call_tool("gpu_status", {"project": "worldmodel"}))
+                assert first["ok"] is True
+                assert first["project"] == "worldmodel"
+
+                second = _tool_json(await session.call_tool("gpu_status", {"project": "other-proj"}))
+                assert second["ok"] is True
+                assert second["project"] == "other-proj"
+
+                # Calling again without project must not leak the previous project.
+                again_missing = _tool_json(await session.call_tool("gpu_status", {}))
+                assert again_missing["ok"] is False
+                assert again_missing["error"]["code"] == "project_required"
+
+    asyncio.run(run())

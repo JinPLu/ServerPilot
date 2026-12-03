@@ -15,6 +15,7 @@ from serverpilot.agent_contract import (
     generated_agent_files,
     install_policy,
     merge_policy_block,
+    policy_destination,
     render_agent_policy,
     render_mcp_instructions,
     render_policy_block,
@@ -269,6 +270,29 @@ def test_cli_install_writes_the_file_clients_and_explains_the_rest(
     installed = (tmp_path / "codex-home" / "AGENTS.md").read_text(encoding="utf-8")
     assert installed == render_policy_block(render_agent_policy())
     assert (tmp_path / ".claude" / "CLAUDE.md").read_text(encoding="utf-8") == installed
+    if "antigravity" in MCP_CLIENTS or "gemini" in MCP_CLIENTS:
+        assert (tmp_path / ".gemini" / "GEMINI.md").read_text(encoding="utf-8") == installed
+
+
+def test_gemini_and_antigravity_share_gemini_md_idempotently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+
+    expected = tmp_path / ".gemini" / "GEMINI.md"
+    assert policy_destination("antigravity") == expected
+    assert policy_destination("gemini") == expected
+
+    expected.parent.mkdir(parents=True)
+    expected.write_text("# My Gemini Notes\n", encoding="utf-8")
+    policy = render_agent_policy()
+    assert install_policy("antigravity", policy) == expected
+    first = expected.read_text(encoding="utf-8")
+    assert "# My Gemini Notes" in first
+    assert POLICY_BLOCK_MARKERS[0] in first
+    assert install_policy("gemini", policy) == expected
+    assert expected.read_text(encoding="utf-8") == first
 
 
 def test_cli_check_passes_on_this_checkout() -> None:

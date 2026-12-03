@@ -41,6 +41,18 @@ def test_a_home_directory_is_not_a_project(tmp_path: Path) -> None:
     assert resolve(tmp_path) is None
 
 
+def test_filesystem_root_is_not_a_project(tmp_path: Path) -> None:
+    root = Path(tmp_path.anchor)
+    assert resolve(tmp_path, cwd=root) is None
+    assert resolve(tmp_path, cwd=root, explicit="WorldModel") == "worldmodel"
+
+
+def test_invalid_explicit_project_fails_closed_instead_of_falling_back(tmp_path: Path) -> None:
+    project = tmp_path / "Lingbot"
+    project.mkdir()
+    assert resolve(tmp_path, explicit="!!!", cwd=project, environment={"SERVERPILOT_PROJECT": "wave-a"}) is None
+
+
 def test_labels_stay_valid_whatever_the_client_sends() -> None:
     assert normalize_client("claude-code") == "claude-code"
     assert normalize_client("Cursor Agent!") == "Cursor-Agent"

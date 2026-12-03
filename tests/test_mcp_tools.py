@@ -446,7 +446,168 @@ def test_no_project_is_a_refusal_not_a_guess(monkeypatch, tmp_path) -> None:  # 
     monkeypatch.delenv("SERVERPILOT_PROJECT")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(mcp_server.Path, "home", lambda: tmp_path)
+
+    status_error = tools.gpu_status()["error"]
+    assert status_error["code"] == "project_required"
+    assert status_error["retryable"] is False
+    assert status_error["next"] == {
+        "tool": "gpu_status",
+        "args": {"project": "<this workspace or repository name>"},
+    }
+    assert "details" not in status_error
+
+    apply_error = tools.gpu_apply(task="train")["error"]
+    assert apply_error["code"] == "project_required"
+    assert apply_error["next"]["tool"] == "gpu_apply"
+
+    queue_error = tools.gpu_queue(jobs=[JobSpec(task="q1", command="python train.py")])["error"]
+    assert queue_error["code"] == "project_required"
+    assert queue_error["next"]["tool"] == "gpu_queue"
+
+    release_error = tools.gpu_release(task="train")["error"]
+    assert release_error["code"] == "project_required"
+    assert release_error["next"]["tool"] == "gpu_release"
+
+    invalid_error = tools.gpu_status(project="!!!")["error"]
+    assert invalid_error["code"] == "project_required"
+    assert "valid project name" in invalid_error["message"]
+
+
+def test_rootless_client_works_with_explicit_project_and_never_caches_it(mcp_agent, monkeypatch, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    fleet(mcp_agent, ("endpoint-a",), 2)
+    monkeypatch.delenv("SERVERPILOT_PROJECT")
+    monkeypatch.chdir(tmp_path.anchor)
+    monkeypatch.setattr(mcp_server.Path, "home", lambda: tmp_path)
+
     assert tools.gpu_status()["error"]["code"] == "project_required"
+
+    status = tools.gpu_status(project="WorldModel")
+    assert status["ok"] is True
+    assert status["project"] == "worldmodel"
+
+    applied = tools.gpu_apply(task="train", project="WorldModel")
+    assert applied["ok"] is True
+    assert tools.gpu_status(task="train", project="WorldModel")["task"] == "train"
+    assert tools.gpu_status(server_id="endpoint-a", project="WorldModel")["ok"] is True
+    assert tools.gpu_release(task="train", project="WorldModel")["ended"] is True
+
+    # Another conversation on the same global MCP process without project must
+    # still get project_required instead of silently inheriting "worldmodel".
+    assert tools.gpu_status()["error"]["code"] == "project_required"
+    assert tools.gpu_release(task="train")["error"]["code"] == "project_required"
+
+
+def test_shared_mcp_process_isolates_sessions_across_projects(build_app, monkeypatch, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    """One long-lived MCP process serving multiple workspaces keeps leases isolated."""
+
+    import asyncio
+
+    import httpx
+
+    app = build_app("multi-project")
+    app.state.service.ingest_observation(observation("endpoint-a", count=2))
+    monkeypatch.delenv("SERVERPILOT_PROJECT")
+    monkeypatch.chdir(tmp_path.anchor)
+    monkeypatch.setattr(mcp_server.Path, "home", lambda: tmp_path)
+
+    session_posts: list[dict] = []
+    original_request = mcp_server._AsyncBroker.request
+
+    async def spy_request(self, method, path, **kwargs):  # type: ignore[no-untyped-def]
+        if method == "POST" and path == "/api/v2/sessions":
+            session_posts.append({"session_id": self.session_id, "body": kwargs.get("json_body")})
+        return await original_request(self, method, path, **kwargs)
+
+    monkeypatch.setattr(mcp_server._AsyncBroker, "request", spy_request)
+
+    async def run() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8787",
+        ) as http:
+            monkeypatch.setattr(mcp_server, "_http_client", http)
+            monkeypatch.setattr(mcp_server, "_broker_url", lambda: "http://127.0.0.1:8787")
+
+            alpha_apply = await mcp_server.gpu_apply(task="train", project="alpha")
+            assert alpha_apply["ok"] is True
+            alpha_lease = alpha_apply["lease_id"]
+
+            # Beta on the exact same MCP process must not see alpha's lease in
+            # mine and must not be allowed to release it.
+            beta_status = await mcp_server.gpu_status(project="beta")
+            assert beta_status["ok"] is True
+            assert beta_status["project"] == "beta"
+            assert beta_status["mine"] == []
+            assert beta_status["other_cards"] == 1
+
+            forbidden = await mcp_server.gpu_release(lease_id=alpha_lease, project="beta")
+            assert forbidden["ok"] is False
+            assert forbidden["error"]["code"] == "lease_forbidden"
+
+            # Beta can hold its own task of the same name independently.
+            beta_apply = await mcp_server.gpu_apply(task="train", project="beta")
+            assert beta_apply["ok"] is True
+            beta_lease = beta_apply["lease_id"]
+            assert beta_lease != alpha_lease
+
+            # Alpha still sees only its own lease and releasing it leaves beta intact.
+            alpha_status = await mcp_server.gpu_status(project="alpha")
+            assert [row["lease_id"] for row in alpha_status["mine"]] == [alpha_lease]
+            assert (await mcp_server.gpu_release(task="train", project="alpha"))["ended"] is True
+
+            beta_after = await mcp_server.gpu_status(project="beta")
+            assert [row["lease_id"] for row in beta_after["mine"]] == [beta_lease]
+            assert (await mcp_server.gpu_release(task="train", project="beta"))["ended"] is True
+
+            # Omitting project still fails closed with no cross-workspace leakage.
+            assert (await mcp_server.gpu_status())["error"]["code"] == "project_required"
+
+    asyncio.run(run())
+
+    # Each project registered once with its own distinct session id.
+    assert len(session_posts) == 2
+    by_project = {item["body"]["project"]: item["session_id"] for item in session_posts}
+    assert set(by_project) == {"alpha", "beta"}
+    assert by_project["alpha"] != by_project["beta"]
+
+
+def test_explicit_project_override_does_not_poison_root_derived_calls(mcp_agent, monkeypatch, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    import asyncio
+    from types import SimpleNamespace
+
+    fleet(mcp_agent, ("endpoint-a",), 2)
+    monkeypatch.delenv("SERVERPILOT_PROJECT")
+    monkeypatch.chdir(tmp_path.anchor)
+    monkeypatch.setattr(mcp_server.Path, "home", lambda: tmp_path)
+
+    repo = tmp_path / "WorkspaceA"
+    (repo / ".git").mkdir(parents=True)
+    root_calls = 0
+
+    class FakeSession:
+        client_params = SimpleNamespace(clientInfo=SimpleNamespace(name="cursor", version="1.0"))
+
+        async def list_roots(self):  # type: ignore[no-untyped-def]
+            nonlocal root_calls
+            root_calls += 1
+            return SimpleNamespace(roots=[SimpleNamespace(uri=repo.as_uri())])
+
+    ctx = SimpleNamespace(session=FakeSession())
+
+    async def run() -> None:
+        # Explicit project skips list_roots() and uses the requested project.
+        override = await mcp_server.gpu_status(project="other-proj", context=ctx)
+        assert override["ok"] is True
+        assert override["project"] == "other-proj"
+        assert root_calls == 0
+
+        # Omitting project resolves from the client's MCP roots, not the prior override.
+        derived = await mcp_server.gpu_status(context=ctx)
+        assert derived["ok"] is True
+        assert derived["project"] == "workspacea"
+        assert root_calls == 1
+
+    asyncio.run(run())
 
 
 

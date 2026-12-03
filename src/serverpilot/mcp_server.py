@@ -43,6 +43,7 @@ ROUTINE_GPU_COUNT_DESCRIPTION = (
     "exact job parallelism from launch script/config (`devices`, "
     "`--nproc_per_node`, `num_processes`, `--gres`), never server/free capacity"
 )
+_PROJECT_DESCRIPTION = "Only when this client gives no project root; normally derived"
 
 MCP_INSTRUCTIONS = render_mcp_instructions()
 
@@ -58,12 +59,20 @@ def _broker_url() -> str:
 
 
 class _AsyncBroker:
-    """One AsyncClient for the MCP process; headers still vary by actor."""
+    """One AsyncClient for the MCP process; headers vary by actor and project session."""
 
-    def __init__(self, http: httpx.AsyncClient, *, url: str, actor: str) -> None:
+    def __init__(
+        self,
+        http: httpx.AsyncClient,
+        *,
+        url: str,
+        actor: str,
+        session_id: str | None = None,
+    ) -> None:
         self._http = http
         self.url = url.rstrip("/")
         self.actor = actor or "agent"
+        self.session_id = session_id or _SESSION_ID
 
     async def request(
         self,
@@ -77,7 +86,7 @@ class _AsyncBroker:
     ) -> dict[str, Any]:
         headers = {
             "X-ServerPilot-Actor": self.actor,
-            "X-ServerPilot-Session": _SESSION_ID,
+            "X-ServerPilot-Session": self.session_id,
             "X-ServerPilot-MCP-Version": __version__,
         }
         if idempotency_key:
@@ -145,9 +154,14 @@ class _AsyncBroker:
         return await self.get("/api/v2/snapshot", params=params)
 
 
-def _broker(actor: str | None) -> BrokerClient | _AsyncBroker:
+def _broker(actor: str | None, *, session_id: str | None = None) -> BrokerClient | _AsyncBroker:
     if _http_client is not None:
-        return _AsyncBroker(_http_client, url=_broker_url(), actor=actor or "agent")
+        return _AsyncBroker(
+            _http_client,
+            url=_broker_url(),
+            actor=actor or "agent",
+            session_id=session_id,
+        )
     return BrokerClient.from_env(actor=actor)
 
 
@@ -908,6 +922,9 @@ def _next_step(code: str, details: dict[str, Any]) -> dict[str, Any] | None:
         return {"human": "No server can give this task that many cards; ask a person to change its card count"}
     if code == "duration_required":
         return {"tool": "gpu_apply", "args": {"duration_seconds": "<how long the job runs>"}}
+    if code == "project_required":
+        target = details.pop("tool", None) or "gpu_status"
+        return {"tool": target, "args": {"project": "<this workspace or repository name>"}}
     if code == "lease_holder_recently_alive":
         return {"tool": "gpu_release", "args": "repeat the same call after retry_after_seconds"}
     if code in {"conflict_observation_stale", "conflict_observation_incomplete"}:
@@ -960,35 +977,66 @@ def _client_info(context: Context | None) -> Any:
     return params.clientInfo if params is not None else None
 
 
-async def _identity(context: Context | None, explicit: str | None = None) -> tuple[Any, str]:
-    """The client for this process and its project, registering on first use."""
+def _project_session_id(project: str) -> str:
+    """One broker session id per (MCP process, project).
+
+    A long-lived MCP process can be shared across workspaces. Scoping the
+    session id to the resolved project keeps each project's leases, heartbeats,
+    and session rows isolated on the control plane.
+    """
+
+    return hashlib.sha256(f"{_SESSION_ID}:{project}".encode()).hexdigest()[:32]
+
+
+async def _identity(
+    context: Context | None,
+    explicit: str | None = None,
+    *,
+    tool: str = "gpu_status",
+) -> tuple[Any, str]:
+    """The client for this process and call's project, registering once per project."""
 
     info = _client_info(context)
     actor = normalize_client(info.name if info is not None else None)
-    project = _session_state.get("project") if not explicit else None
+    has_explicit = bool(explicit and explicit.strip())
+    roots = [] if has_explicit else await _session_roots(context)
+    project = resolve_project(
+        explicit=explicit,
+        roots=roots,
+        environment=os.environ,
+        cwd=Path.cwd(),
+        home=Path.home(),
+    )
     if project is None:
-        project = resolve_project(
-            explicit=explicit,
-            roots=await _session_roots(context),
-            environment=os.environ,
-            cwd=Path.cwd(),
-            home=Path.home(),
+        message = (
+            "pass a valid project name (letters or digits, e.g. the repository or workspace name)"
+            if has_explicit
+            else "pass project (for example the repository or workspace name); this client gives no project root"
         )
-    if project is None:
         raise BrokerClientError(
-            "broker HTTP 400: project_required: pass project; this client gives no project root",
+            f"broker HTTP 400: project_required: {message}",
             code="project_required",
             status_code=400,
+            details={"tool": tool},
         )
+    session_id = _project_session_id(project)
     client = _session_client(actor)
-    if _session_state.get("registered") != project:
+    if isinstance(client, _AsyncBroker):
+        client = _AsyncBroker(
+            client._http,
+            url=client.url,
+            actor=client.actor,
+            session_id=session_id,
+        )
+    registered: set[str] = _session_state.setdefault("registered", set())
+    if project not in registered:
         await _client_call(client, "post", "/api/v2/sessions", {
-            "session_id": _SESSION_ID,
+            "session_id": session_id,
             "client": actor,
             "client_version": info.version if info is not None else None,
             "project": project,
         })
-        _session_state.update(registered=project, project=project)
+        registered.add(project)
     return client, project
 
 
@@ -1100,14 +1148,15 @@ async def gpu_status(
     task: Annotated[str | None, Field(description="Your task: its state, card models, what changed, and cards at risk. Counts as your heartbeat")] = None,
     server_id: Annotated[str | None, Field(description="One server's nodes, cards and processes")] = None,
     telemetry: Annotated[bool, Field(description="With task: per-card use, for tuning batch size")] = False,
+    project: Annotated[str | None, Field(description=_PROJECT_DESCRIPTION)] = None,
     context: Context | None = None,
 ) -> dict[str, Any]:
     """Where cards are free and what you hold, or one task, or one server."""
 
     try:
-        client, project = await _identity(context)
+        client, resolved = await _identity(context, project, tool="gpu_status")
         if task is not None:
-            view = await _task_view(client, project, task)
+            view = await _task_view(client, resolved, task)
             if "job" in view:
                 view["job"] = _job_view(view["job"])
             lease_id = view["job"].get("lease_id") if "job" in view else view.get("lease_id")
@@ -1135,8 +1184,8 @@ async def gpu_status(
             detail = _routine_gpu_status(payload, lease_id=None)
             return {"ok": True, "nodes": [_node_view(node) for node in detail.get("resource_nodes", [])]}
         groups = (await _client_call(client, "get", "/api/v2/capacity"))["groups"]
-        answer: dict[str, Any] = {"ok": True, "project": project, "groups": _clean(groups)}
-        answer.update(await _client_call(client, "get", "/api/v2/leases/mine", params={"project": project}))
+        answer: dict[str, Any] = {"ok": True, "project": resolved, "groups": _clean(groups)}
+        answer.update(await _client_call(client, "get", "/api/v2/leases/mine", params={"project": resolved}))
         return answer
     except BrokerClientError as exc:
         return _refusal(exc)
@@ -1151,13 +1200,13 @@ async def gpu_apply(
     duration_seconds: Annotated[int | None, Field(ge=60, le=2592000, description="Required on clusters, whose jobs end at this limit")] = None,
     change: Annotated[bool, Field(description="The count differs from what this task holds, on purpose")] = False,
     take_over: Annotated[bool, Field(description="Take this task from a session that is gone")] = False,
-    project: Annotated[str | None, Field(description="Only when this client gives no project root; normally derived")] = None,
+    project: Annotated[str | None, Field(description=_PROJECT_DESCRIPTION)] = None,
     context: Context | None = None,
 ) -> dict[str, Any]:
     """Declare what a task needs, only once its GPU job is ready to start: cards that run nothing are kept from others. Returns its cards (model, VRAM) and how to enter them, or why not; nothing queues. Repeating is safe."""
 
     try:
-        client, resolved = await _identity(context, project)
+        client, resolved = await _identity(context, project, tool="gpu_apply")
         payload = await _post(client, "/api/v2/leases", {
             "project": resolved, "task": task, "duration_seconds": duration_seconds,
             "gpu_count": gpu_count, "server_group_id": server_group_id, "server_id": server_id,
@@ -1216,13 +1265,13 @@ def _job_view(job: dict[str, Any]) -> dict[str, Any]:
 @mcp.tool(annotations=_ACTS)
 async def gpu_queue(
     jobs: Annotated[list[JobSpec], Field(min_length=1, max_length=200, description="Runs to queue, in order")],
-    project: Annotated[str | None, Field(description="Only when this client gives no project root; normally derived")] = None,
+    project: Annotated[str | None, Field(description=_PROJECT_DESCRIPTION)] = None,
     context: Context | None = None,
 ) -> dict[str, Any]:
     """Hand over commands to run unattended: each starts when its cards are free and returns them when it exits."""
 
     try:
-        client, resolved = await _identity(context, project)
+        client, resolved = await _identity(context, project, tool="gpu_queue")
         payload = await _client_call(client, "post", "/api/v2/jobs", {
             "project": resolved, "jobs": [job.model_dump(exclude_none=True) for job in jobs],
         })
@@ -1244,6 +1293,7 @@ async def gpu_release(
     lease_id: Annotated[str | None, Field(description="From gpu_status(): your task's, or an abandoned one's")] = None,
     gpu_ids: Annotated[list[str] | None, Field(description="Return only these cards; omit to end the task")] = None,
     outcome: Literal["completed", "failed", "abandoned"] = "completed",
+    project: Annotated[str | None, Field(description=_PROJECT_DESCRIPTION)] = None,
     context: Context | None = None,
 ) -> dict[str, Any]:
     """Return a task's cards: all when it ends or fails, or some when they have no work left."""
@@ -1255,18 +1305,18 @@ async def gpu_release(
             "retryable": False, "next": {"tool": "gpu_status", "args": {}},
         }}
     try:
-        client, project = await _identity(context)
+        client, resolved = await _identity(context, project, tool="gpu_release")
         try:
-            view = await _task_view(client, project, name)
+            view = await _task_view(client, resolved, name)
         except BrokerClientError as exc:
             if exc.code != "lease_forbidden":
                 raise
-            return await _release_abandoned(client, project, name)
+            return await _release_abandoned(client, resolved, name)
         if "job" in view:
             # A queued job: drop it from the queue, or have its command stopped.
             if view["job"]["ended_at"] is not None:
                 return {"ok": True, "job": _job_view(view["job"]), "ended": True}
-            payload = await _client_call(client, "post", "/api/v2/jobs/cancel", {"project": project, "task": name})
+            payload = await _client_call(client, "post", "/api/v2/jobs/cancel", {"project": resolved, "task": name})
             return {"ok": True, "job": _job_view(payload["job"])}
         lease_id = view["lease_id"]
         if "ended" in view:
