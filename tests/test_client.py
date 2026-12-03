@@ -75,123 +75,26 @@ def _state(revision: int, current: dict | None = None) -> dict:
     }
 
 
-def test_control_plane_state_waits_for_minimum_revision(monkeypatch) -> None:  # type: ignore[no-untyped-def]
-    responses = iter(
-        [
-            httpx.Response(200, json=_state(4)),
-            httpx.Response(200, json=_state(6)),
-        ]
-    )
-    paths = []
-    sleeps = []
-
-    def request(method, url, **kwargs):  # type: ignore[no-untyped-def]
-        paths.append((method, url, kwargs.get("params")))
-        return next(responses)
-
-    monkeypatch.setattr("serverpilot.client.httpx.request", request)
-    monkeypatch.setattr("serverpilot.client.time.sleep", lambda seconds: sleeps.append(seconds))
-
-    result = BrokerClient("http://127.0.0.1:8787").control_plane_state(
-        minimum_snapshot_revision=5,
-        timeout_seconds=1,
-        poll_interval_seconds=0.1,
-    )
-
-    assert result["snapshot_revision"] == 6
-    assert paths == [
-        ("GET", "http://127.0.0.1:8787/api/v2/state", None),
-        ("GET", "http://127.0.0.1:8787/api/v2/state", None),
-    ]
-    assert sleeps == [pytest.approx(0.1)]
-
-
-def test_control_plane_state_rejects_revision_rollback(monkeypatch) -> None:  # type: ignore[no-untyped-def]
-    responses = iter(
-        [
-            httpx.Response(200, json=_state(7)),
-            httpx.Response(200, json=_state(6)),
-        ]
-    )
-
-    def request(*args, **kwargs):  # type: ignore[no-untyped-def]
-        return next(responses)
-
-    monkeypatch.setattr("serverpilot.client.httpx.request", request)
-    client = BrokerClient("http://127.0.0.1:8787")
-
-    assert client.control_plane_state()["snapshot_revision"] == 7
-    with pytest.raises(BrokerClientError, match="rolled back"):
-        client.control_plane_state()
-
-
-def test_control_plane_state_retains_observed_revision_after_minimum_timeout(
-    monkeypatch,
-) -> None:  # type: ignore[no-untyped-def]
-    responses = iter(
-        [
-            httpx.Response(200, json=_state(9)),
-            httpx.Response(200, json=_state(8)),
-        ]
-    )
-
-    monkeypatch.setattr(
-        "serverpilot.client.httpx.request",
-        lambda *args, **kwargs: next(responses),
-    )
-    client = BrokerClient("http://127.0.0.1:8787")
-
-    with pytest.raises(BrokerClientError, match="below required 10"):
-        client.control_plane_state(minimum_snapshot_revision=10, timeout_seconds=0)
-    with pytest.raises(BrokerClientError, match="rolled back from 9 to 8"):
-        client.control_plane_state()
-
-
-def test_operational_read_aliases_project_from_state(monkeypatch) -> None:  # type: ignore[no-untyped-def]
-    current = {
-        "endpoints": [{"id": "server-a"}],
-        "gpus": [
-            {"id": "gpu-a", "endpoint_id": "server-a", "state": "AVAILABLE", "processes": []},
-            {"id": "gpu-b", "endpoint_id": "server-b", "state": "HELD", "processes": []},
-        ],
-        "leases": [{"id": "lease-a", "project_id": "project-a"}],
-        "reservations": [],
-        "host_capacity": [{"endpoint": {"id": "server-a"}, "admission_state": "available"}],
-    }
+def test_endpoints_read_uses_endpoints_route(monkeypatch) -> None:  # type: ignore[no-untyped-def]
     calls = []
 
     def request(method, url, **kwargs):  # type: ignore[no-untyped-def]
         calls.append((method, url))
-        envelope = {
-            "schema_version": "v1",
-            "snapshot_revision": 11,
-            "server_time": "2026-08-06T00:00:00Z",
-        }
-        if url.endswith("/api/v2/gpus"):
-            return httpx.Response(
-                200,
-                json={**envelope, "data": [
-                    {"id": "gpu-a", "endpoint_id": "server-a", "state": "AVAILABLE"}
-                ]},
-            )
-        if url.endswith("/api/v2/endpoints"):
-            return httpx.Response(200, json={**envelope, "data": current["endpoints"]})
-        if url.endswith("/api/v2/leases"):
-            return httpx.Response(200, json={**envelope, "data": current["leases"]})
-        raise AssertionError(url)
+        return httpx.Response(
+            200,
+            json={
+                "schema_version": "v1",
+                "snapshot_revision": 11,
+                "server_time": "2026-08-06T00:00:00Z",
+                "data": [{"id": "server-a"}],
+            },
+        )
 
     monkeypatch.setattr("serverpilot.client.httpx.request", request)
     client = BrokerClient("http://127.0.0.1:8787")
 
     assert client.endpoints()["data"] == [{"id": "server-a"}]
-    assert client.gpus(only_available=True, compact=True)["data"] == [
-        {"id": "gpu-a", "endpoint_id": "server-a", "state": "AVAILABLE"}
-    ]
-    assert client.leases(project_id="project-a")["data"] == [
-        {"id": "lease-a", "project_id": "project-a"}
-    ]
-    assert calls.count(("GET", "http://127.0.0.1:8787/api/v2/gpus")) == 1
-    assert all(not url.endswith("/api/v2/state") for _method, url in calls)
+    assert calls == [("GET", "http://127.0.0.1:8787/api/v2/endpoints")]
 
 
 def test_claim_timeout_outlasts_every_budget_the_server_can_spend() -> None:
@@ -210,12 +113,11 @@ def test_claim_timeout_outlasts_every_budget_the_server_can_spend() -> None:
     assert direct_claim_budget_seconds() < CONTROL_PLANE_CLAIM_TIMEOUT_SECONDS
 
     assert control_plane_request_timeout("/api/v2/snapshot") == CONTROL_PLANE_READ_TIMEOUT_SECONDS
-    for path in ("/api/v2/claims", "/api/v2/claims"):
-        for gpu_count in (1, 8, 16):
-            assert (
-                control_plane_request_timeout(path, {"constraints": {"gpu_count": gpu_count}})
-                == CONTROL_PLANE_CLAIM_TIMEOUT_SECONDS
-            )
+    for gpu_count in (1, 8, 16):
+        assert (
+            control_plane_request_timeout("/api/v2/leases", {"gpu_count": gpu_count})
+            == CONTROL_PLANE_CLAIM_TIMEOUT_SECONDS
+        )
 
 
 def test_registration_timeout_outlasts_the_collection_it_waits_for() -> None:
@@ -248,8 +150,8 @@ def test_broker_client_claim_uses_the_claim_timeout(monkeypatch) -> None:  # typ
     client = BrokerClient("http://127.0.0.1:8787")
     client.get("/api/v2/snapshot")
     client.post(
-        "/api/v2/claims",
-        {"constraints": {"gpu_count": 8}},
+        "/api/v2/leases",
+        {"gpu_count": 8},
         idempotency_key="claim-eight",
     )
 
@@ -257,7 +159,7 @@ def test_broker_client_claim_uses_the_claim_timeout(monkeypatch) -> None:  # typ
         ("GET", "http://127.0.0.1:8787/api/v2/snapshot", CONTROL_PLANE_READ_TIMEOUT_SECONDS),
         (
             "POST",
-            "http://127.0.0.1:8787/api/v2/claims",
+            "http://127.0.0.1:8787/api/v2/leases",
             CONTROL_PLANE_CLAIM_TIMEOUT_SECONDS,
         ),
     ]
@@ -290,7 +192,7 @@ def test_both_clients_carry_the_error_details_a_documented_outcome_needs(monkeyp
 
     monkeypatch.setattr("serverpilot.client.httpx.request", request)
     with pytest.raises(BrokerClientError) as sync_error:
-        BrokerClient("http://127.0.0.1:8787").post("/api/v2/claims", {}, idempotency_key="k")
+        BrokerClient("http://127.0.0.1:8787").post("/api/v2/leases", {}, idempotency_key="k")
 
     class FakeHttp:
         async def request(self, _method: str, _url: str, **_kwargs: object) -> httpx.Response:
@@ -302,7 +204,7 @@ def test_both_clients_carry_the_error_details_a_documented_outcome_needs(monkeyp
             url="http://127.0.0.1:8787",
             actor="agent",
         )
-        await broker.post("/api/v2/claims", {})
+        await broker.post("/api/v2/leases", {})
 
     with pytest.raises(BrokerClientError) as async_error:
         asyncio.run(run())

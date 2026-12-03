@@ -10,7 +10,6 @@ import asyncio
 import csv
 import json
 import logging
-import math
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -215,24 +214,6 @@ def _integer(
     if type(value) is not int or value < minimum or (maximum is not None and value > maximum):
         raise CollectionError(f"server collector {label} must be an integer in range")
     return value
-
-
-def _number(
-    value: Any,
-    *,
-    label: str,
-    minimum: float,
-    maximum: float | None = None,
-    nullable: bool = False,
-) -> float | None:
-    if value is None and nullable:
-        return None
-    if type(value) not in {int, float}:
-        raise CollectionError(f"server collector {label} must be a JSON number")
-    number = float(value)
-    if not math.isfinite(number) or number < minimum or (maximum is not None and number > maximum):
-        raise CollectionError(f"server collector {label} must be a finite number in range")
-    return number
 
 
 def _timestamp(value: Any, *, label: str) -> datetime:
@@ -626,16 +607,6 @@ def parse_host_resource_snapshot(raw: str) -> HostResourceSnapshot:
         cpu_period_usec=cpu_period_usec,
         memory_limit_mib=memory_limit_mib,
         memory_current_mib=memory_current_mib,
-    )
-
-
-def parse_host_resources(raw: str) -> tuple[int, float, int, int]:
-    snapshot = parse_host_resource_snapshot(raw)
-    return (
-        snapshot.cpu_count,
-        snapshot.load_1m,
-        snapshot.memory_total_mib,
-        snapshot.memory_available_mib,
     )
 
 

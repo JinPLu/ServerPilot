@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 from typing import Any
 
 import httpx
@@ -31,7 +30,6 @@ CONTROL_PLANE_REGISTER_TIMEOUT_SECONDS = 60.0
 # budget is a ceiling on waiting, not a wait: a healthy loopback call returns
 # in milliseconds whichever entry it matches.
 _CONTROL_PLANE_PATH_TIMEOUTS = {
-    "/api/v2/claims": CONTROL_PLANE_CLAIM_TIMEOUT_SECONDS,
     "/api/v2/endpoints": CONTROL_PLANE_REGISTER_TIMEOUT_SECONDS,
     "/api/v2/leases": CONTROL_PLANE_CLAIM_TIMEOUT_SECONDS,
 }
@@ -154,7 +152,6 @@ class BrokerClient:
         self.url = url.rstrip("/")
         self.actor = actor or "agent"
         self.timeout_seconds = timeout_seconds
-        self._last_state_revision: int | None = None
 
     @classmethod
     def from_env(cls, *, url: str | None = None, actor: str | None = None) -> BrokerClient:
@@ -222,95 +219,6 @@ class BrokerClient:
     ) -> dict[str, Any]:
         return self.request("PATCH", path, json_body=body, idempotency_key=idempotency_key)
 
-    def delete(self, path: str, *, idempotency_key: str) -> dict[str, Any]:
-        return self.request("DELETE", path, idempotency_key=idempotency_key)
-
-    def control_plane_state(
-        self,
-        *,
-        minimum_snapshot_revision: int | None = None,
-        timeout_seconds: float = 0,
-        poll_interval_seconds: float = 0.25,
-    ) -> dict[str, Any]:
-        if minimum_snapshot_revision is not None and (
-            isinstance(minimum_snapshot_revision, bool)
-            or not isinstance(minimum_snapshot_revision, int)
-            or minimum_snapshot_revision < 0
-        ):
-            raise BrokerClientError("minimum_snapshot_revision must be a non-negative integer")
-        if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int | float):
-            raise BrokerClientError("timeout_seconds must be a number")
-        if isinstance(poll_interval_seconds, bool) or not isinstance(
-            poll_interval_seconds, int | float
-        ):
-            raise BrokerClientError("poll_interval_seconds must be a number")
-        timeout_seconds = float(timeout_seconds)
-        poll_interval_seconds = float(poll_interval_seconds)
-        if not 0 <= timeout_seconds <= 300:
-            raise BrokerClientError("timeout_seconds must be between 0 and 300")
-        if not 0.05 <= poll_interval_seconds <= 10:
-            raise BrokerClientError("poll_interval_seconds must be between 0.05 and 10")
-
-        deadline = time.monotonic() + timeout_seconds
-        previous_revision = self._last_state_revision
-        while True:
-            payload = self.get("/api/v2/state")
-            revision = payload.get("snapshot_revision")
-            if isinstance(revision, bool) or not isinstance(revision, int):
-                raise BrokerClientError("broker state returned an invalid snapshot_revision")
-            data = payload.get("data")
-            if not isinstance(data, dict) or not isinstance(data.get("current"), dict):
-                raise BrokerClientError("broker state returned an invalid current state")
-            if previous_revision is not None and revision < previous_revision:
-                raise BrokerClientError(
-                    f"broker state revision rolled back from {previous_revision} to {revision}"
-                )
-            previous_revision = revision
-            self._last_state_revision = revision
-            if minimum_snapshot_revision is None or revision >= minimum_snapshot_revision:
-                return payload
-            remaining_seconds = deadline - time.monotonic()
-            if remaining_seconds <= 0:
-                raise BrokerClientError(
-                    f"broker state revision {revision} is below required {minimum_snapshot_revision}"
-                )
-            time.sleep(min(poll_interval_seconds, remaining_seconds))
-
-    def _state_data(
-        self, **kwargs: Any
-    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-        payload = self.control_plane_state(**kwargs)
-        data = payload["data"]
-        history = data.get("history")
-        if not isinstance(history, dict):
-            raise BrokerClientError("broker state returned an invalid history state")
-        return payload, data["current"], history
-
-    def _state_current(self, **kwargs: Any) -> tuple[dict[str, Any], dict[str, Any]]:
-        payload, current, _history = self._state_data(**kwargs)
-        return payload, current
-
-    def _state_projection(
-        self,
-        key: str,
-        *,
-        data: Any | None = None,
-        current: dict[str, Any] | None = None,
-        state: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        if state is None or current is None:
-            state, current = self._state_current()
-        if data is None:
-            if key not in current:
-                raise BrokerClientError(f"broker state is missing current.{key}")
-            data = current[key]
-        return {
-            "schema_version": state.get("schema_version", "v1"),
-            "snapshot_revision": state["snapshot_revision"],
-            "server_time": state.get("server_time"),
-            "data": data,
-        }
-
     def snapshot(
         self,
         *,
@@ -331,44 +239,3 @@ class BrokerClient:
 
     def endpoints(self) -> dict[str, Any]:
         return self.get("/api/v2/endpoints")
-
-    def endpoint_history(
-        self,
-        endpoint_id: str,
-        *,
-        window_seconds: int = 3600,
-        points: int = 120,
-    ) -> dict[str, Any]:
-        return self.get(
-            f"/api/v2/endpoints/{endpoint_id}/history",
-            params={"window_seconds": window_seconds, "points": points},
-        )
-
-    def gpus(
-        self,
-        *,
-        state: str | None = None,
-        endpoint_id: str | None = None,
-        only_available: bool = False,
-        compact: bool = False,
-    ) -> dict[str, Any]:
-        params: dict[str, Any] = {
-            "compact": compact,
-            "only_available": only_available,
-        }
-        if state:
-            params["state"] = state
-        if endpoint_id:
-            params["endpoint_id"] = endpoint_id
-        # The REST GPU projection is already revision-consistent. Ask
-        # /api/v2/gpus for that list; do not derive GPUs from /api/v2/state.
-        return self.get("/api/v2/gpus", params=params)
-
-    def leases(self, *, project_id: str | None = None) -> dict[str, Any]:
-        payload = self.get("/api/v2/leases")
-        leases = payload.get("data")
-        if not isinstance(leases, list):
-            raise BrokerClientError("broker leases response is invalid")
-        if project_id:
-            leases = [lease for lease in leases if lease.get("project_id") == project_id]
-        return {**payload, "data": leases}

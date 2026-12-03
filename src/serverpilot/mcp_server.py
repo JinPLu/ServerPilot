@@ -37,8 +37,6 @@ from serverpilot.schemas import JobSpec
 
 ROUTINE_UNNAMED_TASK = "unnamed task"
 
-_ROUTINE_MCP_INSTANCE_ID = secrets.token_hex(16)
-
 ROUTINE_GPU_COUNT_DESCRIPTION = (
     "exact job parallelism from launch script/config (`devices`, "
     "`--nproc_per_node`, `num_processes`, `--gres`), never server/free capacity"
@@ -201,15 +199,6 @@ def _build_server(instructions: str) -> FastMCP:
 mcp = _build_server(MCP_INSTRUCTIONS)
 
 
-def _routine_request_key(context: Context | None) -> str | None:
-    """Map one MCP invocation to a private, stable REST replay key."""
-
-    if context is None:
-        return None
-    request_id = f"{_ROUTINE_MCP_INSTANCE_ID}:{context.request_id}".encode()
-    return f"mcp-request:{hashlib.sha256(request_id).hexdigest()}"
-
-
 def _routine_ssh(endpoint: Any) -> dict[str, Any] | None:
     """Project one registered endpoint into shell-neutral SSH connection data."""
 
@@ -229,17 +218,6 @@ def _routine_ssh(endpoint: Any) -> dict[str, Any] | None:
     ):
         return None
     return {"host": host, "port": port, "user": user}
-
-
-def _routine_workspace(path: Any) -> dict[str, Any]:
-    """Describe the endpoint cwd without implying that it is a code checkout."""
-
-    return {
-        "path": path if isinstance(path, str) and path else None,
-        "kind": "working_directory",
-        "use_as_cwd": True,
-        "code_location": "not_provided",
-    }
 
 
 def _routine_integer(value: Any) -> int | None:
@@ -423,413 +401,123 @@ def _routine_lease_utilization(rows: list[dict[str, Any]]) -> dict[str, Any]:
     return summary
 
 
-def _routine_group_catalog(data: dict[str, Any]) -> list[dict[str, Any]]:
-    """Keep top-level server-group records in snapshot order."""
-
-    raw = data.get("server_groups")
-    if not isinstance(raw, list):
-        return []
-    return [
-        item
-        for item in raw
-        if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]
-    ]
-
-
-def _routine_sku_capacity(gpus: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Aggregate one server's GPUs by name and VRAM so 4+4 cannot look like 8."""
-
-    buckets: dict[tuple[Any, Any], dict[str, Any]] = {}
-    order: list[tuple[Any, Any]] = []
-    for gpu in gpus:
-        key = (gpu.get("name"), gpu.get("total_vram_mib"))
-        bucket = buckets.get(key)
-        if bucket is None:
-            bucket = {
-                "name": gpu.get("name"),
-                "vram_mib": gpu.get("total_vram_mib"),
-                "total_count": 0,
-                "available_count": 0,
-            }
-            buckets[key] = bucket
-            order.append(key)
-        bucket["total_count"] += 1
-        if gpu.get("publicly_available") is True:
-            bucket["available_count"] += 1
-    return [buckets[key] for key in order]
-
-
-def _routine_status_server(
-    endpoint: Any, server_id: Any, gpus: list[dict[str, Any]]
-) -> dict[str, Any]:
-    """Project one GPU server: connection once, capacity as SKU counts."""
-
-    workspace_path = endpoint.get("workspace_path") if isinstance(endpoint, dict) else None
-    server: dict[str, Any] = {
-        "server_id": server_id,
-        "workspace_path": workspace_path,
-        "workspace": _routine_workspace(workspace_path),
-        "gpus": _routine_sku_capacity(gpus),
-    }
-    ssh = _routine_ssh(endpoint)
-    if ssh is not None:
-        server["ssh"] = ssh
-    return server
-
-
-def _routine_group_projection(
-    record: dict[str, Any], servers: list[dict[str, Any]]
-) -> dict[str, Any]:
-    """Project group metadata plus the nested per-server capacity summary."""
-
-    payload = {
-        "id": record.get("id"),
-        "display_name": record.get("display_name"),
-        "workspace_path": record.get("workspace_path"),
-        "environment_notes": record.get("environment_notes"),
-        "description": record.get("description"),
-        "servers": servers,
-    }
-    if "allocation" in record:
-        payload["allocation"] = record["allocation"]
-    if "limits" in record:
-        payload["limits"] = record["limits"]
-    if "largest_allocatable_block" in record:
-        payload["largest_allocatable_block"] = record["largest_allocatable_block"]
-    return payload
-
-
-def _routine_scheduler_capacity(endpoint: Any) -> dict[str, Any] | None:
-    if not isinstance(endpoint, dict):
-        return None
-    capacity = endpoint.get("scheduler_capacity")
-    if (
-        not isinstance(capacity, dict)
-        or not isinstance(capacity.get("free_gpu_count"), int)
-        or not isinstance(capacity.get("gpu_name"), str)
-        or not capacity["gpu_name"]
-    ):
-        return None
-    return capacity
-
-
-def _routine_delegated_server(endpoint: dict[str, Any], capacity: dict[str, Any]) -> dict[str, Any]:
-    """Project a delegated cluster login as one server with a scheduler SKU."""
-
-    sku: dict[str, Any] = {
-        "name": capacity["gpu_name"],
-        "available_count": capacity["free_gpu_count"],
-    }
-    vram = capacity.get("vram_mib")
-    if type(vram) is int and not isinstance(vram, bool) and vram >= 1:
-        sku["vram_mib"] = vram
-    workspace_path = endpoint.get("workspace_path")
-    server: dict[str, Any] = {
-        "server_id": endpoint.get("id"),
-        "workspace_path": workspace_path,
-        "workspace": _routine_workspace(workspace_path),
-        "gpus": [sku],
-    }
-    ssh = _routine_ssh(endpoint)
-    if ssh is not None:
-        server["ssh"] = ssh
-    return server
-
-
-def _routine_has_gpu_servers(
-    server_groups: list[dict[str, Any]], ungrouped_servers: list[dict[str, Any]]
-) -> bool:
-    if ungrouped_servers:
-        return True
-    return any(isinstance(group, dict) and group.get("servers") for group in server_groups)
-
-
-def _routine_has_available_capacity(
-    server_groups: list[dict[str, Any]], ungrouped_servers: list[dict[str, Any]]
-) -> bool:
-    servers = [
-        server
-        for group in server_groups
-        for server in group.get("servers", [])
-        if isinstance(server, dict)
-    ]
-    servers.extend(ungrouped_servers)
-    return any(
-        isinstance(sku.get("available_count"), int) and sku["available_count"] > 0
-        for server in servers
-        for sku in server.get("gpus", [])
-        if isinstance(sku, dict)
-    )
-
-
-def _routine_open_leases(
-    data: dict[str, Any], status_by_gpu_id: dict[str, str]
-) -> list[dict[str, Any]]:
-    """Name the leases that are still holding cards, so one can be released.
-
-    ``gpu_apply`` returns a lease id exactly once. A caller that comes back in
-    a later turn, or a second caller on the same machine, can see from
-    ``busy_gpus`` that cards are held and even whose task holds them, but has
-    no way to name the lease, and ``gpu_release`` takes nothing else. Releasing
-    a finished lease was therefore impossible and idle reclaim was the only way
-    a card ever came back. ``running_gpu_count`` is what separates a lease
-    still doing work from one that is only holding.
-    """
-
-    leases: list[dict[str, Any]] = []
-    for lease in data.get("leases", []) or []:
-        if not isinstance(lease, dict) or lease.get("kind") != "workload":
-            continue
-        gpu_ids = [item for item in lease.get("gpu_ids", []) or [] if isinstance(item, str)]
-        allocations = lease.get("allocations", [])
-        delegated = [item for item in allocations if item.get("release_granularity") == "allocation"]
-        if delegated:
-            fresh = all(item.get("workload_fresh") and item.get("fresh") for item in delegated)
-            locations = [location for item in delegated for location in item.get("locations", [])]
-            known_devices = [device for location in locations for device in location.get("devices", [])]
-            count = sum(location["gpu_count"] for location in locations)
-            running_known = fresh and len(known_devices) == count and all(
-                device.get("running_process_count") is not None for device in known_devices)
-            leases.append({"lease_id": lease.get("id"), "task": lease.get("task_ref"),
-                           "servers": sorted({item["endpoint_id"] for item in delegated}), "gpu_count": count,
-                           "running_gpu_count": sum(device["running_process_count"] > 0 for device in known_devices) if running_known else None,
-                           "held_since": lease.get("issued_at"), "allocations": delegated})
-            continue
-        if not gpu_ids:
-            continue
-        leases.append(
-            {
-                "lease_id": lease.get("id"),
-                "task": lease.get("task_ref") or ROUTINE_UNNAMED_TASK,
-                "servers": sorted({item.split(":", 1)[0] for item in gpu_ids}),
-                "gpu_count": len(gpu_ids),
-                "running_gpu_count": sum(
-                    1 for item in gpu_ids if status_by_gpu_id.get(item) == "in_use"
-                ),
-                "held_since": lease.get("issued_at"),
-            }
-        )
-    return leases
-
-
-def _routine_gpu_status(payload: dict[str, Any], *, lease_id: str | None) -> dict[str, Any]:
-    """Project the routine status view as grouped capacity plus occupancy.
-
-    Allocatable capacity is a per-server SKU summary under ``server_groups`` or
-    ``ungrouped_servers``, never one free row per card.  ``leased_gpus`` says
-    how the caller's own workload is running, and ``busy_gpus`` says who holds
-    the rest and, in ``status``, whether a compute process is on the card.  Telemetry belongs to exactly one of them: a card is only
-    readable where its occupancy provably belongs to the reader.  On an
-    unclaimed card the observable load is ServerPilot's own keepalive hold,
-    which is stopped before allocation, so publishing it there would read as
-    somebody else's work and turn a free card into a card that looks full.
-    Capacity is what an unclaimed card can answer.
-    """
+def _lease_telemetry(payload: dict[str, Any], *, lease_id: str) -> dict[str, Any]:
+    """Project per-card telemetry and utilization summary for one held lease."""
 
     data = payload.get("data")
-    values = data.get("gpus", []) if isinstance(data, dict) else []
-    endpoints = data.get("endpoints", []) if isinstance(data, dict) else []
-    endpoint_by_id = {
-        endpoint.get("id"): endpoint
-        for endpoint in endpoints
-        if isinstance(endpoint, dict) and endpoint.get("id")
-    }
-    catalog = _routine_group_catalog(data if isinstance(data, dict) else {})
-    catalog_by_id = {item["id"]: item for item in catalog}
-    gpus_by_server: dict[Any, list[dict[str, Any]]] = {}
+    if not isinstance(data, dict):
+        return _routine_lease_view(lease_id, [], [], None)
+    held = next(
+        (item for item in data.get("leases", []) if isinstance(item, dict) and item.get("id") == lease_id),
+        None,
+    )
+    allocations = held.get("allocations", []) if held else []
+    delegated = [item for item in allocations if item.get("release_granularity") == "allocation"]
+    if delegated:
+        rows = []
+        for allocation in delegated:
+            for location in allocation["locations"]:
+                for device in location["devices"]:
+                    row: dict[str, Any] = {
+                        "server_id": allocation["endpoint_id"],
+                        "allocation_id": allocation["id"],
+                        "node": location["node"],
+                        "gpu_id": device["gpu_uuid"],
+                        "index": device.get("physical_index"),
+                        "device_selector": device.get("device_selector"),
+                        "name": device.get("name"),
+                        "vram_mib": device.get("total_vram_mib"),
+                    }
+                    if allocation["fresh"] and allocation["workload_fresh"]:
+                        row.update(
+                            {
+                                "memory_used_mib": device.get("memory_used_mib"),
+                                "gpu_utilization_pct": device.get("gpu_utilization_pct"),
+                                "running_process_count": device.get("running_process_count"),
+                            }
+                        )
+                    rows.append(row)
+        return {
+            "lease": {
+                "lease_id": lease_id,
+                "task": held.get("task_ref") if held else None,
+                "allocations": delegated,
+                "gpu_count": sum(
+                    location["gpu_count"] for item in delegated for location in item["locations"]
+                ),
+            },
+            "leased_gpus": rows,
+        }
+
     leased_gpus: list[dict[str, Any]] = []
-    busy_gpus: list[dict[str, Any]] = []
     lease_windows: list[dict[str, Any] | None] = []
     lease_task: str | None = None
-    status_by_gpu_id: dict[str, str] = {}
-
-    for gpu in values:
+    for gpu in data.get("gpus", []):
         if not isinstance(gpu, dict):
             continue
-        available = gpu.get("publicly_available")
-        state = gpu.get("state")
-        if not isinstance(available, bool) or not isinstance(state, str) or not state:
-            raise ValueError("ServerPilot returned an invalid GPU state")
-        status = "free" if available else CARD_STATUS_BY_STATE.get(state, "unknown")
-        gpu_row_id = gpu.get("id")
-        if isinstance(gpu_row_id, str):
-            status_by_gpu_id[gpu_row_id] = status
         lease = gpu.get("lease")
-        lease = lease if isinstance(lease, dict) else None
-        server_id = gpu.get("endpoint_id")
-        gpus_by_server.setdefault(server_id, []).append(gpu)
-        task = (lease.get("task_ref") or ROUTINE_UNNAMED_TASK) if lease is not None else None
-        identity = {
-            "server_id": server_id,
+        if not isinstance(lease, dict) or lease.get("id") != lease_id:
+            continue
+        row = {
+            "server_id": gpu.get("endpoint_id"),
             "gpu_id": gpu.get("gpu_uuid"),
             "index": gpu.get("gpu_index"),
+            "name": gpu.get("name"),
+            "vram_mib": gpu.get("total_vram_mib"),
         }
-        if lease_id is not None and lease is not None and lease.get("id") == lease_id:
-            # The caller's own cards: every process on them is this lease's
-            # workload, so telemetry here answers "is my job using the card
-            # well" and nothing else.
-            row = dict(identity)
-            row["name"] = gpu.get("name")
-            row["vram_mib"] = gpu.get("total_vram_mib")
-            telemetry = _routine_lease_gpu_telemetry(gpu, vram_mib=row["vram_mib"])
-            if telemetry is not None:
-                row.update(telemetry)
-            source = gpu.get("telemetry")
-            lease_windows.append(
-                _routine_telemetry_window(source.get("lease_recent_average"))
-                if isinstance(source, dict)
-                else None
-            )
-            if lease_task is None and task is not None:
-                lease_task = task
-            leased_gpus.append(row)
-            continue
-        if not available:
-            # Answer "who holds the busy cards" inside the same response so a
-            # placement decision does not need a second call.  Whose task it is
-            # is actionable; how hard their job is working the card is not.
-            busy_gpus.append({**identity, "status": status, "task": task})
-
-    grouped_servers: dict[str, list[dict[str, Any]]] = {}
-    ungrouped_servers: list[dict[str, Any]] = []
-    delegated_ids: set[Any] = set()
-
-    def place_server(row: dict[str, Any], group_id: Any) -> None:
-        if isinstance(group_id, str) and group_id:
-            grouped_servers.setdefault(group_id, []).append(row)
-        else:
-            ungrouped_servers.append(row)
-
-    for server_id, server_gpus in gpus_by_server.items():
-        endpoint = endpoint_by_id.get(server_id)
-        if _routine_scheduler_capacity(endpoint) is not None:
-            continue
-        row = _routine_status_server(endpoint, server_id, server_gpus)
-        group_id = endpoint.get("server_group_id") if isinstance(endpoint, dict) else None
-        place_server(row, group_id)
-
-    for endpoint in endpoints:
-        if not isinstance(endpoint, dict):
-            continue
-        capacity = _routine_scheduler_capacity(endpoint)
-        if capacity is None:
-            continue
-        delegated_ids.add(endpoint.get("id"))
-        place_server(
-            _routine_delegated_server(endpoint, capacity),
-            endpoint.get("server_group_id"),
+        telemetry = _routine_lease_gpu_telemetry(gpu, vram_mib=row["vram_mib"])
+        if telemetry is not None:
+            row.update(telemetry)
+        source = gpu.get("telemetry")
+        lease_windows.append(
+            _routine_telemetry_window(source.get("lease_recent_average"))
+            if isinstance(source, dict)
+            else None
         )
+        if lease_task is None:
+            lease_task = lease.get("task_ref") or ROUTINE_UNNAMED_TASK
+        leased_gpus.append(row)
+    return _routine_lease_view(lease_id, leased_gpus, lease_windows, lease_task)
 
-    server_groups: list[dict[str, Any]] = []
-    emitted_group_ids: set[str] = set()
-    for record in catalog:
-        group_id = record["id"]
-        servers = grouped_servers.get(group_id, [])
-        if not servers:
-            continue
-        server_groups.append(_routine_group_projection(record, servers))
-        emitted_group_ids.add(group_id)
-    for group_id, servers in grouped_servers.items():
-        if group_id in emitted_group_ids or not servers:
-            continue
-        record = catalog_by_id.get(group_id, {"id": group_id})
-        server_groups.append(_routine_group_projection(record, servers))
 
-    result: dict[str, Any] = {}
-    if server_groups:
-        result["server_groups"] = server_groups
-    if ungrouped_servers:
-        result["ungrouped_servers"] = ungrouped_servers
-    if lease_id is not None:
-        held = next((item for item in data.get("leases", []) if item.get("id") == lease_id), None) if isinstance(data, dict) else None
-        allocations = held.get("allocations", []) if held else []
-        delegated = [item for item in allocations if item.get("release_granularity") == "allocation"]
-        if delegated:
-            rows = []
-            for allocation in delegated:
-                for location in allocation["locations"]:
-                    for device in location["devices"]:
-                        row = {"server_id": allocation["endpoint_id"], "allocation_id": allocation["id"],
-                               "node": location["node"], "gpu_id": device["gpu_uuid"],
-                               "index": device.get("physical_index"), "device_selector": device.get("device_selector"),
-                               "name": device.get("name"), "vram_mib": device.get("total_vram_mib")}
-                        if allocation["fresh"] and allocation["workload_fresh"]:
-                            row.update({"memory_used_mib": device.get("memory_used_mib"),
-                                        "gpu_utilization_pct": device.get("gpu_utilization_pct"),
-                                        "running_process_count": device.get("running_process_count")})
-                        rows.append(row)
-            result.update({"lease": {"lease_id": lease_id, "task": held.get("task_ref"), "allocations": delegated,
-                                     "gpu_count": sum(location["gpu_count"] for item in delegated for location in item["locations"])},
-                           "leased_gpus": rows})
-        else:
-            result.update(_routine_lease_view(lease_id, leased_gpus, lease_windows, lease_task))
-    open_leases = _routine_open_leases(data if isinstance(data, dict) else {}, status_by_gpu_id)
-    if open_leases:
-        result["open_leases"] = open_leases
-    if busy_gpus:
-        result["busy_gpus"] = busy_gpus
-    if isinstance(data, dict) and data.get("pending_allocations"):
-        result["pending_allocations"] = data["pending_allocations"]
-    connections = [{"server_id": item["id"], **item["connection"]} for item in endpoints
-                   if isinstance(item, dict) and item.get("connection", {}).get("supported")]
-    if connections:
-        result["connections"] = connections
-    observation_gpus = {gpu["id"]: gpu for gpu in data.get("gpus", []) if isinstance(gpu, dict) and "id" in gpu} if isinstance(data, dict) else {}
-    resource_nodes = [{"server_id": endpoint["id"], **node,
-        "gpus": [{**{key: observation_gpus[gpu_id].get(key) for key in (
-            "id", "gpu_uuid", "gpu_index", "name", "total_vram_mib", "telemetry", "processes")},
-            "status": CARD_STATUS_BY_STATE.get(observation_gpus[gpu_id].get("state"), "unknown")}
-            for gpu_id in node["gpu_ids"] if gpu_id in observation_gpus]}
-        for endpoint in endpoints if isinstance(endpoint, dict) for node in endpoint.get("resource_nodes", [])]
-    if resource_nodes:
-        result["resource_nodes"] = resource_nodes
-    external = [{"server_id": item["id"], **allocation} for item in endpoints if isinstance(item, dict)
-                for allocation in item.get("external_allocations", [])]
-    if external:
-        result["external_allocations"] = external
-    cpu_only_servers: list[dict[str, Any]] = []
-    for endpoint in endpoints:
-        if not isinstance(endpoint, dict):
-            continue
-        if endpoint.get("id") in delegated_ids:
-            continue
-        if endpoint.get("resource_kind") != "cpu_only":
-            continue
-        monitor = endpoint.get("monitor")
-        monitor = monitor if isinstance(monitor, dict) else {}
-        host_telemetry = endpoint.get("host_telemetry")
-        host_telemetry = host_telemetry if isinstance(host_telemetry, dict) else {}
-        capacity = host_telemetry.get("capacity")
-        capacity = capacity if isinstance(capacity, dict) else {}
-        cpu_only_servers.append(
-            {
-                "server_id": endpoint.get("id"),
-                "resource_kind": "cpu_only",
-                "monitor_status": monitor.get("status"),
-                "cpu_cores": _routine_number(capacity.get("cpu_cores")),
-                "cpu_available_cores": _routine_number(capacity.get("cpu_available_cores")),
-                "memory_total_mib": _routine_integer(capacity.get("memory_total_mib")),
-                "memory_available_mib": _routine_integer(capacity.get("memory_available_mib")),
-            }
-        )
-    if cpu_only_servers:
-        result["cpu_only_servers"] = cpu_only_servers
-    summary = data.get("summary") if isinstance(data, dict) else None
-    if not _routine_has_available_capacity(server_groups, ungrouped_servers):
-        if (
-            isinstance(summary, dict)
-            and summary.get("total_gpus") == 0
-            and not _routine_has_gpu_servers(server_groups, ungrouped_servers)
-        ):
-            result["message"] = "no GPUs are registered"
-        else:
-            total_gpus = summary.get("total_gpus") if isinstance(summary, dict) else None
-            result["no_capacity"] = {
-                "reason": "all_gpus_busy_or_unavailable",
-                "message": "no GPU is allocatable right now; busy_gpus lists the tasks holding them.",
-                "total_gpus": total_gpus if isinstance(total_gpus, int) else None,
-            }
-    return result
+def _server_resource_nodes(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Project each endpoint's resource nodes joined with their observed GPUs."""
+
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return []
+    endpoints = data.get("endpoints", [])
+    observation_gpus = {
+        gpu["id"]: gpu for gpu in data.get("gpus", []) if isinstance(gpu, dict) and "id" in gpu
+    }
+    return [
+        {
+            "server_id": endpoint["id"],
+            **node,
+            "gpus": [
+                {
+                    **{
+                        key: observation_gpus[gpu_id].get(key)
+                        for key in (
+                            "id",
+                            "gpu_uuid",
+                            "gpu_index",
+                            "name",
+                            "total_vram_mib",
+                            "telemetry",
+                            "processes",
+                        )
+                    },
+                    "status": CARD_STATUS_BY_STATE.get(observation_gpus[gpu_id].get("state"), "unknown"),
+                }
+                for gpu_id in node["gpu_ids"]
+                if gpu_id in observation_gpus
+            ],
+        }
+        for endpoint in endpoints
+        if isinstance(endpoint, dict)
+        for node in endpoint.get("resource_nodes", [])
+    ]
 
 
 def _routine_lease_view(
@@ -1163,7 +851,7 @@ async def gpu_status(
             running = view["job"]["state"] == "running" if "job" in view else "ended" not in view
             if telemetry and running and lease_id:
                 payload = await _client_call(client, "snapshot")
-                detail = _routine_gpu_status(payload, lease_id=lease_id)
+                detail = _lease_telemetry(payload, lease_id=lease_id)
                 view["telemetry"] = {
                     "cards": [
                         {key: value for key, value in row.items() if key not in {"name", "server_id"}}
@@ -1181,8 +869,7 @@ async def gpu_status(
                     f"broker HTTP 404: endpoint_not_found: no server {server_id}",
                     code="endpoint_not_found", status_code=404,
                 )
-            detail = _routine_gpu_status(payload, lease_id=None)
-            return {"ok": True, "nodes": [_node_view(node) for node in detail.get("resource_nodes", [])]}
+            return {"ok": True, "nodes": [_node_view(node) for node in _server_resource_nodes(payload)]}
         groups = (await _client_call(client, "get", "/api/v2/capacity"))["groups"]
         answer: dict[str, Any] = {"ok": True, "project": resolved, "groups": _clean(groups)}
         answer.update(await _client_call(client, "get", "/api/v2/leases/mine", params={"project": resolved}))

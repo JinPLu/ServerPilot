@@ -38,7 +38,6 @@ except ImportError:  # pragma: no cover - the first implementation is macOS-only
 
 
 DAEMON_LABEL = "local.serverpilot.daemon"
-LEGACY_DAEMON_LABEL = "local.gpu-broker.daemon"
 # A daemon can keep the same semantic version while still running an older
 # in-memory module after ``uv tool install --force``. Capabilities (rather
 # than a timestamp) are the stable floor: they cannot be spoofed by an
@@ -327,10 +326,6 @@ class MacOSDaemonManager:
     def service_target(self) -> str:
         return f"{self.launch_domain}/{self.config.label}"
 
-    @property
-    def legacy_service_target(self) -> str:
-        return f"{self.launch_domain}/{LEGACY_DAEMON_LABEL}"
-
     def _launchctl(
         self,
         *arguments: str,
@@ -345,13 +340,6 @@ class MacOSDaemonManager:
 
     def _loaded(self) -> bool:
         result = self._launchctl("print", self.service_target, check=False)
-        return result.returncode == 0
-
-    def _legacy_loaded(self) -> bool:
-        try:
-            result = self._launchctl("print", self.legacy_service_target, check=False)
-        except OSError:
-            return False
         return result.returncode == 0
 
     def _launchd_pid(self) -> int | None:
@@ -487,36 +475,6 @@ class MacOSDaemonManager:
             + (f": {details}" if details else "")
         )
 
-    def _remove_legacy_plist(self) -> bool:
-        """Delete the retired agent's plist, not just unload it.
-
-        Unloading a plist that stays on disk with RunAtLoad only postpones it to
-        the next login, where it binds the same port this daemon wants and the
-        loser logs an address conflict nobody can trace back to it.
-        """
-
-        legacy_plist = self.config.plist_path.with_name(f"{LEGACY_DAEMON_LABEL}.plist")
-        if not legacy_plist.exists():
-            return False
-        legacy_plist.unlink()
-        return True
-
-    def _bootout_legacy_if_loaded(self) -> bool:
-        if not self._legacy_loaded():
-            return self._remove_legacy_plist()
-        result = self._launchctl("bootout", self.legacy_service_target, check=False)
-        deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline:
-            if not self._legacy_loaded():
-                self._remove_legacy_plist()
-                return True
-            time.sleep(0.05)
-        details = (result.stderr or result.stdout).strip()
-        raise DaemonError(
-            f"launchctl bootout did not unload {self.legacy_service_target}"
-            + (f": {details}" if details else "")
-        )
-
     def _prepare_data(self, source_root: Path | None) -> dict[str, bool]:
         self.config.data_dir.mkdir(parents=True, exist_ok=True)
         self.config.log_dir.mkdir(parents=True, exist_ok=True)
@@ -568,7 +526,6 @@ class MacOSDaemonManager:
         *,
         start: bool = True,
     ) -> dict[str, Any]:
-        self._bootout_legacy_if_loaded()
         migration = self._prepare_data(source_root)
         changed = self._write_plist()
         if self._loaded() and changed:
@@ -711,7 +668,6 @@ class MacOSDaemonManager:
         *,
         timeout_seconds: float = 15.0,
     ) -> dict[str, Any]:
-        self._bootout_legacy_if_loaded()
         try:
             # Stale means the owned process is missing a declared capability or
             # is not this release's ``version``. ``probe_live`` raises in both

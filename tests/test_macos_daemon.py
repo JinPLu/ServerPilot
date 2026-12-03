@@ -261,7 +261,6 @@ def test_ensure_restarts_when_daemon_only_missing_endpoint_delete(
     )
     started: list[bool] = []
     monkeypatch.setattr(manager, "_loaded", lambda: True)
-    monkeypatch.setattr(manager, "_bootout_legacy_if_loaded", lambda: None)
     monkeypatch.setattr(manager, "_install_locked", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(manager, "start", lambda **_kwargs: started.append(True))
     monkeypatch.setattr(manager, "status", lambda: {"restarted": True})
@@ -293,7 +292,6 @@ def test_ensure_restarts_when_running_version_does_not_match(
     )
     started: list[bool] = []
     monkeypatch.setattr(manager, "_loaded", lambda: True)
-    monkeypatch.setattr(manager, "_bootout_legacy_if_loaded", lambda: None)
     monkeypatch.setattr(manager, "_install_locked", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(manager, "start", lambda **_kwargs: started.append(True))
     monkeypatch.setattr(manager, "status", lambda: {"restarted": True})
@@ -369,46 +367,6 @@ def test_install_migrates_legacy_application_support_without_removing_source(
         )
 
 
-def test_install_boots_out_exact_legacy_launchd_label(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(daemon.sys, "platform", "darwin")
-    config = _config(tmp_path)
-    source_root = tmp_path / "source"
-    (source_root / "configs").mkdir(parents=True)
-    (source_root / "configs/inventory.yaml").write_text(
-        "schema_version: 1\nprojects: []\nendpoints: []\n",
-        encoding="utf-8",
-    )
-    manager = MacOSDaemonManager(config)
-    monkeypatch.setattr(manager, "_loaded", lambda: False)
-    calls: list[tuple[str, ...]] = []
-    legacy_loaded = True
-
-    class Result:
-        returncode = 0
-        stdout = ""
-        stderr = ""
-
-    def fake_launchctl(*arguments: str, **_kwargs: object) -> Result:
-        nonlocal legacy_loaded
-        calls.append(arguments)
-        if arguments == ("print", manager.legacy_service_target):
-            result = Result()
-            result.returncode = 0 if legacy_loaded else 1
-            return result
-        if arguments == ("bootout", manager.legacy_service_target):
-            legacy_loaded = False
-        return Result()
-
-    monkeypatch.setattr(manager, "_launchctl", fake_launchctl)
-
-    manager.install(source_root, start=False)
-
-    assert ("bootout", f"gui/{daemon.os.getuid()}/local.gpu-broker.daemon") in calls
-
-
 def test_invalid_inventory_is_never_published(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -434,25 +392,6 @@ def test_ensure_is_noop_when_compatible_service_is_ready(
     monkeypatch.setattr(daemon.sys, "platform", "darwin")
     config = _config(tmp_path)
     manager = MacOSDaemonManager(config)
-    calls: list[tuple[str, ...]] = []
-    legacy_loaded = True
-
-    class Result:
-        returncode = 0
-        stdout = ""
-        stderr = ""
-
-    def fake_launchctl(*arguments: str, **_kwargs: object) -> Result:
-        nonlocal legacy_loaded
-        calls.append(arguments)
-        result = Result()
-        if arguments == ("print", manager.legacy_service_target):
-            result.returncode = 0 if legacy_loaded else 1
-        elif arguments == ("bootout", manager.legacy_service_target):
-            legacy_loaded = False
-        return result
-
-    monkeypatch.setattr(manager, "_launchctl", fake_launchctl)
     monkeypatch.setattr(
         daemon,
         "probe_live",
@@ -488,7 +427,6 @@ def test_ensure_is_noop_when_compatible_service_is_ready(
     assert result["live"] is True
     assert result["ready"] is True
     assert not config.lock_path.exists()
-    assert ("bootout", f"gui/{daemon.os.getuid()}/local.gpu-broker.daemon") in calls
 
 
 def test_ensure_rejects_matching_identity_from_non_launchd_process(
@@ -1071,7 +1009,6 @@ def _manager_for_ensure(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, answ
     monkeypatch.setattr(manager, "_probe_owned_ready", probe)
     monkeypatch.setattr(manager, "_launchd_pid", lambda: launchd_pid)
     monkeypatch.setattr(manager, "_loaded", lambda: True)
-    monkeypatch.setattr(manager, "_bootout_legacy_if_loaded", lambda: None)
     monkeypatch.setattr(manager, "status", lambda: {"ready": True})
     monkeypatch.setattr(manager, "_install_locked", lambda *args, **kwargs: {})
     monkeypatch.setattr(manager, "_launchctl", lambda *args, **kwargs: manager.kicks.append(args))

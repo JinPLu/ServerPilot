@@ -112,8 +112,8 @@ def test_apply_has_location_without_inventing_inventory_and_is_visible(service, 
     assert projected["entry"]["kind"] == "allocation"
     assert "env" not in projected
     assert projected["cards"][0]["node"] == "node07"
-    status = mcp_server._routine_gpu_status({"data": snapshot}, lease_id=result["lease"]["id"])
-    assert status["open_leases"][0]["gpu_count"] == 2
+    status = mcp_server._lease_telemetry({"data": snapshot}, lease_id=result["lease"]["id"])
+    assert status["lease"]["gpu_count"] == 2
     assert status["leased_gpus"][0]["index"] == 4
     assert "no_leased_gpus" not in status
 
@@ -246,7 +246,7 @@ def test_release_failure_keeps_lease_and_remote_handle(service, admin, provider,
 def test_provider_deadline_cannot_be_extended_locally(service, admin, provider):
     lease = claim(service, admin)["lease"]
     deadline = record(service).expires_at
-    assert service.record_lease_heartbeat(admin, lease["id"])["recorded"]
+    assert service.lease_view(admin, lease_id=lease["id"], task=None, project_id=None)["lease_id"] == lease["id"]
     assert record(service).expires_at == deadline
 
 
@@ -380,8 +380,7 @@ def test_old_sample_does_not_become_fresh_by_reading_it_again(service, admin, pr
     projected = service.snapshot(admin)["data"]["leases"][0]["allocations"][0]
     assert projected["fresh"] is True
     assert projected["workload_fresh"] is False
-    status = mcp_server._routine_gpu_status(service.snapshot(admin), lease_id=lease["id"])
-    assert status["open_leases"][0]["running_gpu_count"] is None
+    status = mcp_server._lease_telemetry(service.snapshot(admin), lease_id=lease["id"])
     assert "gpu_utilization_pct" not in status["leased_gpus"][0]
 
 

@@ -178,27 +178,6 @@ class RequestCreate(StrictModel):
         return self
 
 
-class LeaseObservedBind(StrictModel):
-    """Bind every fresh observed process on a lease to one already-started run."""
-
-    run_id: str | None = Field(default=None, min_length=1, max_length=255)
-
-
-class LeaseGPUAssignment(StrictModel):
-    """Exact GPU assignment selected by the human operator."""
-
-    gpu_ids: list[str] = Field(min_length=1, max_length=1024)
-
-    @field_validator("gpu_ids")
-    @classmethod
-    def unique_gpu_ids(cls, values: list[str]) -> list[str]:
-        if len(values) != len(set(values)) or any(not value for value in values):
-            raise ValueError("gpu_ids must contain unique non-empty values")
-        return values
-
-
-
-
 class ServerGroupCreate(StrictModel):
     id: str = Field(pattern=r"^[a-z][a-z0-9-]{1,127}$")
     display_name: str = Field(min_length=1, max_length=120)
@@ -261,7 +240,6 @@ class EndpointCreate(StrictModel):
     keepalive_adapter_id: KeepaliveAdapterId | None = None
     keepalive_policy: KeepalivePolicy = "disabled"
     labels: list[str] = Field(default_factory=list)
-    storage_group: str | None = Field(default=None, max_length=120)
     server_group_id: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9-]{1,127}$")
     expected_gpu_count: int | None = Field(default=None, ge=1, le=1024)
     expected_gpu_total_vram_mib: int | None = Field(default=None, ge=1)
@@ -324,7 +302,6 @@ class EndpointUpdate(StrictModel):
     observation_profile: str | None = Field(default=None, min_length=1, max_length=40)
     keepalive_adapter_id: KeepaliveAdapterId | None = None
     labels: list[str] | None = None
-    storage_group: str | None = Field(default=None, max_length=120)
     server_group_id: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9-]{1,127}$")
     expected_gpu_count: int | None = Field(default=None, ge=1, le=1024)
     expected_gpu_total_vram_mib: int | None = Field(default=None, ge=1)
@@ -613,11 +590,3 @@ class ResizeBody(StrictModel):
 
 class ReleaseBody(StrictModel):
     outcome: Literal["completed", "failed", "abandoned"] = "completed"
-
-
-class TakeOverBody(StrictModel):
-    lease_id: str | None = None
-    task: str | None = None
-    project: str = Field(min_length=1, max_length=64)
-    reason: str = Field(min_length=1, max_length=300)
-    force: bool = False

@@ -18,7 +18,6 @@ API_CAPABILITIES = (
     "endpoint_keepalive",
     "endpoint_conflict_cleanup",
     "operator_lease_release",
-    "operator_lease_reassignment",
     "cuda_ordinal_selectors",
     "keepalive_protocol_v3",
     "keepalive_worker_attestation",

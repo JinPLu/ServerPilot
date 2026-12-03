@@ -13,7 +13,7 @@ from serverpilot.models import (
     ProcessObservation,
     TelemetryCurrent,
 )
-from serverpilot.schemas import EndpointUpdate, LeaseObservedBind, ProcessInput, RequestCreate
+from serverpilot.schemas import EndpointUpdate, ProcessInput, RequestCreate
 from serverpilot.service import BrokerError, BrokerService
 from serverpilot.timeutil import utcnow
 from tests.helpers import (
@@ -172,7 +172,7 @@ def test_workload_turnover_on_one_gpu_does_not_block_sibling_keepalive_candidate
     """A normal workload worker replacement leaves sibling capacity unchanged."""
 
     _configure_idle_policy(service, admin)
-    claimed = service.create_request(
+    service.create_request(
         admin,
         RequestCreate.model_validate(
             {
@@ -185,17 +185,10 @@ def test_workload_turnover_on_one_gpu_does_not_block_sibling_keepalive_candidate
         ),
         idempotency_key="conflict-on-one-gpu-claim",
     )
-    lease_id = claimed["lease"]["id"]
     gpu_uuid = service.list_gpus(admin)["data"][0]["gpu_uuid"]
     started_at = utcnow() - timedelta(minutes=3)
     initial = process_for_gpu(gpu_uuid).model_copy(update={"process_started_at": started_at})
     service.ingest_observation(observation(count=2, processes=[initial]))
-    service.bind_observed_workload(
-        admin,
-        lease_id,
-        LeaseObservedBind(run_id="conflict-on-one-gpu-run"),
-        idempotency_key="conflict-on-one-gpu-bind",
-    )
     replacement = initial.model_copy(
         update={"process_started_at": started_at + timedelta(seconds=10)}
     )

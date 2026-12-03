@@ -31,7 +31,7 @@ from serverpilot.agent_contract import (
 from serverpilot.api import create_app
 from serverpilot.client import BrokerClient, BrokerClientError
 from serverpilot.collector import SSHCollector
-from serverpilot.config import ProjectConfig, Settings, load_inventory
+from serverpilot.config import Settings, load_inventory
 from serverpilot.daemon import (
     DaemonError,
     MacOSDaemonManager,
@@ -40,7 +40,6 @@ from serverpilot.daemon import (
     resolve_daemon_config,
 )
 from serverpilot.database import Database
-from serverpilot.importer import import_servers_files, write_inventory
 from serverpilot.keepalive_install import install_keepalive_helper, render_keepalive_wrapper
 from serverpilot.logging_setup import configure_logging
 from serverpilot.mcp_entry import (
@@ -78,19 +77,12 @@ def _root(
 
 
 endpoint_app = typer.Typer(no_args_is_help=True)
-gpu_app = typer.Typer(no_args_is_help=True)
-lease_app = typer.Typer(
-    no_args_is_help=True,
-    help="Update cooperative lease state; never start or stop workloads.",
-)
 collect_app = typer.Typer(no_args_is_help=True)
 daemon_app = typer.Typer(
     no_args_is_help=True,
     help="Manage the macOS user daemon; data is preserved when the daemon stops.",
 )
 app.add_typer(endpoint_app, name="endpoint")
-app.add_typer(gpu_app, name="gpu")
-app.add_typer(lease_app, name="lease")
 plugin_app = typer.Typer(no_args_is_help=True, help="Discover and install local server plugins.")
 keepalive_app = typer.Typer(
     no_args_is_help=True,
@@ -332,47 +324,6 @@ def daemon_uninstall(
     typer.echo(format_status(result, as_json=as_json))
 
 
-@app.command("status")
-def status(
-    as_json: Annotated[bool, typer.Option("--json", help="Machine-readable JSON")]=False,
-    url: Annotated[str | None, typer.Option(envvar="SERVERPILOT_URL")]=None,
-    actor: Annotated[str | None, typer.Option(envvar="SERVERPILOT_ACTOR")]=None,
-) -> None:
-    _print(_call(lambda: _client(url, actor).snapshot()), as_json)
-
-
-@app.command("state")
-def state(
-    minimum_snapshot_revision: Annotated[
-        int | None,
-        typer.Option("--minimum-snapshot-revision", min=0, help="Wait for at least this revision."),
-    ] = None,
-    timeout_seconds: Annotated[
-        float,
-        typer.Option("--timeout-seconds", min=0, max=300),
-    ] = 0,
-    poll_interval_seconds: Annotated[
-        float,
-        typer.Option("--poll-interval-seconds", min=0.05, max=10),
-    ] = 0.25,
-    as_json: Annotated[bool, typer.Option("--json", help="Machine-readable JSON")] = True,
-    url: Annotated[str | None, typer.Option(envvar="SERVERPILOT_URL")] = None,
-    actor: Annotated[str | None, typer.Option(envvar="SERVERPILOT_ACTOR")] = None,
-) -> None:
-    """Return the canonical control-plane state envelope."""
-
-    _print(
-        _call(
-            lambda: _client(url, actor).control_plane_state(
-                minimum_snapshot_revision=minimum_snapshot_revision,
-                timeout_seconds=timeout_seconds,
-                poll_interval_seconds=poll_interval_seconds,
-            )
-        ),
-        as_json,
-    )
-
-
 @endpoint_app.command("list")
 def endpoint_list(
     as_json: Annotated[bool, typer.Option("--json")]=False,
@@ -404,7 +355,7 @@ def endpoint_add(
     _print(_call(lambda: _client(url, actor).post("/api/v2/endpoints", {
         "id": endpoint_id or generated, "host": host, "port": port, "ssh_user": user,
         "ssh_alias": alias, "workspace_path": workspace, "server_group_id": group,
-        "observation_profile": profile, "labels": label or [], "storage_group": None,
+        "observation_profile": profile, "labels": label or [],
         "expected_gpu_count": None, "expected_gpu_total_vram_mib": None,
         "owner_project_id": project,
     }, idempotency_key=_idempotency_key(None))), as_json)
@@ -446,78 +397,6 @@ def endpoint_connect(
     _print(_call(lambda: _client(url, actor).request(
         "PUT", f"/api/v2/endpoints/{endpoint_id}/connection", json_body={"enabled": not disconnect}, timeout=70,
     )), as_json)
-
-
-@gpu_app.command("apply")
-def gpu_apply(
-    project: Annotated[str, typer.Option("--project")],
-    task: Annotated[str, typer.Option("--task")],
-    duration_seconds: Annotated[int, typer.Option("--duration-seconds", min=60, max=2592000)],
-    gpu_count: Annotated[int, typer.Option("--gpu-count", min=1)] = 1,
-    server_group: Annotated[str | None, typer.Option("--server-group")] = None,
-    endpoint: Annotated[str | None, typer.Option("--endpoint")] = None,
-    idempotency_key: Annotated[str | None, typer.Option("--idempotency-key")] = None,
-    as_json: Annotated[bool, typer.Option("--json")] = False,
-    url: Annotated[str | None, typer.Option(envvar="SERVERPILOT_URL")] = None,
-    actor: Annotated[str | None, typer.Option(envvar="SERVERPILOT_ACTOR")] = None,
-) -> None:
-    constraints = {"gpu_count": gpu_count, "same_host": True,
-                   "server_group_ids": [server_group] if server_group else [],
-                   "endpoint_ids": [endpoint] if endpoint else []}
-    _print(_call(lambda: _client(url, actor).post(
-        "/api/v2/claims", {"project_id": project, "task_ref": task, "purpose": task,
-                           "duration_seconds": duration_seconds, "constraints": constraints},
-        idempotency_key=_idempotency_key(idempotency_key),
-    )), as_json)
-
-
-@gpu_app.command("list")
-def gpu_list(
-    state: Annotated[str | None, typer.Option()] = None,
-    as_json: Annotated[bool, typer.Option("--json")]=False,
-    url: Annotated[str | None, typer.Option(envvar="SERVERPILOT_URL")]=None,
-    actor: Annotated[str | None, typer.Option(envvar="SERVERPILOT_ACTOR")]=None,
-) -> None:
-    _print(_call(lambda: _client(url, actor).gpus(state=state)), as_json)
-
-
-@app.command("who")
-def who(
-    project: Annotated[str | None, typer.Option()] = None,
-    as_json: Annotated[bool, typer.Option("--json")]=False,
-    url: Annotated[str | None, typer.Option(envvar="SERVERPILOT_URL")]=None,
-    actor: Annotated[str | None, typer.Option(envvar="SERVERPILOT_ACTOR")]=None,
-) -> None:
-    response = _call(lambda: _client(url, actor).leases(project_id=project))
-    _print(response, as_json)
-    if not as_json:
-        for lease in response.get("data", []):
-            for allocation in lease.get("allocations", []):
-                typer.echo(f"\n{lease['project_id']} · {lease.get('task_ref') or '—'} · {allocation['state']} · {allocation.get('allocation_ref') or '未确认'}")
-                typer.echo(f"截止：{allocation.get('expires_at') or '未确认'}；最后确认：{allocation.get('confirmed_at') or '未确认'}")
-                for location in allocation["locations"]:
-                    typer.echo(f"  {location['node']} · {location['gpu_count']} GPU")
-                    for device in location["devices"]:
-                        typer.echo(f"    {device['gpu_uuid']} · 物理卡 {device.get('physical_index')} · 环境内编号 {device.get('device_selector')}")
-                entry = allocation.get("entry")
-                if entry:
-                    import shlex
-                    typer.echo(f"登录：{entry['user']}@{entry['host']}:{entry['port']}；目录：{entry['workspace_path']}")
-                    if entry['argv']:
-                        typer.echo(shlex.join(entry['argv']))
-                    typer.echo(entry['instructions'])
-                    if not entry['verified']:
-                        typer.echo("进入方式尚未通过现场验证。")
-
-
-@lease_app.command("release")
-def lease_release(lease_id: str, outcome: Annotated[str, typer.Option("--outcome", help="completed, failed or abandoned")] = "completed", as_json: Annotated[bool, typer.Option("--json")]=False, url: Annotated[str | None, typer.Option(envvar="SERVERPILOT_URL")]=None, actor: Annotated[str | None, typer.Option(envvar="SERVERPILOT_ACTOR")]=None) -> None:
-    _print(_call(lambda: _client(url, actor).post(f"/api/v2/leases/{lease_id}/release", {"outcome": outcome})), as_json)
-
-
-@app.command("history")
-def history(as_json: Annotated[bool, typer.Option("--json")]=False, url: Annotated[str | None, typer.Option(envvar="SERVERPILOT_URL")]=None, actor: Annotated[str | None, typer.Option(envvar="SERVERPILOT_ACTOR")]=None) -> None:
-    _print(_call(lambda: _client(url, actor).get("/api/v2/events")), as_json)
 
 
 @app.command("doctor")
@@ -634,28 +513,6 @@ def collect_once(
     service = BrokerService(Database(_database_url(db), Path.cwd()), config)
     service.initialize()
     typer.echo(json.dumps(asyncio.run(SSHCollector(config).collect_once(service)), ensure_ascii=False, indent=2))
-
-
-@app.command("import-servers")
-def import_servers(
-    paths: Annotated[list[Path], typer.Argument(exists=True, readable=True)],
-    project: Annotated[list[str], typer.Option("--project", help="Project id; repeat for multiple projects.")],
-    workspace_path: Annotated[
-        str,
-        typer.Option("--workspace-path", help="Absolute remote working directory for the imported endpoints."),
-    ],
-    output: Annotated[Path, typer.Option("--output")] = Path("configs/inventory.yaml"),
-) -> None:
-    """Parse legacy files, deduplicate only exact host:port, and emit a new global config/report."""
-
-    projects = [ProjectConfig(id=item, display_name=item.replace("-", " ").title()) for item in project]
-    report = import_servers_files(
-        paths,
-        project_ids=project,
-        workspace_path=workspace_path,
-    )
-    write_inventory(output, report, projects=projects)
-    typer.echo(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
 
 
 def _keepalive_target(endpoint_id: str) -> tuple[Any, Any, list[str]]:

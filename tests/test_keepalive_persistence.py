@@ -169,9 +169,6 @@ def test_system_identity_is_tokenless_hidden_and_reserved(service, admin) -> Non
     with pytest.raises(BrokerError) as local_error:
         service.local_actor(SYSTEM_ACTOR_ID)
     assert local_error.value.code == "reserved_system_identity"
-    with pytest.raises(BrokerError) as context_error:
-        service.context_for_actor(SYSTEM_ACTOR_ID)
-    assert context_error.value.code == "reserved_system_identity"
 
 
 def test_initialize_ignores_legacy_tokens_because_login_is_removed(

@@ -46,8 +46,7 @@ RESERVED_SYSTEM_ID = "serverpilot-system"
 #
 # inventory.yaml is deliberately not one of these tiers.  It is a bootstrap
 # seed, not a settings file: the endpoint table is filled from it once, while
-# that table is still empty, and `serverpilot import-servers` exists to write
-# one for that first fill.  Once an endpoint row exists, the app and the CLI
+# that table is still empty.  Once an endpoint row exists, the app and the CLI
 # own endpoint inventory and the file is never re-applied over them.  What the
 # file still supplies is the collector defaults and the reclaim windows, read
 # at startup and resolved into their own value (see `CollectorSettings`).
@@ -316,7 +315,6 @@ class EndpointConfig(BaseModel):
     keepalive_target_cpu_pct: int = keepalive_target_field("target_cpu_pct")
     keepalive_target_memory_pct: int = keepalive_target_field("target_memory_pct")
     labels: list[str] = Field(default_factory=list)
-    storage_group: str | None = Field(default=None, max_length=120)
     server_group_id: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9-]{1,127}$")
     expected_gpu_count: int | None = Field(default=None, ge=1, le=1024)
     expected_gpu_total_vram_mib: int | None = Field(default=None, ge=1)
