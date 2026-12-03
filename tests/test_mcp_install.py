@@ -120,7 +120,7 @@ def test_config_write_is_atomic_and_leaves_no_debris(tmp_path: Path, resolved_co
     target = tmp_path / "mcp.json"
     target.write_text(json.dumps({"mcpServers": {"other": {"command": "/usr/bin/other"}}}), encoding="utf-8")
 
-    cli._write_cursor_config(target, cli._mcp_server_entry(resolved_command))
+    cli._write_mcp_servers_config(target, cli._mcp_server_entry(resolved_command))
 
     assert [path.name for path in tmp_path.iterdir()] == ["mcp.json"]
     assert json.loads(target.read_text(encoding="utf-8"))["mcpServers"]["other"] == {
@@ -135,7 +135,7 @@ def test_install_keeps_other_servers_and_unrelated_keys(tmp_path: Path, resolved
         encoding="utf-8",
     )
 
-    cli._write_cursor_config(target, cli._mcp_server_entry(resolved_command))
+    cli._write_mcp_servers_config(target, cli._mcp_server_entry(resolved_command))
 
     document = json.loads(target.read_text(encoding="utf-8"))
     assert document["theme"] == "dark"
@@ -146,7 +146,7 @@ def test_install_keeps_other_servers_and_unrelated_keys(tmp_path: Path, resolved
 def test_install_creates_the_config_when_the_client_has_none(tmp_path: Path, resolved_command: str) -> None:
     target = tmp_path / "nested" / "mcp.json"
 
-    cli._write_cursor_config(target, cli._mcp_server_entry(resolved_command))
+    cli._write_mcp_servers_config(target, cli._mcp_server_entry(resolved_command))
 
     document = json.loads(target.read_text(encoding="utf-8"))
     assert list(document["mcpServers"]) == ["serverpilot"]
@@ -163,6 +163,37 @@ def test_install_refuses_to_overwrite_an_unreadable_config(
         cli._write_mcp_servers_config(target, cli._mcp_server_entry(resolved_command))
 
     assert target.read_text(encoding="utf-8") == content
+
+
+def test_antigravity_dangling_arbitrary_symlink_is_not_bypassed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resolved_command: str
+) -> None:
+    _set_temp_home(monkeypatch, tmp_path)
+    (tmp_path / ".gemini" / "config").mkdir(parents=True)
+    legacy = tmp_path / ".gemini" / "antigravity" / "mcp_config.json"
+    legacy.parent.mkdir(parents=True)
+    legacy.symlink_to(tmp_path / "missing-outside.json")
+
+    target = Path(cli._mcp_registration("antigravity", resolved_command)["target"])
+    assert target == legacy
+    result = runner.invoke(cli.app, ["mcp", "install", "--client", "antigravity"])
+    assert result.exit_code == 1
+    assert "refusing to replace symlink" in result.output
+    assert legacy.is_symlink()
+    assert not (tmp_path / ".gemini" / "config" / "mcp_config.json").exists()
+
+
+def test_install_refuses_to_overwrite_non_utf8_config(
+    tmp_path: Path, resolved_command: str
+) -> None:
+    target = tmp_path / "mcp.json"
+    raw = b"\xff\xfe\x00not-utf8"
+    target.write_bytes(raw)
+
+    with pytest.raises(typer.Exit):
+        cli._write_mcp_servers_config(target, cli._mcp_server_entry(resolved_command))
+
+    assert target.read_bytes() == raw
 
 
 def test_install_refuses_to_replace_an_arbitrary_symlink(

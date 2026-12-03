@@ -84,7 +84,7 @@ def antigravity_mcp_config_path() -> Path:
     shared = home / ".gemini" / "config" / "mcp_config.json"
     if antigravity.is_symlink() and antigravity.resolve() == shared.resolve():
         return shared
-    if not antigravity.exists() and (shared.exists() or shared.parent.is_dir()):
+    if not antigravity.is_symlink() and not antigravity.exists() and (shared.exists() or shared.parent.is_dir()):
         return shared
     return antigravity
 

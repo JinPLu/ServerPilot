@@ -829,7 +829,7 @@ def _write_mcp_servers_config(target: Path, entry: dict[str, Any]) -> None:
         mode = stat.S_IMODE(path_stat.st_mode)
         try:
             loaded = json.loads(target.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as exc:
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             typer.echo(f"{target} is not valid JSON: {exc}", err=True)
             raise typer.Exit(code=1) from exc
         if not isinstance(loaded, dict):
@@ -864,9 +864,6 @@ def _write_mcp_servers_config(target: Path, entry: dict[str, Any]) -> None:
     finally:
         if staged is not None:
             staged.unlink(missing_ok=True)
-
-
-_write_cursor_config = _write_mcp_servers_config
 
 
 @mcp_app.command("config")
