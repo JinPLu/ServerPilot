@@ -39,7 +39,6 @@ def inventory() -> InventoryConfig:
                 ssh_user="gpu",
                 workspace_path="/srv/project-a",
                 labels=["direct-ssh", "test"],
-                storage_group="test-storage",
                 project_ids=["project-a", "project-b"],
             ),
             EndpointConfig(
@@ -49,7 +48,6 @@ def inventory() -> InventoryConfig:
                 ssh_user="gpu",
                 workspace_path="/srv/project-b",
                 labels=["direct-ssh", "test"],
-                storage_group="test-storage",
                 project_ids=["project-a", "project-b"],
             ),
         ],

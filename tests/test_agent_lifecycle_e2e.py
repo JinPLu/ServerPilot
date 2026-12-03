@@ -297,7 +297,7 @@ def test_a_process_on_one_server_does_not_cost_another_its_cards(routine) -> Non
 
     reclaim_after = routine.inventory.idle_lease_reclaim_seconds
     _age_idle(routine, lease_id, reclaim_after + 5, gpu_ids={second})
-    routine.record_lease_heartbeat(ACTOR, lease_id)
+    routine.lease_view(ACTOR, lease_id=lease_id, task=None, project_id=None)
     routine.ingest_observation(_running_on_first_card(routine, lease_id))
     assert second in _active_gpu_ids(routine, lease_id)
 
@@ -329,19 +329,19 @@ def test_keep_idle_postpones_reclaim_for_three_windows_and_no_more(routine) -> N
         routine._write(write)
 
     age_card(reclaim_after - 5)
-    kept = routine.record_lease_heartbeat(actor, lease_id, keep_idle=True)["kept_idle"]
+    kept = routine.lease_view(actor, lease_id=lease_id, task=None, project_id=None, keep_idle=True)["kept_idle"]
     assert [item["windows_left"] for item in kept if idle.endswith(item["gpu_id"])] == [1]
     age_card(reclaim_after + 5)
     routine.ingest_observation(_running_on_first_card(routine, lease_id, count=2))
     assert idle in _active_gpu_ids(routine, lease_id)
 
-    routine.record_lease_heartbeat(actor, lease_id, keep_idle=True)
+    routine.lease_view(actor, lease_id=lease_id, task=None, project_id=None, keep_idle=True)
     age_card(reclaim_after * 3 - 5)
     routine.ingest_observation(_running_on_first_card(routine, lease_id, count=2))
     assert idle in _active_gpu_ids(routine, lease_id)
 
     # The limit holds however often the holder asks.
-    routine.record_lease_heartbeat(actor, lease_id, keep_idle=True)
+    routine.lease_view(actor, lease_id=lease_id, task=None, project_id=None, keep_idle=True)
     age_card(reclaim_after * 3 + 5)
     routine.ingest_observation(_running_on_first_card(routine, lease_id, count=2))
     assert idle not in _active_gpu_ids(routine, lease_id)
@@ -514,7 +514,7 @@ def test_keepalive_server_disallows_keep_idle_on_partial_idle_cards(routine) -> 
     repeated = tools.gpu_apply(task="保活服半空", gpu_count=2)
     assert repeated["existing"] is True
     assert repeated["idle_reclaim_seconds"] == limit
-    kept = routine.record_lease_heartbeat(ACTOR, lease_id, keep_idle=True)["kept_idle"]
+    kept = routine.lease_view(ACTOR, lease_id=lease_id, task=None, project_id=None, keep_idle=True)["kept_idle"]
     assert [item["windows_left"] for item in kept if idle.endswith(item["gpu_id"])] == [0]
     assert _card(routine, lease_id, idle).keep_idle_windows == 0
     keep_idle_audits = routine._read(lambda session: session.scalars(
@@ -590,7 +590,7 @@ def test_mixed_lease_enforces_strict_reclaim_only_on_keepalive_server(routine) -
 
     limit = routine.inventory.keepalive_idle_reclaim_seconds
     _age_idle(routine, lease_id, limit + 5)
-    routine.record_lease_heartbeat(ACTOR, lease_id)
+    routine.lease_view(ACTOR, lease_id=lease_id, task=None, project_id=None)
     routine.ingest_observation(observation(count=1))
     routine.ingest_observation(observation("endpoint-b", count=1))
 

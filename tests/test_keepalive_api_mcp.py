@@ -31,7 +31,7 @@ from serverpilot.keepalive_protocol import (
 )
 from serverpilot.mcp_server import _refusal, mcp
 from serverpilot.models import AuditEvent, KeepaliveCurrent, Lease
-from serverpilot.schemas import LeaseObservedBind, RequestCreate
+from serverpilot.schemas import RequestCreate
 from serverpilot.service import BrokerError
 from tests.helpers import age_out_processes, observation, process_for_gpu, tools
 
@@ -40,38 +40,6 @@ GPU_UUIDS = (
     "GPU-00000000-0000-0000-0000-000000000002",
 )
 EIGHT_GPU_UUIDS = tuple(f"GPU-00000000-0000-0000-0000-{index:012d}" for index in range(1, 9))
-
-
-def _capacity_servers(status):  # type: ignore[no-untyped-def]
-    """Collect per-server SKU capacity from grouped or ungrouped routine status."""
-
-    servers = [
-        server
-        for group in status.get("server_groups") or []
-        for server in group.get("servers") or []
-    ]
-    servers.extend(status.get("ungrouped_servers") or [])
-    return servers
-
-
-def _assert_sku_capacity(status, *, available_count: int, total_count: int):  # type: ignore[no-untyped-def]
-    """Allocatable capacity is per-server SKU counts, never a top-level per-card menu."""
-
-    assert "gpus" not in status
-    assert "servers" not in status
-    servers = _capacity_servers(status)
-    assert len(servers) == 1
-    skus = servers[0]["gpus"]
-    assert len(skus) == 1
-    sku = skus[0]
-    assert sku == {
-        "name": "Test GPU",
-        "vram_mib": 100_000,
-        "total_count": total_count,
-        "available_count": available_count,
-    }
-    assert "keepalive" not in sku and "telemetry" not in sku
-    return sku
 
 
 def _keepalive(enabled: bool, **targets: int) -> dict[str, object]:
@@ -575,14 +543,14 @@ def test_routine_claim_waits_for_inflight_keeper_start_on_same_endpoint(
             assert await asyncio.to_thread(adapter.started.wait, 2)
             claim_task = asyncio.create_task(
                 client.post(
-                    "/api/v2/claims",
+                    "/api/v2/leases",
                     json={
-                        "project_id": "project-a",
-                        "task_ref": "claim-during-keeper-start",
-                        "purpose": "verify keeper start and Agent claim are serialized",
-                        "constraints": {"gpu_count": 1, "endpoint_ids": ["endpoint-a"]},
+                        "project": "project-a",
+                        "task": "claim-during-keeper-start",
+                        "gpu_count": 1,
+                        "server_id": "endpoint-a",
                     },
-                    headers={"X-ServerPilot-Actor": "agent-a", "Idempotency-Key": "claim-during-keeper-start"},
+                    headers={"X-ServerPilot-Actor": "agent-a"},
                 )
             )
             await asyncio.sleep(0.2)
@@ -678,17 +646,14 @@ def test_pinned_claims_on_different_endpoints_do_not_block_each_other(
             assert await asyncio.to_thread(adapter.started.wait, 2)
             other = asyncio.create_task(
                 client.post(
-                    "/api/v2/claims",
+                    "/api/v2/leases",
                     json={
-                        "project_id": "project-a",
-                        "task_ref": "claim-b-while-a-blocked",
-                        "purpose": "pinned other host must not wait",
-                        "constraints": {
-                            "gpu_count": 1,
-                            "endpoint_ids": ["endpoint-b"],
-                        },
+                        "project": "project-a",
+                        "task": "claim-b-while-a-blocked",
+                        "gpu_count": 1,
+                        "server_id": "endpoint-b",
                     },
-                    headers={"X-ServerPilot-Actor": "agent-a", "Idempotency-Key": "claim-b-while-a-blocked"},
+                    headers={"X-ServerPilot-Actor": "agent-a"},
                 )
             )
             done, _pending = await asyncio.wait({other}, timeout=1)
@@ -696,14 +661,13 @@ def test_pinned_claims_on_different_endpoints_do_not_block_each_other(
             other_response = other.result()
             unscoped = asyncio.create_task(
                 client.post(
-                    "/api/v2/claims",
+                    "/api/v2/leases",
                     json={
-                        "project_id": "project-a",
-                        "task_ref": "claim-unscoped-while-a-blocked",
-                        "purpose": "unscoped claim still locks every host",
-                        "constraints": {"gpu_count": 1},
+                        "project": "project-a",
+                        "task": "claim-unscoped-while-a-blocked",
+                        "gpu_count": 1,
                     },
-                    headers={"X-ServerPilot-Actor": "agent-a", "Idempotency-Key": "claim-unscoped-while-a-blocked"},
+                    headers={"X-ServerPilot-Actor": "agent-a"},
                 )
             )
             await asyncio.sleep(0.2)
@@ -767,17 +731,14 @@ def test_claims_on_different_server_groups_do_not_block_each_other(
             assert await asyncio.to_thread(adapter.started.wait, 2)
             other = asyncio.create_task(
                 client.post(
-                    "/api/v2/claims",
+                    "/api/v2/leases",
                     json={
-                        "project_id": "project-a",
-                        "task_ref": "claim-group-b-while-a-blocked",
-                        "purpose": "other group must not wait",
-                        "constraints": {
-                            "gpu_count": 1,
-                            "server_group_ids": ["group-b"],
-                        },
+                        "project": "project-a",
+                        "task": "claim-group-b-while-a-blocked",
+                        "gpu_count": 1,
+                        "server_group_id": "group-b",
                     },
-                    headers={"X-ServerPilot-Actor": "agent-a", "Idempotency-Key": "claim-group-b-while-a-blocked"},
+                    headers={"X-ServerPilot-Actor": "agent-a"},
                 )
             )
             done, _pending = await asyncio.wait({other}, timeout=1)
@@ -859,7 +820,7 @@ def test_keepalive_api_starts_sibling_when_one_gpu_has_workload_conflict(
     app, _ = _keepalive_app(build_app, inventory, adapter=adapter, collector=collector)
     service = app.state.service
     actor = service.local_actor("agent-a")
-    claimed = service.create_request(
+    service.create_request(
         actor,
         RequestCreate.model_validate(
             {
@@ -872,7 +833,6 @@ def test_keepalive_api_starts_sibling_when_one_gpu_has_workload_conflict(
         ),
         idempotency_key="conflict-before-keepalive-claim",
     )
-    lease_id = claimed["lease"]["id"]
     started_at = datetime.now(UTC)
     initial = process_for_gpu(GPU_UUIDS[0]).model_copy(update={"process_started_at": started_at})
     service.ingest_observation(
@@ -882,12 +842,6 @@ def test_keepalive_api_starts_sibling_when_one_gpu_has_workload_conflict(
             processes=[initial],
             observed_at=datetime.now(UTC),
         )
-    )
-    service.bind_observed_workload(
-        actor,
-        lease_id,
-        LeaseObservedBind(run_id="conflict-before-keepalive-run"),
-        idempotency_key="conflict-before-keepalive-bind",
     )
     replacement = initial.model_copy(
         update={"process_started_at": started_at + timedelta(seconds=10)}
@@ -1522,9 +1476,14 @@ def test_immediate_claim_reclaims_only_the_selected_verified_keeper_gpu(
 
     service.create_request = observed_create_request  # type: ignore[method-assign]
     service.plan_keepalive_reclaim = observed_plan_keepalive_reclaim  # type: ignore[method-assign]
+    lease_payload = {
+        "project": "project-a",
+        "task": "claim-one-keeper",
+        "gpu_count": 1,
+    }
     claimed = client.post(
-        "/api/v2/claims",
-        json=claim_payload,
+        "/api/v2/leases",
+        json=lease_payload,
         headers=_headers("claim-one-keeper"),
     )
 
@@ -1553,12 +1512,13 @@ def test_immediate_claim_reclaims_only_the_selected_verified_keeper_gpu(
     assert states_by_uuid[GPU_UUIDS[1]] == "BUSY_UNMANAGED"
 
     repeated = client.post(
-        "/api/v2/claims",
-        json=claim_payload,
+        "/api/v2/leases",
+        json=lease_payload,
         headers=_headers("claim-one-keeper"),
     )
     assert repeated.status_code == 200
-    assert repeated.json() == claimed.json()
+    assert repeated.json()["lease"]["id"] == claimed.json()["lease"]["id"]
+    assert repeated.json()["existing"] is True
     assert adapter.calls == [
         ("endpoint-a", True, (GPU_UUIDS[0],)),
         ("endpoint-a", False, (GPU_UUIDS[0],)),
@@ -1581,12 +1541,11 @@ def test_immediate_claim_stop_failure_does_not_create_workload_lease(
     assert enabled.status_code == 200, enabled.text
 
     failed = client.post(
-        "/api/v2/claims",
+        "/api/v2/leases",
         json={
-            "project_id": "project-a",
-            "task_ref": "failed-claim-one-keeper",
-            "purpose": "stop failure must not fabricate a lease",
-            "constraints": {"gpu_count": 1},
+            "project": "project-a",
+            "task": "failed-claim-one-keeper",
+            "gpu_count": 1,
         },
         headers=_headers("failed-claim-one-keeper"),
     )
@@ -1624,12 +1583,11 @@ def test_claim_with_unreachable_helper_is_retryable_not_an_upgrade_request(
     assert enabled.status_code == 200, enabled.text
 
     failed = client.post(
-        "/api/v2/claims",
+        "/api/v2/leases",
         json={
-            "project_id": "project-a",
-            "task_ref": "unreachable-helper-claim",
-            "purpose": "a slow handshake is not a helper upgrade",
-            "constraints": {"gpu_count": 1},
+            "project": "project-a",
+            "task": "unreachable-helper-claim",
+            "gpu_count": 1,
         },
         headers=_headers("unreachable-helper-claim"),
     )
@@ -1755,12 +1713,11 @@ def test_eight_gpu_reclaim_stops_once_and_collects_the_host_once(
     collects_after_enable = len(collector.calls)
 
     claimed = client.post(
-        "/api/v2/claims",
+        "/api/v2/leases",
         json={
-            "project_id": "project-a",
-            "task_ref": "claim-eight-keepers",
-            "purpose": "one stop and one collect for eight cards",
-            "constraints": {"gpu_count": 8},
+            "project": "project-a",
+            "task": "claim-eight-keepers",
+            "gpu_count": 8,
         },
         headers=_headers("claim-eight-keepers"),
     )
@@ -1791,12 +1748,11 @@ def test_eight_gpu_reclaim_stop_failure_does_not_allocate(
     assert enabled.status_code == 200, enabled.text
 
     failed = client.post(
-        "/api/v2/claims",
+        "/api/v2/leases",
         json={
-            "project_id": "project-a",
-            "task_ref": "claim-eight-fail-stop",
-            "purpose": "batch stop failure must not allocate",
-            "constraints": {"gpu_count": 8},
+            "project": "project-a",
+            "task": "claim-eight-fail-stop",
+            "gpu_count": 8,
         },
         headers=_headers("claim-eight-fail-stop"),
     )
@@ -1833,12 +1789,11 @@ def test_reclaim_stop_reports_failure_after_empty_observation(
     assert enabled.status_code == 200, enabled.text
 
     failed = client.post(
-        "/api/v2/claims",
+        "/api/v2/leases",
         json={
-            "project_id": "project-a",
-            "task_ref": "claim-empty-then-fail",
-            "purpose": "empty observation still fails closed on adapter error",
-            "constraints": {"gpu_count": 1},
+            "project": "project-a",
+            "task": "claim-empty-then-fail",
+            "gpu_count": 1,
         },
         headers=_headers("claim-empty-then-fail"),
     )
@@ -1876,12 +1831,11 @@ def test_reclaim_residual_process_does_not_allocate(
     assert enabled.status_code == 200, enabled.text
 
     failed = client.post(
-        "/api/v2/claims",
+        "/api/v2/leases",
         json={
-            "project_id": "project-a",
-            "task_ref": "claim-residual",
-            "purpose": "observed process after stop must not allocate",
-            "constraints": {"gpu_count": 1},
+            "project": "project-a",
+            "task": "claim-residual",
+            "gpu_count": 1,
         },
         headers=_headers("claim-residual"),
     )
@@ -1943,12 +1897,11 @@ def test_missing_keeper_is_still_publicly_available_and_claimable(
     assert snapshot["resource_projection"]["claimed"]["gpu_count"] == 0
 
     claimed = client.post(
-        "/api/v2/claims",
+        "/api/v2/leases",
         json={
-            "project_id": "project-a",
-            "task_ref": "claim-missing-keeper",
-            "purpose": "claim a GPU whose occupancy helper exited",
-            "constraints": {"gpu_count": 1},
+            "project": "project-a",
+            "task": "claim-missing-keeper",
+            "gpu_count": 1,
         },
         headers=_headers("claim-missing-keeper"),
     )
@@ -1975,12 +1928,11 @@ def test_quick_claim_uses_the_same_selected_keeper_handoff(
     )
     assert enabled.status_code == 200, enabled.text
     claimed = client.post(
-        "/api/v2/claims",
+        "/api/v2/leases",
         json={
-            "project_id": "project-a",
-            "task_ref": "quick-claim-one-keeper",
-            "purpose": "claim one keeper",
-            "constraints": {"gpu_count": 1, "placement": "pack"},
+            "project": "project-a",
+            "task": "quick-claim-one-keeper",
+            "gpu_count": 1,
         },
         headers=_headers("quick-claim-one-keeper"),
     )
@@ -2013,12 +1965,11 @@ def test_release_restores_the_selected_keeper_on_the_next_collection(
     )
     assert enabled.status_code == 200, enabled.text
     claimed = client.post(
-        "/api/v2/claims",
+        "/api/v2/leases",
         json={
-            "project_id": "project-a",
-            "task_ref": "release-then-restore",
-            "purpose": "verify next-cycle keeper restoration",
-            "constraints": {"gpu_count": 1},
+            "project": "project-a",
+            "task": "release-then-restore",
+            "gpu_count": 1,
         },
         headers=_headers("release-then-restore"),
     )
@@ -2065,9 +2016,14 @@ def test_routine_agent_path_handles_keepalive_on_and_off(
     collector = FakeTargetedCollector(adapter)
     app, _ = _keepalive_app(build_app, inventory, adapter=adapter, collector=collector)
     rest = TestClient(app)
-    headers = {"X-ServerPilot-Actor": "agent"}
+    headers = {"X-ServerPilot-Actor": "agent", "X-ServerPilot-Session": "keepalive-routine-session"}
 
     class RoutineClient:
+        def get(self, path, *, params=None):  # type: ignore[no-untyped-def]
+            response = rest.get(path, params=params, headers=headers)
+            assert response.status_code == 200, response.text
+            return response.json()
+
         def snapshot(self, **kwargs):  # type: ignore[no-untyped-def]
             # Mirror BrokerClient.snapshot: an unset endpoint_id is dropped
             # rather than sent as an empty value the broker would filter on.
@@ -2092,14 +2048,9 @@ def test_routine_agent_path_handles_keepalive_on_and_off(
         headers=_headers("agent-path-on"),
     )
     assert enabled.status_code == 200, enabled.text
-    status_on = _detailed_status(mcp_server, RoutineClient())
-    _assert_sku_capacity(status_on, available_count=len(GPU_UUIDS), total_count=len(GPU_UUIDS))
-    # Keepalive is how ServerPilot holds an idle card for itself.  A routine
-    # caller can act only on whether the card can be claimed, so the mechanism
-    # never reaches it: SKU counts, no keepalive field, no telemetry carrying
-    # the hold.
-    assert "busy_gpus" not in status_on
-    assert "no_capacity" not in status_on
+    status_on = tools.gpu_status()
+    assert status_on["groups"][0]["free"] == len(GPU_UUIDS)
+    assert status_on["groups"][0]["largest_block"] == len(GPU_UUIDS)
 
     # Simulate the exact production failure: the workload has already been
     # released and the helper restarted its own workers, so their PIDs no
@@ -2122,12 +2073,12 @@ def test_routine_agent_path_handles_keepalive_on_and_off(
         await collector.collect_selected(app.state.service, [endpoint])
 
     asyncio.run(collect_restarted_workers())
-    unavailable = _detailed_status(mcp_server, RoutineClient())
-    _assert_sku_capacity(unavailable, available_count=0, total_count=len(GPU_UUIDS))
-    assert unavailable["no_capacity"]["reason"] == "all_gpus_busy_or_unavailable"
-    assert {gpu["status"] for gpu in unavailable["busy_gpus"]} == {"conflict"}
-    assert len(unavailable["busy_gpus"]) == len(GPU_UUIDS)
-    assert {gpu["gpu_id"] for gpu in unavailable["busy_gpus"]} == set(GPU_UUIDS)
+    unavailable = tools.gpu_status()
+    assert unavailable["groups"][0]["free"] == 0
+    server_detail = tools.gpu_status(server_id="endpoint-a")
+    cards = server_detail["nodes"][0]["cards"]
+    assert {card["status"] for card in cards} == {"conflict"}
+    assert {card["gpu_id"] for card in cards} == set(GPU_UUIDS)
 
     async def recover_restarted_workers() -> None:
         await app.state.reconcile_endpoint_keepalive(
@@ -2139,11 +2090,8 @@ def test_routine_agent_path_handles_keepalive_on_and_off(
     asyncio.run(recover_restarted_workers())
     assert adapter.calls == calls_before_recovery
     assert adapter.attest_calls[-1] == ("endpoint-a", GPU_UUIDS)
-    recovered_status = _detailed_status(mcp_server, RoutineClient())
-    _assert_sku_capacity(
-        recovered_status, available_count=len(GPU_UUIDS), total_count=len(GPU_UUIDS)
-    )
-    assert "busy_gpus" not in recovered_status
+    recovered_status = tools.gpu_status()
+    assert recovered_status["groups"][0]["free"] == len(GPU_UUIDS)
 
     allocation_on = tools.gpu_apply(duration_seconds=3600,
         server_id="endpoint-a", gpu_count=1, task="Agent 占卡开启申请验收"
@@ -2154,14 +2102,11 @@ def test_routine_agent_path_handles_keepalive_on_and_off(
     selected_uuid = allocation_on["servers"][0]["cards"][0]["gpu_id"]
     assert selected_uuid not in adapter.active_pids
     # Keepalive reclamation is per-card: only the claimed GPU's helper stops,
-    # and the sibling stays advertised as allocatable SKU capacity.
+    # and the sibling stays advertised as allocatable capacity.
     assert len(adapter.active_pids) == len(GPU_UUIDS) - 1
-    after_one = _detailed_status(mcp_server, RoutineClient())
-    _assert_sku_capacity(after_one, available_count=1, total_count=len(GPU_UUIDS))
-    assert "no_capacity" not in after_one
-    assert len(after_one["busy_gpus"]) == 1
-    assert after_one["busy_gpus"][0]["gpu_id"] == selected_uuid
-    assert after_one["busy_gpus"][0]["task"] == "Agent 占卡开启申请验收"
+    after_one = tools.gpu_status()
+    assert after_one["groups"][0]["free"] == 1
+    assert [item["task"] for item in after_one["mine"]] == ["Agent 占卡开启申请验收"]
     tools.gpu_release(task="Agent 占卡开启申请验收")
 
     async def restore_then_disable() -> None:
@@ -2186,12 +2131,8 @@ def test_routine_agent_path_handles_keepalive_on_and_off(
         headers=_headers("agent-path-off"),
     )
     assert disabled.status_code == 200, disabled.text
-    status_off = _detailed_status(mcp_server, RoutineClient())
-    _assert_sku_capacity(status_off, available_count=len(GPU_UUIDS), total_count=len(GPU_UUIDS))
-    # Turning the policy off changes nothing a routine caller can see: the card
-    # was claimable before and is claimable now.
-    assert "busy_gpus" not in status_off
-    assert "no_capacity" not in status_off
+    status_off = tools.gpu_status()
+    assert status_off["groups"][0]["free"] == len(GPU_UUIDS)
 
     allocation_off = tools.gpu_apply(duration_seconds=3600,
         server_id="endpoint-a", gpu_count=1, task="Agent 占卡关闭申请验收"
@@ -2333,56 +2274,6 @@ def test_restart_preserves_keepalive_ownership_without_remote_churn(
         assert {lease.expires_at for lease in active_keepers} == {None}
 
 
-def test_app_reassignment_stops_the_selected_keeper_before_moving_the_task(
-    build_app, inventory: InventoryConfig
-) -> None:
-    adapter = FakeKeepaliveAdapter()
-    collector = FakeTargetedCollector(adapter)
-    app, _ = _keepalive_app(build_app, inventory, adapter=adapter, collector=collector)
-    client = TestClient(app)
-
-    enabled = client.post(
-        "/api/v2/endpoints/endpoint-a/keepalive",
-        json=_keepalive(True),
-        headers=_headers("reassign-keepers-on"),
-    )
-    assert enabled.status_code == 200, enabled.text
-    claimed = client.post(
-        "/api/v2/claims",
-        json={
-            "project_id": "project-a",
-            "task_ref": "reassign-from-keeper-a",
-            "purpose": "create a workload beside one keeper",
-            "constraints": {"gpu_count": 1},
-        },
-        headers=_headers("reassign-initial-claim"),
-    )
-    assert claimed.status_code == 200, claimed.text
-    lease = claimed.json()["lease"]
-    original_gpu_id = lease["gpu_ids"][0]
-    snapshot = client.get("/api/v2/snapshot", headers={"X-ServerPilot-Actor": "agent-a"}).json()[
-        "data"
-    ]
-    keeper = next(gpu for gpu in snapshot["gpus"] if gpu["state"] == "KEEPALIVE")
-
-    moved = client.patch(
-        f"/api/v2/operator/leases/{lease['id']}/gpus",
-        json={"gpu_ids": [keeper["id"]]},
-        headers={**_headers("reassign-to-keeper"), "X-ServerPilot-Client": "desktop-app"},
-    )
-
-    assert moved.status_code == 200, moved.text
-    assert moved.json()["restart_required"] is True
-    assert moved.json()["lease"]["gpu_ids"] == [keeper["id"]]
-    assert adapter.calls[-1] == ("endpoint-a", False, (keeper["gpu_uuid"],))
-    after = client.get("/api/v2/snapshot", headers={"X-ServerPilot-Actor": "agent-a"}).json()[
-        "data"
-    ]
-    states_by_id = {gpu["id"]: gpu["state"] for gpu in after["gpus"]}
-    assert states_by_id[original_gpu_id] == "AVAILABLE"
-    assert states_by_id[keeper["id"]] == "HELD"
-
-
 def test_keepalive_capability_and_mcp_instructions() -> None:
     assert "endpoint_keepalive" in API_CAPABILITIES
     listed = asyncio.run(mcp.list_tools())
@@ -2395,12 +2286,6 @@ def test_keepalive_capability_and_mcp_instructions() -> None:
     # The field name matters: an agent that is not told about code_location
     # reads workspace_path as a checkout and starts looking for source there.
     assert "never a code repository" in instructions
-
-
-def _detailed_status(server, client):  # type: ignore[no-untyped-def]
-    """Who holds each card, which the agent surface reads per server."""
-
-    return server._routine_gpu_status(client.snapshot(), lease_id=None)
 
 
 @pytest.mark.parametrize(

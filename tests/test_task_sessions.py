@@ -73,9 +73,21 @@ def test_another_project_cannot_touch_a_lease_until_it_takes_over(rest) -> None:
     assert new.post("/api/v2/leases/heartbeat", {"lease_id": lease_id}, expect=403)["error"]["code"] == "lease_forbidden"
     assert new.post(f"/api/v2/leases/{lease_id}/release", {}, expect=403)
 
-    taken = new.post("/api/v2/leases/take-over", {
-        "lease_id": lease_id, "project": "worldmodel", "reason": "接手", "force": True,
-    })
+    import dataclasses
+
+    new_actor = dataclasses.replace(
+        rest.service.local_actor(new.headers["X-ServerPilot-Actor"]),
+        session_id=new.headers["X-ServerPilot-Session"],
+        session_project="worldmodel",
+    )
+    taken = rest.service.take_over_lease(
+        new_actor,
+        lease_id=lease_id,
+        task=None,
+        project_id="worldmodel",
+        reason="接手",
+        force=True,
+    )
     assert taken["lease"]["id"] == lease_id
     assert new.post("/api/v2/leases/heartbeat", {"lease_id": lease_id})["changes"][-1]["action"] == "taken_over"
     assert old.post("/api/v2/leases/heartbeat", {"lease_id": lease_id}, expect=409)["error"]["code"] == "lease_taken_over"

@@ -942,34 +942,6 @@ def test_local_controller_rejects_a_valid_but_unknown_gpu_before_mutation(tmp_pa
     assert provider.started == []
 
 
-def test_local_controller_rejects_legacy_v2_worker_state(tmp_path: Path) -> None:
-    provider = FakeProvider()
-    state_directory = tmp_path / "keepalive"
-    state_directory.mkdir(mode=0o700)
-    (state_directory / "workers.v2.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 2,
-                "workers": [{"gpu_uuid": GPU_A, "pid": 777}],
-            }
-        ),
-        encoding="utf-8",
-    )
-    (state_directory / "workers.v2.json").chmod(0o600)
-    controller = LocalKeepaliveController(
-        provider=provider,
-        state_directory=state_directory,
-        known_gpu_uuids_resolver=lambda: KNOWN_GPUS,
-    )
-
-    with pytest.raises(RuntimeError, match="legacy keepalive worker state"):
-        controller.set_enabled(False, [GPU_A], DEFAULT_TARGETS)
-
-    assert provider.stopped == []
-    assert (state_directory / "workers.v2.json").exists()
-    assert not (state_directory / "workers.v3.json").exists()
-
-
 def test_local_controller_rejects_a_pid_only_worker_state_in_v3_container(tmp_path: Path) -> None:
     provider = FakeProvider()
     state_directory = tmp_path / "keepalive"

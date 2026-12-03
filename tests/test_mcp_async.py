@@ -199,8 +199,8 @@ def test_async_broker_claim_waits_out_the_server_budget() -> None:
         )
         await broker.get("/api/v2/snapshot")
         await broker.post(
-            "/api/v2/claims",
-            {"constraints": {"gpu_count": 8}},
+            "/api/v2/leases",
+            {"gpu_count": 8},
         )
 
     asyncio.run(run())

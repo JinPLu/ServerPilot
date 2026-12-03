@@ -4,13 +4,11 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
-import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from typer.testing import CliRunner
 
 from serverpilot import API_CAPABILITIES, mcp_server
-from serverpilot import cli as cli_module
 from serverpilot.api import RateLimiter, RequestBodyLimitMiddleware
 from serverpilot.cli import app as cli_app
 from serverpilot.config import EndpointConfig, InventoryConfig, ProjectConfig
@@ -44,8 +42,8 @@ def test_actual_request_body_limit_rejects_stream_without_content_length(build_a
     client = TestClient(app, raise_server_exceptions=False)
 
     response = client.post(
-        "/api/v2/claims",
-        content=iter([b'{"project_id":"project-a",', b'"padding":"' + b"x" * 128 + b'"}']),
+        "/api/v2/leases",
+        content=iter([b'{"project":"project-a",', b'"padding":"' + b"x" * 128 + b'"}']),
         headers={
             "Content-Type": "application/json",
             "Transfer-Encoding": "chunked",
@@ -93,24 +91,18 @@ def test_api_gui_and_idempotency(build_app) -> None:
     service = app.state.service
     service.ingest_observation(observation(count=1))
     client = TestClient(app)
-    headers = {"X-ServerPilot-Actor": "test-agent", "Idempotency-Key": "api-key"}
+    headers = {"X-ServerPilot-Actor": "test-agent"}
     payload = {
-        "project_id": "project-a",
-        "task_ref": "api-request",
-        "purpose": "API test",
-        "constraints": {
-            "gpu_count": 1,
-            "min_available_cpu_cores": 16,
-            "min_available_memory_mib": 64 * 1024,
-            "min_free_vram_mib": 60 * 1024,
-            "min_total_vram_mib": 80 * 1024,
-        },
+        "project": "project-a",
+        "task": "api-request",
+        "gpu_count": 1,
     }
-    first = client.post("/api/v2/claims", json=payload, headers=headers)
-    second = client.post("/api/v2/claims", json=payload, headers=headers)
+    first = client.post("/api/v2/leases", json=payload, headers=headers)
+    second = client.post("/api/v2/leases", json=payload, headers=headers)
     assert first.status_code == second.status_code == 200
-    assert first.json() == second.json()
-    assert first.json()["lease"]["duration_seconds"] == 8 * 60 * 60
+    assert first.json()["lease"]["id"] == second.json()["lease"]["id"]
+    assert second.json()["existing"] is True
+    assert first.json()["lease"]["duration_seconds"] == 30 * 24 * 60 * 60
     snapshot = client.get("/api/v2/snapshot", headers={"X-ServerPilot-Actor": "test-agent"})
     assert snapshot.status_code == 200
     assert snapshot.json()["data"]["gpus"][0]["state"] == "HELD"
@@ -119,13 +111,6 @@ def test_api_gui_and_idempotency(build_app) -> None:
     assert "endpoint_deletion" not in capabilities
     assert "server_deletion" not in capabilities
     assert {"endpoint_update", "endpoint_keepalive", "telemetry_recent_averages"}.issubset(capabilities)
-    compact = client.get(
-        "/api/v2/gpus?compact=true",
-        headers={"X-ServerPilot-Actor": "test-agent"},
-    )
-    assert compact.status_code == 200
-    assert "processes" not in compact.json()["data"][0]
-    assert compact.json()["data"][0]["owner"] == "test-agent"
     endpoint_history = client.get(
         "/api/v2/endpoints/endpoint-a/history?window_seconds=3600&points=120",
         headers={"X-ServerPilot-Actor": "test-agent"},
@@ -245,55 +230,6 @@ def test_operator_release_can_correct_another_agents_lease_but_generic_release_c
     assert released.json()["lease"]["state"] == "RELEASED"
 
 
-def test_operator_reassignment_uses_a_separate_app_correction_route(
-    build_app
-) -> None:
-    app = build_app("operator-reassign")
-    service = app.state.service
-    service.ingest_observation(observation(count=2))
-    owner = service.local_actor("reassign-owner")
-    claimed = service.create_request(
-        owner,
-        RequestCreate.model_validate(
-            {
-                "project_id": "project-a",
-                "task_ref": "operator-reassign",
-                "purpose": "operator-reassign",
-                "constraints": {"gpu_count": 1},
-            }
-        ),
-        idempotency_key="operator-reassign-claim",
-    )
-    lease = claimed["lease"]
-    assert lease is not None
-    target_gpu = next(
-        gpu["id"]
-        for gpu in service.list_gpus(owner)["data"]
-        if gpu["id"] not in lease["gpu_ids"]
-    )
-    client = TestClient(app)
-    headers = {
-        "X-ServerPilot-Actor": "other-agent",
-        "Idempotency-Key": "operator-reassign",
-    }
-
-    missing_app_marker = client.patch(
-        f"/api/v2/operator/leases/{lease['id']}/gpus",
-        headers=headers,
-        json={"gpu_ids": [target_gpu]},
-    )
-    assert missing_app_marker.status_code == 403
-    assert missing_app_marker.json()["error"]["code"] == "operator_client_required"
-    moved = client.patch(
-        f"/api/v2/operator/leases/{lease['id']}/gpus",
-        headers={**headers, "X-ServerPilot-Client": "desktop-app"},
-        json={"gpu_ids": [target_gpu]},
-    )
-    assert moved.status_code == 200
-    assert moved.json()["lease"]["actor_id"] == owner.id
-    assert moved.json()["lease"]["gpu_ids"] == [target_gpu]
-
-
 def test_snapshot_api_uses_latest_complete_gpu_set(build_app) -> None:
     app = build_app("latest")
     service = app.state.service
@@ -371,10 +307,10 @@ def test_lease_api_suppresses_executable_resources_when_claimed_gpu_absent(
     service.ingest_observation(observation(gpu_uuids=["GPU-new"]))
 
     client = TestClient(app)
-    leases = client.get("/api/v2/leases", headers={"X-ServerPilot-Actor": "test-agent"})
+    snapshot = client.get("/api/v2/snapshot", headers={"X-ServerPilot-Actor": "test-agent"})
 
-    assert leases.status_code == 200
-    lease = leases.json()["data"][0]
+    assert snapshot.status_code == 200
+    lease = snapshot.json()["data"]["leases"][0]
     assert set(lease["gpu_ids"]) == {"endpoint-a:GPU-old", "endpoint-a:GPU-new"}
     assert lease["absent_gpu_ids"] == ["endpoint-a:GPU-old"]
     assert lease["resources"] == []
@@ -385,37 +321,35 @@ def test_api_claim_starts_held_without_a_duration_estimate(build_app) -> None:
     app.state.service.ingest_observation(observation(count=1))
     client = TestClient(app)
     claimed = client.post(
-        "/api/v2/claims",
+        "/api/v2/leases",
         json={
-            "project_id": "s",
-            "task_ref": "api-claim",
-            "purpose": "api-claim",
-            "constraints": {"gpu_count": 1},
+            "project": "s",
+            "task": "api-claim",
+            "gpu_count": 1,
         },
-        headers={"X-ServerPilot-Actor": "claim-agent", "Idempotency-Key": "api-claim"},
+        headers={"X-ServerPilot-Actor": "claim-agent"},
     )
     assert claimed.status_code == 200
     assert claimed.json()["lease"]["state"] == "HELD"
     assert claimed.json()["lease"]["project_id"] == "s"
-    assert claimed.json()["lease"]["duration_seconds"] == 8 * 60 * 60
+    assert claimed.json()["lease"]["duration_seconds"] == 30 * 24 * 60 * 60
 
     # A claim either fits now or answers no_capacity; there is no request row
     # and no route that would create one.
     exhausted = client.post(
-        "/api/v2/claims",
+        "/api/v2/leases",
         json={
-            "project_id": "s",
-            "task_ref": "second-claim-no-capacity",
-            "purpose": "second-claim-no-capacity",
-            "constraints": {"gpu_count": 1},
+            "project": "s",
+            "task": "second-claim-no-capacity",
+            "gpu_count": 1,
         },
-        headers={"X-ServerPilot-Actor": "claim-agent", "Idempotency-Key": "second-claim"},
+        headers={"X-ServerPilot-Actor": "claim-agent"},
     )
     assert exhausted.status_code == 409
     assert exhausted.json()["error"]["code"] == "no_capacity"
     assert exhausted.json()["error"]["details"]["excluded"] == {"held": 1}
 
-    for gone in ("/api/v2/requests", "/api/v2/requests/missing-request/cancel"):
+    for gone in ("/api/v2/requests", "/api/v2/requests/missing-request/cancel", "/api/v2/claims"):
         assert (
             client.post(gone, json={}, headers={"X-ServerPilot-Actor": "claim-agent"}).status_code
             == 404
@@ -442,14 +376,13 @@ def test_api_claim_bootstraps_an_empty_project_registry(build_app) -> None:
     client = TestClient(app)
 
     claimed = client.post(
-        "/api/v2/claims",
+        "/api/v2/leases",
         json={
-            "project_id": "x",
-            "task_ref": "unregistered-project",
-            "purpose": "unregistered-project",
-            "constraints": {"gpu_count": 1},
+            "project": "x",
+            "task": "unregistered-project",
+            "gpu_count": 1,
         },
-        headers={"X-ServerPilot-Actor": "claim-agent", "Idempotency-Key": "claim-empty-projects"},
+        headers={"X-ServerPilot-Actor": "claim-agent"},
     )
 
     assert claimed.status_code == 200
@@ -461,17 +394,13 @@ def test_coordination_api_and_observed_binding(build_app) -> None:
     service = app.state.service
     service.ingest_observation(observation(count=1))
     client = TestClient(app)
-    claim_headers = {
-        "X-ServerPilot-Actor": "coordination-agent",
-        "Idempotency-Key": "coordination-claim",
-    }
+    claim_headers = {"X-ServerPilot-Actor": "coordination-agent"}
     claimed = client.post(
-        "/api/v2/claims",
+        "/api/v2/leases",
         json={
-            "project_id": "project-a",
-            "task_ref": "coordination-api-run",
-            "purpose": "coordination-api-run",
-            "constraints": {"gpu_count": 1},
+            "project": "project-a",
+            "task": "coordination-api-run",
+            "gpu_count": 1,
         },
         headers=claim_headers,
     )
@@ -548,14 +477,14 @@ def test_endpoint_delete_rest_route_removes_idle_endpoint_and_rejects_active_lea
     service = app.state.service
     service.ingest_observation(observation(endpoint_id="endpoint-a", count=1))
     claimed = client.post(
-        "/api/v2/claims",
+        "/api/v2/leases",
         json={
-            "project_id": "project-a",
-            "task_ref": "keep-endpoint-a",
-            "purpose": "block delete while leased",
-            "constraints": {"gpu_count": 1, "endpoint_ids": ["endpoint-a"]},
+            "project": "project-a",
+            "task": "keep-endpoint-a",
+            "gpu_count": 1,
+            "server_id": "endpoint-a",
         },
-        headers={**actor, "Idempotency-Key": "endpoint-a-claim"},
+        headers=actor,
     )
     assert claimed.status_code == 200
     assert claimed.json()["lease"] is not None
@@ -666,7 +595,7 @@ def test_mcp_exposes_required_tools() -> None:
 
 
 def test_routine_status_projects_per_gpu_recent_telemetry_average() -> None:
-    status = mcp_server._routine_gpu_status(
+    status = mcp_server._lease_telemetry(
         {
             "data": {
                 "endpoints": [{"id": "server-a", "workspace_path": "/srv/server-a"}],
@@ -752,7 +681,7 @@ def test_routine_status_names_the_gpu_holding_a_multi_gpu_lease_back() -> None:
             },
         }
 
-    status = mcp_server._routine_gpu_status(
+    status = mcp_server._lease_telemetry(
         {
             "data": {
                 "endpoints": [{"id": "server-a", "workspace_path": "/srv/server-a"}],
@@ -806,7 +735,7 @@ def test_routine_status_keeps_a_disagreeing_telemetry_window_on_its_own_gpu() ->
             },
         }
 
-    status = mcp_server._routine_gpu_status(
+    status = mcp_server._lease_telemetry(
         {
             "data": {
                 "endpoints": [{"id": "server-a", "workspace_path": "/srv/server-a"}],
@@ -838,99 +767,10 @@ def test_app_starts_with_projects_and_no_endpoints(build_app) -> None:
 def test_cli_help_is_available() -> None:
     result = CliRunner().invoke(cli_app, ["--help"])
     assert result.exit_code == 0
-    assert "status" in result.stdout
-
-
-def test_cli_state_uses_canonical_client_contract(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = []
-
-    class FakeClient:
-        def control_plane_state(
-            self,
-            *,
-            minimum_snapshot_revision=None,
-            timeout_seconds=0,
-            poll_interval_seconds=0.25,
-        ):  # type: ignore[no-untyped-def]
-            calls.append((minimum_snapshot_revision, timeout_seconds, poll_interval_seconds))
-            return {
-                "schema_version": "v1",
-                "snapshot_revision": 12,
-                "server_time": "2026-08-06T00:00:00Z",
-                "data": {"current": {"gpus": []}, "history": {}},
-            }
-
-    monkeypatch.setattr(cli_module, "_client", lambda url, actor: FakeClient())
-
-    result = CliRunner().invoke(
-        cli_app,
-        [
-            "state",
-            "--minimum-snapshot-revision",
-            "12",
-            "--timeout-seconds",
-            "2",
-            "--poll-interval-seconds",
-            "0.5",
-        ],
-    )
-
-    assert result.exit_code == 0
-    assert '"snapshot_revision": 12' in result.stdout
-    assert calls == [(12, 2.0, 0.5)]
-
-
-def _routine_status_fixture(gpu_count: int) -> dict[str, object]:
-    """One server holding ``gpu_count`` fully observed GPUs."""
-
-    return {
-        "data": {
-            "summary": {"total_gpus": gpu_count},
-            "endpoints": [
-                {
-                    "id": "server-10-20-0-10-p4482",
-                    "workspace_path": "/srv/example-workspace/user",
-                    "host": "10.20.0.10",
-                    "port": 4482,
-                    "ssh_user": "root",
-                }
-            ],
-            "gpus": [
-                {
-                    "endpoint_id": "server-10-20-0-10-p4482",
-                    "gpu_uuid": f"GPU-a6c03f47-e30a-61f9-e1b9-ff1e3156e1{index:02d}",
-                    "gpu_index": index,
-                    "name": "NVIDIA H100 80GB HBM3",
-                    "total_vram_mib": 97_887,
-                    "state": "KEEPALIVE",
-                    "publicly_available": True,
-                    "public_status": "空闲 · 占卡中",
-                    "keepalive": {"desired": "ON", "actual": "ON"},
-                    "telemetry": {
-                        "observed_at": "2026-08-21T11:50:42.163448+00:00",
-                        "memory_used_mib": 78_411,
-                        "memory_free_mib": 18_840,
-                        "gpu_utilization_pct": 68,
-                        "memory_utilization_pct": 0,
-                        "temperature_c": 60,
-                        "recent_average": {
-                            "window_seconds": 600,
-                            "sample_count": 10,
-                            "first_observed_at": "2026-08-21T11:41:43.064003+00:00",
-                            "last_observed_at": "2026-08-21T11:50:42.163448+00:00",
-                            "memory_used_mib": 78_411,
-                            "memory_free_mib": 18_840,
-                            "memory_used_pct": 80.1,
-                            "gpu_utilization_pct": 68,
-                            "memory_utilization_pct": 0,
-                            "temperature_c": 62.7,
-                        },
-                    },
-                }
-                for index in range(gpu_count)
-            ],
-        }
-    }
+    assert "doctor" in result.stdout
+    assert "daemon" in result.stdout
+    for removed in ("import-servers", "status", "state", "who", "history"):
+        assert f"  {removed} " not in result.stdout
 
 
 class _RegistrationCollector:

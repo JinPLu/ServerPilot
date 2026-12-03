@@ -2,10 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import socket
-import subprocess
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
 import pytest
 
@@ -21,7 +18,6 @@ from serverpilot.collector import (
     SSHCollector,
     parse_gpu_csv,
     parse_host_resource_snapshot,
-    parse_host_resources,
     parse_process_csv,
     parse_raw_node_probe,
     parse_server_script_snapshot,
@@ -31,7 +27,6 @@ from serverpilot.collector_protocol import (
     take_collector_implementation_version,
 )
 from serverpilot.config import EndpointConfig, InventoryConfig, ProjectConfig
-from serverpilot.importer import import_servers_files, parse_ssh_command
 from tests.helpers import probe_bundle
 
 
@@ -49,7 +44,6 @@ def test_gpu_and_process_csv_parser() -> None:
         ("GPU-late", 0, 1),
     ]
     assert samples[0].memory_free_mib == 100000
-    assert parse_host_resources("64\n262144 196608\n4.25\n") == (64, 4.25, 262144, 196608)
     assert parse_host_resource_snapshot("64\n262144 196608\n4.25\n1000 750\n") == HostResourceSnapshot(
         64,
         4.25,
@@ -634,80 +628,6 @@ def test_server_script_parser_rejects_oversized_or_duplicate_gpu_identities() ->
     parsed = parse_server_script_snapshot(json.dumps(probe_bundle(duplicate)), endpoint_id="endpoint-a", observed_at=datetime.now(UTC))
     assert not parsed.nodes
     assert parsed.failures[0].error_code == "parse_error"
-
-
-def test_importer_keeps_same_ip_different_ports_distinct(tmp_path: Path) -> None:
-    first = tmp_path / "first.txt"
-    second = tmp_path / "second.txt"
-    first.write_text("# ssh -p 1111 root@10.0.0.1\n# ssh -p 2222 root@10.0.0.1\n", encoding="utf-8")
-    second.write_text("# ssh -p 1111 root@10.0.0.1\n", encoding="utf-8")
-    report = import_servers_files(
-        [first, second],
-        project_ids=["project-a"],
-        workspace_path="/srv/imported-project",
-    )
-    assert [endpoint.port for endpoint in report.endpoints] == [1111, 2222]
-    assert report.duplicate_addresses == ["10.0.0.1:1111"]
-
-
-@pytest.mark.parametrize(
-    ("command", "expected"),
-    [
-        ("ssh gpu@GPU-HOST", ("gpu", "gpu-host", 22, "server-gpu-host-p22")),
-        ("  ssh   -p 2202   root@10.0.0.2  ", ("root", "10.0.0.2", 2202, "server-10-0-0-2-p2202")),
-        ("ssh _svc-user@node-1.example.com", ("_svc-user", "node-1.example.com", 22, "server-node-1-example-com-p22")),
-    ],
-)
-def test_strict_ssh_command_parser_accepts_only_destination_form(
-    command: str,
-    expected: tuple[str, str, int, str],
-) -> None:
-    parsed = parse_ssh_command(command)
-    assert (parsed.user, parsed.host, parsed.port, parsed.endpoint_id) == expected
-
-
-@pytest.mark.parametrize(
-    "command",
-    [
-        "ssh -v gpu@host",
-        "ssh -p22 gpu@host",
-        "ssh -o BatchMode=yes gpu@host",
-        "ssh gpu@host uptime",
-        "ssh gpu@host # comment",
-        "# ssh gpu@host",
-        "ssh gpu@host\n",
-        "ssh\tgpu@host",
-        "ssh://gpu@host",
-        "ssh gpu@[::1]",
-        "ssh gpu@::1",
-        "ssh gpu@host;whoami",
-        "ssh gpu@host|cat",
-        "ssh host",
-        "ssh @host",
-        "ssh 1gpu@host",
-        "ssh gpu@bad_host",
-        "ssh gpu@-host",
-        "ssh gpu@host-",
-        "ssh gpu@999.1.1.1",
-        "ssh -p 0 gpu@host",
-        "ssh -p 65536 gpu@host",
-        "ssh -p port gpu@host",
-        "ssh gpu@host other@host",
-    ],
-)
-def test_strict_ssh_command_parser_rejects_unsafe_or_ambiguous_forms(command: str) -> None:
-    with pytest.raises(ValueError):
-        parse_ssh_command(command)
-
-
-def test_strict_ssh_command_parser_has_no_external_effects(monkeypatch: pytest.MonkeyPatch) -> None:
-    def unexpected(*_args, **_kwargs):  # type: ignore[no-untyped-def]
-        raise AssertionError("strict parsing must not perform external I/O")
-
-    monkeypatch.setattr(subprocess, "run", unexpected)
-    monkeypatch.setattr(socket, "getaddrinfo", unexpected)
-    monkeypatch.setattr(Path, "read_text", unexpected)
-    assert parse_ssh_command("ssh gpu@host").host == "host"
 
 
 def test_inventory_allows_no_initial_endpoints() -> None:

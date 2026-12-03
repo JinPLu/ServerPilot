@@ -7,7 +7,6 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from serverpilot import mcp_server
 from serverpilot.config import InventoryConfig, ServerGroupConfig
 from serverpilot.models import Endpoint, GPUDevice
 from serverpilot.schemas import EndpointUpdate, ServerGroupCreate
@@ -131,14 +130,15 @@ def test_claim_applies_plugin_once_on_no_capacity(
     )
     client = TestClient(app)
     response = client.post(
-        "/api/v2/claims",
+        "/api/v2/leases",
         json={
-            "project_id": "project-a",
-            "task_ref": "need-plugin",
-            "purpose": "apply then claim", "duration_seconds": 14400,
-            "constraints": {"gpu_count": 2, "endpoint_ids": ["endpoint-a"]},
+            "project": "project-a",
+            "task": "need-plugin",
+            "duration_seconds": 14400,
+            "gpu_count": 2,
+            "server_id": "endpoint-a",
         },
-        headers={"X-ServerPilot-Actor": "plugin-agent", "Idempotency-Key": "need-plugin"},
+        headers={"X-ServerPilot-Actor": "plugin-agent"},
     )
     assert response.status_code == 200, response.text
     assert apply_calls == [("slurm-immediate", 2, "need-plugin")]
@@ -222,14 +222,11 @@ def test_delegated_group_snapshot_uses_scheduler_block_not_cluster_sum(
     assert group["limits"]["memory_mib_per_gpu"] == 16384
     assert group["limits"]["apply_max_seconds"] == 40
     assert group["limits"]["queues"] is False
-    projected = next(
-        item
-        for item in mcp_server._routine_gpu_status(snapshot, lease_id=None)["server_groups"]
-        if item["id"] == "hanhai22"
+    cap_group = next(
+        item for item in service.capacity_groups(admin) if item["server_group_id"] == "hanhai22"
     )
-    sku = projected["servers"][0]["gpus"][0]
-    assert sku["vram_mib"] == 81920
-    assert "total_count" not in sku
+    assert cap_group["free"] == 27
+    assert cap_group["largest_block"] == 3
 
     later = utcnow() + timedelta(seconds=service.collector.stale_after_seconds + 1)
     monkeypatch.setattr("serverpilot.service.utcnow", lambda: later)
@@ -238,10 +235,11 @@ def test_delegated_group_snapshot_uses_scheduler_block_not_cluster_sum(
     group = next(item for item in stale["data"]["server_groups"] if item["id"] == "hanhai22")
     assert endpoint["scheduler_capacity"] is None
     assert group["largest_allocatable_block"] is None
-    projected = mcp_server._routine_gpu_status(stale, lease_id=None)
-    assert not any(
-        item["id"] == "hanhai22" for item in projected.get("server_groups", [])
+    stale_group = next(
+        item for item in service.capacity_groups(admin) if item["server_group_id"] == "hanhai22"
     )
+    assert stale_group["free"] == 0
+    assert stale_group["largest_block"] is None
 
 
 def test_legacy_count_name_capacity_does_not_treat_pool_total_as_one_apply_limit(
@@ -285,12 +283,11 @@ def test_legacy_count_name_capacity_does_not_treat_pool_total_as_one_apply_limit
         "free_gpu_count": 27,
         "gpu_name": "NVIDIA A100-SXM4-80GB",
     }
-    status = mcp_server._routine_gpu_status(snapshot, lease_id=None)
-    projected = next(item for item in status["server_groups"] if item["id"] == "hanhai22")
-    sku = projected["servers"][0]["gpus"][0]
-    assert sku == {"name": "NVIDIA A100-SXM4-80GB", "available_count": 27}
-    assert "vram_mib" not in sku
-    assert "total_count" not in sku
+    cap_group = next(
+        item for item in service.capacity_groups(admin) if item["server_group_id"] == "hanhai22"
+    )
+    assert cap_group["free"] == 27
+    assert cap_group["largest_block"] is None
 
 
 def test_claim_applies_plugin_when_only_server_group_is_selected(
@@ -336,14 +333,15 @@ def test_claim_applies_plugin_when_only_server_group_is_selected(
     )
     client = TestClient(app)
     response = client.post(
-        "/api/v2/claims",
+        "/api/v2/leases",
         json={
-            "project_id": "project-a",
-            "task_ref": "need-group-plugin",
-            "purpose": "apply via group", "duration_seconds": 14400,
-            "constraints": {"gpu_count": 2, "server_group_ids": ["hanhai22"]},
+            "project": "project-a",
+            "task": "need-group-plugin",
+            "duration_seconds": 14400,
+            "gpu_count": 2,
+            "server_group_id": "hanhai22",
         },
-        headers={"X-ServerPilot-Actor": "plugin-agent", "Idempotency-Key": "need-group-plugin"},
+        headers={"X-ServerPilot-Actor": "plugin-agent"},
     )
     assert response.status_code == 200, response.text
     assert apply_calls == [("slurm-immediate", 2, "need-group-plugin")]

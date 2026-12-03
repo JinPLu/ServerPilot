@@ -27,7 +27,6 @@ from serverpilot.schemas import (
     EndpointCreate,
     EndpointObservation,
     EndpointUpdate,
-    LeaseObservedBind,
     ProcessInput,
     RequestCreate,
 )
@@ -587,16 +586,10 @@ def test_observed_binding_is_visible_on_the_control_plane_snapshot(service, admi
     gpu = service.list_gpus(admin)["data"][0]
     service.ingest_observation(observation(count=1, processes=[process_for_gpu(gpu["gpu_uuid"])]))
 
-    bound = service.bind_observed_workload(
-        admin,
-        claimed["lease"]["id"],
-        LeaseObservedBind(),
-        idempotency_key="coordination-bind",
-    )
-    assert bound["lease"]["state"] == "ACTIVE"
-    assert bound["lease"]["workloads"][0]["run_id"] == (f"explicit:lease:{claimed['lease']['id']}")
-    assert len(bound["lease"]["workloads"][0]["process_keys"]) == 1
-    assert service.list_leases(admin)["data"][0]["state"] == "ACTIVE"
+    leases = service.list_leases(admin)["data"]
+    assert leases[0]["state"] == "ACTIVE"
+    assert leases[0]["workloads"][0]["run_id"] == f"collector:lease:{claimed['lease']['id']}"
+    assert len(leases[0]["workloads"][0]["process_keys"]) == 1
 
     current = service.control_plane_state(admin)["data"]["current"]
     gpu = current["gpus"][0]
@@ -693,7 +686,7 @@ def test_unbound_or_unknown_process_does_not_clear_keepalive_error(service, admi
 
 def test_assigned_workload_clears_error_after_process_turnover(service, admin) -> None:
     service.ingest_observation(observation(count=1))
-    claimed = service.create_request(
+    service.create_request(
         admin,
         request_data("unknown-after-bound"),
         idempotency_key="unknown-after-bound-claim",
@@ -701,12 +694,6 @@ def test_assigned_workload_clears_error_after_process_turnover(service, admin) -
     gpu_uuid = service.list_gpus(admin)["data"][0]["gpu_uuid"]
     initial = process_for_gpu(gpu_uuid, pid=4403)
     service.ingest_observation(observation(count=1, processes=[initial]))
-    service.bind_observed_workload(
-        admin,
-        claimed["lease"]["id"],
-        LeaseObservedBind(run_id="known-workload"),
-        idempotency_key="known-workload-bind",
-    )
     service.set_keepalive_error(
         "endpoint-a",
         ["endpoint-a:" + gpu_uuid],
@@ -736,12 +723,6 @@ def test_observed_workload_binding_survives_one_second_process_start_jitter(serv
         update={"process_started_at": started_at}
     )
     service.ingest_observation(observation(count=1, processes=[initial_process]))
-    service.bind_observed_workload(
-        admin,
-        claimed["lease"]["id"],
-        LeaseObservedBind(run_id="jitter-stable-run-1"),
-        idempotency_key="jitter-stable-bind",
-    )
 
     jittered_process = initial_process.model_copy(
         update={"process_started_at": started_at + timedelta(seconds=1)}
@@ -772,12 +753,6 @@ def test_observed_workload_binding_survives_continuous_invisible_pid_metadata(
         update={"username": None, "process_started_at": first_seen}
     )
     service.ingest_observation(observation(count=1, processes=[initial_process]))
-    service.bind_observed_workload(
-        admin,
-        claimed["lease"]["id"],
-        LeaseObservedBind(run_id="namespace-hidden-run-1"),
-        idempotency_key="namespace-hidden-bind",
-    )
     original_key = service.list_gpus(admin)["data"][0]["processes"][0]["process_key"]
 
     # Missing `ps` metadata makes the collector use each observation time as
@@ -929,62 +904,6 @@ def test_workload_lease_process_restart_preserves_task_assignment(service, admin
     )
 
 
-def test_explicit_workload_binding_process_restart_preserves_task_assignment(
-    service, admin
-) -> None:
-    service.ingest_observation(observation(count=1))
-    claimed = service.create_request(
-        admin,
-        request_data("explicit-agent-run", project_id="agent"),
-        idempotency_key="explicit-agent-run-claim",
-    )
-    gpu_uuid = service.list_gpus(admin)["data"][0]["gpu_uuid"]
-    service.ingest_observation(
-        observation(count=1, processes=[process_for_gpu(gpu_uuid, pid=4_251)])
-    )
-    service.bind_observed_workload(
-        admin,
-        claimed["lease"]["id"],
-        LeaseObservedBind(run_id="strict-run-id"),
-        idempotency_key="explicit-agent-run-bind",
-    )
-    replacement = process_for_gpu(gpu_uuid, pid=5_251)
-    service.ingest_observation(observation(count=1, processes=[replacement]))
-    service.ingest_observation(observation(count=1, processes=[replacement]))
-
-    assert service.list_gpus(admin)["data"][0]["state"] == "RUNNING_MANAGED"
-
-
-def test_default_explicit_binding_does_not_block_process_turnover(service, admin) -> None:
-    service.ingest_observation(observation(count=1))
-    claimed = service.create_request(
-        admin,
-        request_data("default-explicit-agent-run", project_id="agent"),
-        idempotency_key="default-explicit-agent-run-claim",
-    )
-    gpu_uuid = service.list_gpus(admin)["data"][0]["gpu_uuid"]
-    service.ingest_observation(
-        observation(count=1, processes=[process_for_gpu(gpu_uuid, pid=4_261)])
-    )
-    service.bind_observed_workload(
-        admin,
-        claimed["lease"]["id"],
-        LeaseObservedBind(),
-        idempotency_key="default-explicit-agent-run-bind",
-    )
-    replacement = process_for_gpu(gpu_uuid, pid=5_261)
-    service.ingest_observation(observation(count=1, processes=[replacement]))
-    service.ingest_observation(observation(count=1, processes=[replacement]))
-
-    lease = next(
-        lease
-        for lease in service.list_leases(admin)["data"]
-        if lease["id"] == claimed["lease"]["id"]
-    )
-    assert lease["workloads"][0]["run_id"] == f"explicit:lease:{claimed['lease']['id']}"
-    assert lease["state"] == "ACTIVE"
-
-
 def test_incomplete_process_observation_does_not_change_task_assignment(service, admin) -> None:
     service.ingest_observation(observation(count=1))
     claimed = service.create_request(
@@ -1039,12 +958,6 @@ def test_namespace_hidden_pid_reuse_remains_an_observed_task_process(service, ad
         update={"username": None, "process_started_at": first_seen}
     )
     service.ingest_observation(observation(count=1, processes=[initial_process]))
-    service.bind_observed_workload(
-        admin,
-        claimed["lease"]["id"],
-        LeaseObservedBind(run_id="namespace-gap-run-1"),
-        idempotency_key="namespace-gap-bind",
-    )
 
     # One complete observation without the process closes the continuity
     # window. The same PID after that gap must receive a new identity.
@@ -1076,12 +989,6 @@ def test_initialize_normalizes_legacy_process_attribution_conflict(service, admi
         update={"process_started_at": started_at}
     )
     service.ingest_observation(observation(count=1, processes=[initial_process]))
-    service.bind_observed_workload(
-        admin,
-        claimed["lease"]["id"],
-        LeaseObservedBind(run_id="recover-attribution-run-1"),
-        idempotency_key="recover-attribution-bind-initial",
-    )
 
     lease_id = claimed["lease"]["id"]
 
@@ -1963,145 +1870,6 @@ def test_gpu_without_current_cuda_ordinal_is_not_allocated(service, admin) -> No
     assert error.value.code == "no_capacity"
 
 
-def test_human_can_reassign_a_task_to_an_exact_gpu(service, admin) -> None:
-    service.ingest_observation(observation(count=2))
-    claimed = service.create_request(
-        admin,
-        request_data("manual-gpu-move"),
-        idempotency_key="manual-gpu-move-claim",
-    )
-    lease = claimed["lease"]
-    assert lease is not None
-    assert lease["gpu_ids"] == ["endpoint-a:GPU-endpoint-a-0"]
-
-    moved = service.reassign_lease_gpus(
-        admin,
-        lease["id"],
-        ["endpoint-a:GPU-endpoint-a-1"],
-        idempotency_key="manual-gpu-move-apply",
-    )
-
-    assert moved["restart_required"] is True
-    assert moved["lease"]["gpu_ids"] == ["endpoint-a:GPU-endpoint-a-1"]
-    assert moved["lease"]["resources"][0]["cuda_visible_devices"] == "1"
-    assert moved["lease"]["allocations"][0]["locations"][0]["devices"][0]["device_selector"] == "1"
-    assert moved["lease"]["resources"][0]["cuda_device_order"] == "PCI_BUS_ID"
-    gpus = {gpu["id"]: gpu for gpu in service.list_gpus(admin)["data"]}
-    assert gpus["endpoint-a:GPU-endpoint-a-0"]["state"] == "AVAILABLE"
-    assert gpus["endpoint-a:GPU-endpoint-a-1"]["lease"]["id"] == lease["id"]
-
-
-def test_lease_gpu_reassignment_requires_the_lease_owner(service) -> None:
-    service.ingest_observation(observation(count=2))
-    owner = service.local_actor("reassignment-owner")
-    other = service.local_actor("reassignment-other")
-    claimed = service.create_request(
-        owner,
-        request_data("owner-reassignment-only"),
-        idempotency_key="owner-reassignment-only-claim",
-    )
-    lease = claimed["lease"]
-    assert lease is not None
-    target_gpu_id = "endpoint-a:GPU-endpoint-a-1"
-
-    with pytest.raises(BrokerError) as planning_error:
-        service.keepalive_reclaim_request_for_reassignment(
-            other,
-            lease["id"],
-            [target_gpu_id],
-        )
-    assert planning_error.value.code == "lease_forbidden"
-
-    with pytest.raises(BrokerError) as mutation_error:
-        service.reassign_lease_gpus(
-            other,
-            lease["id"],
-            [target_gpu_id],
-            idempotency_key="foreign-reassignment",
-        )
-    assert mutation_error.value.code == "lease_forbidden"
-    current = service.list_leases(owner)["data"][0]
-    assert current["gpu_ids"] == ["endpoint-a:GPU-endpoint-a-0"]
-
-
-def test_operator_override_can_plan_and_reassign_a_foreign_lease(service, admin) -> None:
-    service.ingest_observation(observation(count=2))
-    owner = service.local_actor("operator-correction-owner")
-    allocator = service.local_actor("operator-correction-allocator")
-    claimed = service.create_request(
-        owner,
-        request_data("operator-correction"),
-        idempotency_key="operator-correction-claim",
-    )
-    lease = claimed["lease"]
-    assert lease is not None
-    target_gpu_id = "endpoint-a:GPU-endpoint-a-1"
-
-    with pytest.raises(BrokerError) as role_error:
-        service.reassign_lease_gpus(
-            allocator,
-            lease["id"],
-            [target_gpu_id],
-            idempotency_key="allocator-override-rejected",
-            operator_override=True,
-        )
-    assert role_error.value.code == "operator_role_required"
-
-    reclaim_request = service.keepalive_reclaim_request_for_reassignment(
-        admin,
-        lease["id"],
-        [target_gpu_id],
-        operator_override=True,
-    )
-    assert reclaim_request is None
-
-    moved = service.reassign_lease_gpus(
-        admin,
-        lease["id"],
-        [target_gpu_id],
-        idempotency_key="operator-override-reassignment",
-        operator_override=True,
-    )
-    assert moved["lease"]["gpu_ids"] == [target_gpu_id]
-
-
-def test_reassigned_active_task_auto_binds_process_on_its_new_gpu(service, admin) -> None:
-    service.ingest_observation(observation(count=2))
-    claimed = service.create_request(
-        admin,
-        request_data("running-gpu-move"),
-        idempotency_key="running-gpu-move-claim",
-    )
-    lease_id = claimed["lease"]["id"]
-    service.ingest_observation(
-        observation(count=2, processes=[process_for_gpu("GPU-endpoint-a-0", pid=4201)])
-    )
-    assert service.list_leases(admin)["data"][0]["state"] == "ACTIVE"
-
-    moved = service.reassign_lease_gpus(
-        admin,
-        lease_id,
-        ["endpoint-a:GPU-endpoint-a-1"],
-        idempotency_key="running-gpu-move-apply",
-    )
-    assert moved["lease"]["state"] == "ACTIVE"
-    assert moved["lease"]["workloads"] == []
-
-    age_out_processes(service)
-    service.ingest_observation(
-        observation(count=2, processes=[process_for_gpu("GPU-endpoint-a-1", pid=4202)])
-    )
-
-    lease = service.list_leases(admin)["data"][0]
-    assert lease["state"] == "ACTIVE"
-    assert lease["workloads"][0]["run_id"] == f"collector:lease:{lease_id}"
-    snapshot_lease = service.snapshot(admin)["data"]["leases"][0]
-    assert snapshot_lease["runtime_state"] == "RUNNING"
-    gpus = {gpu["id"]: gpu for gpu in service.list_gpus(admin)["data"]}
-    assert gpus["endpoint-a:GPU-endpoint-a-0"]["state"] == "AVAILABLE"
-    assert gpus["endpoint-a:GPU-endpoint-a-1"]["state"] == "RUNNING_MANAGED"
-
-
 def _lease_idle_since(service, lease_id: str):  # type: ignore[no-untyped-def]
     def read(session):  # type: ignore[no-untyped-def]
         lease = session.get(Lease, lease_id)
@@ -2310,7 +2078,7 @@ def test_idle_reclaim_keeps_a_claim_whose_holder_still_checks_in(service, admin)
     _backdate_idle_since(service, lease_id, service.inventory.idle_lease_reclaim_seconds + 5)
 
     # This is all the heartbeat is: the holder asking about its own hold.
-    assert service.record_lease_heartbeat(admin, lease_id)["recorded"] is True
+    assert service.lease_view(admin, lease_id=lease_id, task=None, project_id=None)["lease_id"] == lease_id
     service.ingest_observation(observation(count=1))
 
     lease = next(item for item in service.list_leases(admin)["data"] if item["id"] == lease_id)
@@ -2343,7 +2111,7 @@ def test_a_live_holder_keeps_its_spare_cards_when_the_streaks_disagree(service, 
         service.inventory.idle_lease_reclaim_seconds + 5,
         gpu_ids={"endpoint-a:GPU-endpoint-a-0"},
     )
-    assert service.record_lease_heartbeat(admin, lease_id)["recorded"] is True
+    assert service.lease_view(admin, lease_id=lease_id, task=None, project_id=None)["lease_id"] == lease_id
     service.ingest_observation(observation(count=2))
 
     def active_gpu_ids(session):  # type: ignore[no-untyped-def]
@@ -2389,27 +2157,27 @@ def test_one_absent_sample_does_not_make_a_running_claim_reclaimable(service, ad
 
 
 def test_a_status_read_of_a_lease_that_is_gone_answers_without_recording(service, admin) -> None:
-    """A heartbeat rides on a status read, so it answers instead of failing."""
+    """A heartbeat rides on a status read, so a released lease answers without updating heartbeat."""
 
     service.ingest_observation(observation(count=1))
     allocated = service.create_request(admin, request_data("beat"), idempotency_key="beat")
     lease_id = allocated["lease"]["id"]
 
     before = _lease_heartbeat_at(service, lease_id)
-    recorded = service.record_lease_heartbeat(admin, lease_id)
-    assert recorded["recorded"] is True
+    recorded = service.lease_view(admin, lease_id=lease_id, task=None, project_id=None)
+    assert recorded["lease_id"] == lease_id
     assert _lease_heartbeat_at(service, lease_id) >= before
 
-    assert service.record_lease_heartbeat(admin, "lease-that-never-existed") == {
-        "lease_id": "lease-that-never-existed",
-        "recorded": False,
-    }
+    with pytest.raises(BrokerError) as missing:
+        service.lease_view(admin, lease_id="lease-that-never-existed", task=None, project_id=None)
+    assert missing.value.code == "lease_not_found"
 
     service.release_lease(admin, lease_id, reason="done", idempotency_key="beat-release")
-    assert service.record_lease_heartbeat(admin, lease_id) == {
-        "lease_id": lease_id,
-        "recorded": False,
-    }
+    after_release = _lease_heartbeat_at(service, lease_id)
+    ended = service.lease_view(admin, lease_id=lease_id, task=None, project_id=None)
+    assert ended["state"] == "RELEASED"
+    assert "ended" in ended
+    assert _lease_heartbeat_at(service, lease_id) == after_release
 
 
 def test_legacy_conflict_repair_does_not_forge_a_holder_heartbeat(service, admin) -> None:

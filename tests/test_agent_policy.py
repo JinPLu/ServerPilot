@@ -161,12 +161,6 @@ def test_merge_replaces_only_its_owned_block() -> None:
     assert merged == "before\n\n<!-- SERVERPILOT_GLOBAL_START -->\nnew\n<!-- SERVERPILOT_GLOBAL_END -->\nafter\n"
 
 
-def test_merge_migrates_a_legacy_gpu_broker_block_in_place() -> None:
-    old = "before\n\n<!-- GPU_BROKER_GLOBAL_START -->\nlegacy\n<!-- GPU_BROKER_GLOBAL_END -->\n\nafter\n"
-    merged = merge_policy_block(old, render_policy_block("new"))
-    assert merged == "before\n\n<!-- SERVERPILOT_GLOBAL_START -->\nnew\n<!-- SERVERPILOT_GLOBAL_END -->\nafter\n"
-
-
 def test_merge_is_idempotent() -> None:
     block = render_policy_block("new")
     once = merge_policy_block("before\nafter\n", block)
@@ -187,11 +181,6 @@ def test_merge_into_an_empty_file_is_just_the_owned_block() -> None:
         (
             "<!-- SERVERPILOT_GLOBAL_START -->\none\n<!-- SERVERPILOT_GLOBAL_END -->\n"
             "<!-- SERVERPILOT_GLOBAL_START -->\ntwo\n<!-- SERVERPILOT_GLOBAL_END -->",
-            "duplicated",
-        ),
-        (
-            "<!-- GPU_BROKER_GLOBAL_START -->\nlegacy\n<!-- GPU_BROKER_GLOBAL_END -->\n"
-            "<!-- SERVERPILOT_GLOBAL_START -->\ncurrent\n<!-- SERVERPILOT_GLOBAL_END -->\n",
             "duplicated",
         ),
     ],

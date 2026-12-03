@@ -82,7 +82,6 @@ def grouped_inventory() -> InventoryConfig:
                 port=2204,
                 ssh_user="gpu",
                 workspace_path="/legacy/path",
-                storage_group="old-nfs-tag",
             ),
         ],
     )
@@ -178,15 +177,6 @@ def test_inventory_accepts_schema_version_1_with_groups() -> None:
     config = grouped_inventory()
     assert config.schema_version == 1
     assert {group.id for group in config.server_groups} == {"group-small", "group-large"}
-
-
-def test_legacy_storage_group_is_not_promoted(tmp_path: Path) -> None:
-    service, admin = grouped_service(tmp_path)
-    snapshot = service.snapshot(admin)["data"]
-    legacy = next(item for item in snapshot["endpoints"] if item["id"] == "legacy-a")
-    assert legacy["storage_group"] == "old-nfs-tag"
-    assert legacy["server_group_id"] is None
-    assert {group["id"] for group in snapshot["server_groups"]} == {"group-small", "group-large"}
 
 
 def test_workspace_inheritance_and_override(tmp_path: Path) -> None:
@@ -699,19 +689,14 @@ def test_claims_map_group_and_ungrouped_pin(build_app) -> None:
     client = TestClient(app)
     headers = {"X-ServerPilot-Actor": "test-agent"}
     grouped = client.post(
-        "/api/v2/claims",
+        "/api/v2/leases",
         json={
-            "project_id": "project-a",
-            "task_ref": "grouped-claim",
-            "purpose": "grouped claim",
-            "constraints": {
-                "gpu_count": 1,
-                "placement": "pack",
-                "server_group_ids": ["group-small"],
-                "same_host": True,
-            },
+            "project": "project-a",
+            "task": "grouped-claim",
+            "gpu_count": 1,
+            "server_group_id": "group-small",
         },
-        headers={**headers, "Idempotency-Key": "grouped-claim"},
+        headers=headers,
     )
     assert grouped.status_code == 200, grouped.text
     actor = service.local_actor("test-agent")
@@ -724,19 +709,14 @@ def test_claims_map_group_and_ungrouped_pin(build_app) -> None:
     assert grouped_lease["state"] == "HELD"
 
     ungrouped = client.post(
-        "/api/v2/claims",
+        "/api/v2/leases",
         json={
-            "project_id": "project-a",
-            "task_ref": "ungrouped-claim",
-            "purpose": "ungrouped claim",
-            "constraints": {
-                "gpu_count": 1,
-                "placement": "pack",
-                "endpoint_ids": ["legacy-a"],
-                "same_host": True,
-            },
+            "project": "project-a",
+            "task": "ungrouped-claim",
+            "gpu_count": 1,
+            "server_id": "legacy-a",
         },
-        headers={**headers, "Idempotency-Key": "ungrouped-claim"},
+        headers=headers,
     )
     assert ungrouped.status_code == 200, ungrouped.text
     ungrouped_lease = next(
@@ -840,21 +820,14 @@ def test_unknown_server_group_id_fails_before_persistence(build_app) -> None:
     service.ingest_observation(observation(endpoint_id="small-a", count=2))
     actor = service.local_actor("test-agent")
     refused = TestClient(app).post(
-        "/api/v2/claims",
+        "/api/v2/leases",
         json={
-            "project_id": "project-a",
-            "task_ref": "missing-group",
-            "purpose": "unknown group must not persist",
-            "constraints": {
-                "gpu_count": 1,
-                "same_host": True,
-                "server_group_ids": ["does-not-exist"],
-            },
+            "project": "project-a",
+            "task": "missing-group",
+            "gpu_count": 1,
+            "server_group_id": "does-not-exist",
         },
-        headers={
-            "X-ServerPilot-Actor": "test-agent",
-            "Idempotency-Key": "missing-group",
-        },
+        headers={"X-ServerPilot-Actor": "test-agent"},
     )
     assert refused.status_code == 404, refused.text
     assert refused.json()["error"]["code"] == "server_group_not_found"
@@ -868,27 +841,19 @@ def test_routine_claims_grouped_omitted_same_host_requires_group(build_app) -> N
     service.ingest_observation(observation(endpoint_id="small-a", count=2))
     client = TestClient(app)
     actor = service.local_actor("test-agent")
-    for label, constraints in (
-        ("omitted", {"gpu_count": 1, "placement": "pack"}),
-        ("false", {"gpu_count": 1, "same_host": False, "placement": "pack"}),
-    ):
-        refused = client.post(
-            "/api/v2/claims",
-            json={
-                "project_id": "project-a",
-                "task_ref": f"need-group-{label}",
-                "purpose": "must pick a group",
-                "constraints": constraints,
-            },
-            headers={
-                "X-ServerPilot-Actor": "test-agent",
-                "Idempotency-Key": f"need-group-{label}",
-            },
-        )
-        assert refused.status_code == 409, refused.text
-        assert refused.json()["error"]["code"] == "group_selection_required"
-        assert service.list_leases(actor)["data"] == []
-        _no_idempotency(service)
+    refused = client.post(
+        "/api/v2/leases",
+        json={
+            "project": "project-a",
+            "task": "need-group-omitted",
+            "gpu_count": 1,
+        },
+        headers={"X-ServerPilot-Actor": "test-agent"},
+    )
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["error"]["code"] == "group_selection_required"
+    assert service.list_leases(actor)["data"] == []
+    _no_idempotency(service)
 
 
 def test_generic_claims_same_host_false_spans_inside_one_group_or_ungrouped_fleet(
@@ -898,59 +863,41 @@ def test_generic_claims_same_host_false_spans_inside_one_group_or_ungrouped_flee
     grouped.state.service.ingest_observation(observation(endpoint_id="small-a", count=4))
     grouped.state.service.ingest_observation(observation(endpoint_id="small-b", count=4))
     grouped.state.service.ingest_observation(observation(endpoint_id="large-a", count=4))
-    client = TestClient(grouped)
-    headers = {"X-ServerPilot-Actor": "test-agent"}
-    refused = client.post(
-        "/api/v2/claims",
-        json={
-            "project_id": "project-a",
-            "task_ref": "cross-group",
-            "purpose": "must not mix groups",
-            "constraints": {"gpu_count": 8, "same_host": False, "placement": "pack"},
-        },
-        headers={**headers, "Idempotency-Key": "cross-group"},
-    )
-    assert refused.status_code == 409, refused.text
-    assert refused.json()["error"]["code"] == "group_selection_required"
     actor = grouped.state.service.local_actor("test-agent")
+    with pytest.raises(BrokerError) as refused:
+        grouped.state.service.create_request(
+            actor,
+            claim(task_ref="cross-group", gpu_count=8, same_host=False),
+            idempotency_key="cross-group",
+        )
+    assert refused.value.code == "group_selection_required"
     assert grouped.state.service.list_leases(actor)["data"] == []
     _no_idempotency(grouped.state.service)
-    intra = client.post(
-        "/api/v2/claims",
-        json={
-            "project_id": "project-a",
-            "task_ref": "intra-group",
-            "purpose": "span inside one group",
-            "constraints": {
-                "gpu_count": 8,
-                "same_host": False,
-                "placement": "pack",
-                "server_group_ids": ["group-small"],
-            },
-        },
-        headers={**headers, "Idempotency-Key": "intra-group"},
+    intra = grouped.state.service.create_request(
+        actor,
+        claim(
+            task_ref="intra-group",
+            gpu_count=8,
+            same_host=False,
+            server_group_ids=["group-small"],
+        ),
+        idempotency_key="intra-group",
     )
-    assert intra.status_code == 200, intra.text
     assert {
-        resource["endpoint"]["id"] for resource in intra.json()["lease"]["resources"]
+        resource["endpoint"]["id"] for resource in intra["lease"]["resources"]
     } == {"small-a", "small-b"}
 
     bare = build_app("claims-ungrouped")
     bare.state.service.ingest_observation(observation(endpoint_id="endpoint-a", count=4))
     bare.state.service.ingest_observation(observation(endpoint_id="endpoint-b", count=4))
-    spanning = TestClient(bare).post(
-        "/api/v2/claims",
-        json={
-            "project_id": "project-a",
-            "task_ref": "ungrouped-span",
-            "purpose": "span a fleet with no groups",
-            "constraints": {"gpu_count": 8, "same_host": False, "placement": "pack"},
-        },
-        headers={**headers, "Idempotency-Key": "ungrouped-span"},
+    bare_actor = bare.state.service.local_actor("test-agent")
+    spanning = bare.state.service.create_request(
+        bare_actor,
+        claim(task_ref="ungrouped-span", gpu_count=8, same_host=False),
+        idempotency_key="ungrouped-span",
     )
-    assert spanning.status_code == 200, spanning.text
     assert {
-        resource["endpoint"]["id"] for resource in spanning.json()["lease"]["resources"]
+        resource["endpoint"]["id"] for resource in spanning["lease"]["resources"]
     } == {"endpoint-a", "endpoint-b"}
 
 
@@ -985,27 +932,21 @@ def test_routine_exact_grouped_pin_implies_its_group(build_app) -> None:
     service = app.state.service
     service.ingest_observation(observation(endpoint_id="small-a", count=2))
     actor = service.local_actor("test-agent")
-    gpu_id = next(
-        item["id"] for item in service.list_gpus(actor)["data"] if item["endpoint_id"] == "small-a"
-    )
     refused = TestClient(app).post(
-        "/api/v2/claims",
+        "/api/v2/leases",
         json={
-            "project_id": "project-a",
-            "task_ref": "routine-exact",
-            "purpose": "exact grouped pin",
-            "constraints": {
-                "gpu_count": 1,
-                "placement": "exact",
-                "gpu_ids": [gpu_id],
-                "endpoint_ids": ["small-a"],
-            },
+            "project": "project-a",
+            "task": "routine-exact",
+            "gpu_count": 1,
+            "server_id": "small-a",
         },
-        headers={"X-ServerPilot-Actor": "test-agent", "Idempotency-Key": "routine-exact"},
+        headers={"X-ServerPilot-Actor": "test-agent"},
     )
     # Naming the server is a choice of machine and of its group with it.
     assert refused.status_code == 200, refused.text
-    assert [lease["gpu_ids"] for lease in service.list_leases(actor)["data"]] == [[gpu_id]]
+    leases = service.list_leases(actor)["data"]
+    assert len(leases) == 1
+    assert leases[0]["resources"][0]["endpoint"]["id"] == "small-a"
 
 
 def test_ungrouped_create_requires_workspace_and_typed_path_is_override(build_app) -> None:

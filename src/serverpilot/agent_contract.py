@@ -180,9 +180,6 @@ CURSOR_RULE_FRONTMATTER = (
     "---\ndescription: ServerPilot MCP usage — routine GPU allocation\nalwaysApply: true\n---\n"
 )
 POLICY_BLOCK_MARKERS = ("<!-- SERVERPILOT_GLOBAL_START -->", "<!-- SERVERPILOT_GLOBAL_END -->")
-# Global rule files written before the gpu-broker rename still carry the old
-# markers, and an install has to replace that block instead of adding a second.
-LEGACY_POLICY_BLOCK_MARKERS = ("<!-- GPU_BROKER_GLOBAL_START -->", "<!-- GPU_BROKER_GLOBAL_END -->")
 
 
 def render_mcp_instructions() -> str:
@@ -264,22 +261,14 @@ def policy_destination(client: str) -> Path | None:
 def merge_policy_block(existing: str, block: str) -> str:
     """Replace this contract's own block, leaving the rest of the file alone."""
 
-    current_start, current_end = POLICY_BLOCK_MARKERS
-    legacy_start, legacy_end = LEGACY_POLICY_BLOCK_MARKERS
-    current_count = existing.count(current_start)
-    legacy_count = existing.count(legacy_start)
-
-    if current_count != existing.count(current_end) or legacy_count != existing.count(legacy_end):
+    start, end = POLICY_BLOCK_MARKERS
+    count = existing.count(start)
+    if count != existing.count(end):
         raise ValueError("existing ServerPilot policy markers are incomplete")
-    if current_count > 1 or legacy_count > 1:
+    if count > 1:
         raise ValueError("existing ServerPilot policy markers are duplicated")
-    if current_count and legacy_count:
-        raise ValueError(
-            "existing ServerPilot policy markers are duplicated across legacy and current blocks"
-        )
 
-    if current_count or legacy_count:
-        start, end = (current_start, current_end) if current_count else (legacy_start, legacy_end)
+    if count:
         begin = existing.find(start)
         finish = existing.find(end)
         if finish < begin:

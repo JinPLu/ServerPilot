@@ -72,7 +72,6 @@ from serverpilot.schemas import (
     EndpointObservation,
     EndpointUpdate,
     JobSpec,
-    LeaseObservedBind,
     NodeObservation,
     RequestCreate,
     ResourceConstraints,
@@ -175,13 +174,6 @@ def _as_utc(value: datetime | None) -> datetime | None:
     if value is None:
         return None
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
-
-
-def _endpoint_address(endpoint: Endpoint) -> str:
-    """The name a person knows a server by, as the App prints it."""
-
-    host = f"[{endpoint.host}]" if ":" in endpoint.host and not endpoint.host.startswith("[") else endpoint.host
-    return f"{host}:{endpoint.port}"
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -542,7 +534,6 @@ class BrokerService:
                     keepalive_target_cpu_pct=configured_endpoint.keepalive_target_cpu_pct,
                     keepalive_target_memory_pct=configured_endpoint.keepalive_target_memory_pct,
                     labels_json=json_dump(configured_endpoint.labels),
-                    storage_group=configured_endpoint.storage_group,
                     server_group_id=assigned_group_id,
                     expected_gpu_count=configured_endpoint.expected_gpu_count,
                     expected_gpu_total_vram_mib=configured_endpoint.expected_gpu_total_vram_mib,
@@ -822,7 +813,6 @@ class BrokerService:
                         keepalive_target_cpu_pct=endpoint.keepalive_target_cpu_pct,
                         keepalive_target_memory_pct=endpoint.keepalive_target_memory_pct,
                         labels=json_load(endpoint.labels_json),
-                        storage_group=endpoint.storage_group,
                         server_group_id=endpoint.server_group_id,
                         expected_gpu_count=endpoint.expected_gpu_count,
                         expected_gpu_total_vram_mib=endpoint.expected_gpu_total_vram_mib,
@@ -870,7 +860,6 @@ class BrokerService:
                 keepalive_target_cpu_pct=endpoint.keepalive_target_cpu_pct,
                 keepalive_target_memory_pct=endpoint.keepalive_target_memory_pct,
                 labels=json_load(endpoint.labels_json),
-                storage_group=endpoint.storage_group,
                 server_group_id=endpoint.server_group_id,
                 expected_gpu_count=endpoint.expected_gpu_count,
                 expected_gpu_total_vram_mib=endpoint.expected_gpu_total_vram_mib,
@@ -958,28 +947,6 @@ class BrokerService:
         revision = session.get(Revision, 1)
         return revision.value if revision is not None else 0
 
-    def context_for_actor(self, actor_id: str) -> ActorContext:
-        """Resolve a previously registered loopback actor."""
-
-        def operation(session: Session) -> ActorContext:
-            if actor_id == SYSTEM_ACTOR_ID:
-                raise BrokerError(
-                    "reserved_system_identity",
-                    "the ServerPilot internal identity cannot be resolved for public use",
-                    status_code=403,
-                )
-            actor = session.get(Actor, actor_id)
-            if actor is None or not actor.enabled:
-                raise BrokerError("actor_disabled", "actor is disabled", status_code=403)
-            project_ids = frozenset(
-                session.scalars(
-                    select(ActorProject.project_id).where(ActorProject.actor_id == actor.id)
-                ).all()
-            )
-            return ActorContext(id=actor.id, role=actor.role, project_ids=project_ids)
-
-        return self._read(operation)
-
     def local_actor(self, actor_id: str) -> ActorContext:
         """Resolve a cooperative loopback label, never an administrator.
 
@@ -1053,31 +1020,6 @@ class BrokerService:
                 or lease.project_id == actor.session_project
             )
         return lease.actor_id == actor.id
-
-    @classmethod
-    def _require_lease_reassignment_authorization(
-        cls,
-        actor: ActorContext,
-        lease: Lease,
-        *,
-        operator_override: bool,
-    ) -> None:
-        """Authorize an owner move or an explicit human operator correction."""
-
-        if operator_override:
-            if actor.role not in {"operator", "admin"}:
-                raise BrokerError(
-                    "operator_role_required",
-                    "human lease correction requires an operator role",
-                    status_code=403,
-                )
-            return
-        if not cls._can_manage_lease(actor, lease):
-            raise BrokerError(
-                "lease_forbidden",
-                "cannot reassign another actor's GPU lease",
-                status_code=403,
-            )
 
     @staticmethod
     def _reject_generic_keepalive_mutation(lease: Lease) -> None:
@@ -1985,7 +1927,6 @@ class BrokerService:
             "keepalive_target_cpu_pct": endpoint.keepalive_target_cpu_pct,
             "keepalive_target_memory_pct": endpoint.keepalive_target_memory_pct,
             "labels": json_load(endpoint.labels_json),
-            "storage_group": endpoint.storage_group,
             "expected_gpu_count": endpoint.expected_gpu_count,
             "expected_gpu_total_vram_mib": endpoint.expected_gpu_total_vram_mib,
             "resource_kind": endpoint.resource_kind,
@@ -8440,50 +8381,6 @@ class BrokerService:
 
         return self._write(operation)
 
-    def record_lease_heartbeat(
-        self, actor: ActorContext, lease_id: str, *, keep_idle: bool = False
-    ) -> dict[str, Any]:
-        """Record that the holder of this lease is still there.
-
-        A holder asking the control plane about its own hold is the only
-        first-hand evidence that it still exists, and it is a call an agent
-        already makes, so nothing has to be added to an agent's routine for the
-        control plane to learn it.  ``_lease_liveness_age_seconds`` reads what
-        this writes.
-
-        A lease that is gone, settled, or somebody else's is answered rather
-        than refused: this rides on a status read, and a status read of an
-        already-released lease has to keep answering ``no_leased_gpus``.  It
-        deliberately writes no audit event and bumps no revision -- it changes
-        nothing another consumer reconciles against, and it arrives once per
-        status call.
-
-        ``keep_idle`` is the one exception. It postpones reclaiming idle cards
-        next to working ones, up to ``MAX_KEEP_IDLE_WINDOWS``, and each change
-        to that is audited, because it keeps cards away from everyone else.
-        """
-
-        self._require_role(actor, MUTATING_ROLES)
-
-        def operation(session: Session) -> dict[str, Any]:
-            lease = session.get(Lease, lease_id)
-            if lease is None or not self._can_manage_lease(actor, lease):
-                return {"lease_id": lease_id, "recorded": False}
-            if lease.state not in ACTIVE_LEASE_STATES:
-                return {"lease_id": lease_id, "recorded": False}
-            now = utcnow()
-            lease.last_heartbeat_at = now
-            result: dict[str, Any] = {
-                "lease_id": lease_id,
-                "recorded": True,
-                "last_heartbeat_at": _iso(now),
-            }
-            if keep_idle:
-                result["kept_idle"] = self._keep_idle_cards(session, lease, actor, now)
-            return result
-
-        return self._write(operation)
-
     def lease_process_targets(self, lease_id: str) -> dict[str, dict[str, Any]]:
         """What returning this task in the App ends, by server.
 
@@ -8635,236 +8532,6 @@ class BrokerService:
                     response=result,
                     now=now,
                 )
-            return result
-
-        return self._write(operation)
-
-    def _workload_reassignment_targets(
-        self,
-        session: Session,
-        actor: ActorContext,
-        lease_id: str,
-        gpu_ids: list[str],
-        *,
-        operator_override: bool,
-    ) -> tuple[Lease, list[LeaseResource], list[GPUDevice]]:
-        lease = session.get(Lease, lease_id)
-        if lease is None:
-            raise BrokerError("lease_not_found", "lease does not exist", status_code=404)
-        self._require_lease_reassignment_authorization(
-            actor,
-            lease,
-            operator_override=operator_override,
-        )
-        if lease.kind != "workload" or lease.state not in ACTIVE_LEASE_STATES:
-            raise BrokerError(
-                "workload_lease_required",
-                "only a current workload assignment can be moved",
-                status_code=409,
-            )
-        if self._plugin_allocation_payload(session, lease):
-            raise BrokerError("allocation_release_required", "该提供方按整个分配管理资源，不能逐卡改派", status_code=409)
-        current_resources = session.scalars(
-            select(LeaseResource).where(
-                LeaseResource.lease_id == lease.id,
-                LeaseResource.active.is_(True),
-            )
-        ).all()
-        if len(gpu_ids) != len(current_resources) or len(set(gpu_ids)) != len(gpu_ids):
-            raise BrokerError(
-                "gpu_count_mismatch",
-                "select the same number of distinct GPUs as the current task",
-                status_code=422,
-                details={"gpu_count": len(current_resources)},
-            )
-        target_gpus = [session.get(GPUDevice, gpu_id) for gpu_id in gpu_ids]
-        if any(gpu is None for gpu in target_gpus):
-            raise BrokerError(
-                "gpu_not_found",
-                "one or more selected GPUs do not exist",
-                status_code=404,
-            )
-        return lease, current_resources, [gpu for gpu in target_gpus if gpu is not None]
-
-    def keepalive_reclaim_request_for_reassignment(
-        self,
-        actor: ActorContext,
-        lease_id: str,
-        gpu_ids: list[str],
-        *,
-        operator_override: bool = False,
-    ) -> RequestCreate | None:
-        """Describe only the selected occupancy GPUs that block an APP move."""
-
-        self._require_role(actor, MUTATING_ROLES)
-
-        def operation(session: Session) -> RequestCreate | None:
-            lease, _current_resources, _target_gpus = self._workload_reassignment_targets(
-                session,
-                actor,
-                lease_id,
-                gpu_ids,
-                operator_override=operator_override,
-            )
-            occupied = session.scalars(
-                select(LeaseResource).where(
-                    LeaseResource.gpu_id.in_(gpu_ids),
-                    LeaseResource.active.is_(True),
-                    LeaseResource.lease_id != lease.id,
-                )
-            ).all()
-            if not occupied:
-                return None
-            keeper_gpu_ids: list[str] = []
-            for resource in occupied:
-                occupying_lease = session.get(Lease, resource.lease_id)
-                if occupying_lease is None or occupying_lease.kind != "keepalive":
-                    raise BrokerError(
-                        "gpu_already_assigned",
-                        "move or release the task already assigned to the selected GPU first",
-                        status_code=409,
-                        details={"gpu_ids": sorted({item.gpu_id for item in occupied})},
-                    )
-                keeper_gpu_ids.append(resource.gpu_id)
-            return RequestCreate.model_validate(
-                {
-                    "project_id": lease.project_id,
-                    "task_ref": f"reassign:{lease.id}",
-                    "purpose": "APP task GPU reassignment",
-                    "constraints": {
-                        "gpu_count": len(keeper_gpu_ids),
-                        "gpu_ids": sorted(keeper_gpu_ids),
-                        "placement": "exact",
-                    },
-                }
-            )
-
-        return self._read(operation)
-
-    def reassign_lease_gpus(
-        self,
-        actor: ActorContext,
-        lease_id: str,
-        gpu_ids: list[str],
-        *,
-        idempotency_key: str,
-        operator_override: bool = False,
-    ) -> dict[str, Any]:
-        """Move a workload assignment to the exact GPUs chosen in the APP.
-
-        This changes ServerPilot's assignment only. The operator or owning Agent
-        restarts the workload with the returned CUDA selectors.
-        """
-
-        self._require_role(actor, MUTATING_ROLES)
-
-        def operation(session: Session) -> dict[str, Any]:
-            lease, current_resources, target_gpus = self._workload_reassignment_targets(
-                session,
-                actor,
-                lease_id,
-                gpu_ids,
-                operator_override=operator_override,
-            )
-            existing = self._idempotent(
-                session, actor=actor, action="lease.gpus.reassign", key=idempotency_key
-            )
-            if existing is not None:
-                return existing
-            occupied = session.scalars(
-                select(LeaseResource).where(
-                    LeaseResource.gpu_id.in_(gpu_ids),
-                    LeaseResource.active.is_(True),
-                    LeaseResource.lease_id != lease.id,
-                )
-            ).all()
-            if occupied:
-                raise BrokerError(
-                    "gpu_already_assigned",
-                    "move or release the task already assigned to the selected GPU first",
-                    status_code=409,
-                    details={"gpu_ids": sorted({item.gpu_id for item in occupied})},
-                )
-
-            now = utcnow()
-            before = self._lease_dict(session, lease)
-            for resource in current_resources:
-                resource.active = False
-                resource.released_at = now
-            session.flush()
-            for gpu_id in gpu_ids:
-                resource = session.scalar(
-                    select(LeaseResource).where(
-                        LeaseResource.lease_id == lease.id,
-                        LeaseResource.gpu_id == gpu_id,
-                    )
-                )
-                if resource is None:
-                    session.add(
-                        LeaseResource(
-                            lease_id=lease.id,
-                            gpu_id=gpu_id,
-                            active=True,
-                            released_at=None,
-                        )
-                    )
-                else:
-                    resource.active = True
-                    resource.released_at = None
-            session.execute(delete(WorkloadBinding).where(WorkloadBinding.lease_id == lease.id))
-            session.execute(
-                delete(LeaseEndpointCommitment).where(LeaseEndpointCommitment.lease_id == lease.id)
-            )
-            constraints = self._lease_constraints(lease)
-            endpoint_ids = sorted({gpu.endpoint_id for gpu in target_gpus})
-            for endpoint_id in endpoint_ids:
-                session.add(
-                    LeaseEndpointCommitment(
-                        lease_id=lease.id,
-                        endpoint_id=endpoint_id,
-                        cpu_cores=constraints.cpu_cores or 0.0,
-                        memory_mib=constraints.memory_mib or 0,
-                        created_at=now,
-                    )
-                )
-            lease.constraints_json = json_dump(
-                constraints.model_copy(
-                    update={
-                        "gpu_ids": list(gpu_ids),
-                        "endpoint_ids": endpoint_ids,
-                        "placement": "exact",
-                    }
-                ).model_dump(mode="json")
-            )
-            self._sync_direct_allocations(session, lease, target_gpus, now)
-            revision = self._bump_revision(session, now)
-            session.flush()
-            event = self._audit(
-                session,
-                actor_id=actor.id,
-                action="lease.gpus_reassigned",
-                resource_type="lease",
-                resource_id=lease.id,
-                result="success",
-                before=before,
-                after=self._lease_dict(session, lease),
-                summary={"gpu_ids": gpu_ids},
-                now=now,
-            )
-            result = {
-                "event_id": event.id,
-                "snapshot_revision": revision,
-                "lease": self._lease_dict(session, lease),
-                "restart_required": True,
-            }
-            self._remember_idempotency(
-                session,
-                actor=actor,
-                action="lease.gpus.reassign",
-                key=idempotency_key,
-                response=result,
-                now=now,
-            )
             return result
 
         return self._write(operation)
@@ -9186,174 +8853,6 @@ class BrokerService:
                 session,
                 actor=actor,
                 action="lease.empty.release",
-                key=idempotency_key,
-                response=result,
-                now=now,
-            )
-            return result
-
-        return self._write(operation)
-
-    def bind_observed_workload(
-        self,
-        actor: ActorContext,
-        lease_id: str,
-        binding: LeaseObservedBind,
-        *,
-        idempotency_key: str,
-    ) -> dict[str, Any]:
-        """Bind fresh collector-observed processes for the caller's active lease.
-
-        This never starts, stops, or selects a remote process. It only records
-        the identities already observed on every GPU held by the specified
-        lease, allowing the regular reconciliation loop to distinguish the
-        caller's workload from an unmanaged process.
-        """
-
-        self._require_role(actor, MUTATING_ROLES)
-
-        def operation(session: Session) -> dict[str, Any]:
-            lease = session.get(Lease, lease_id)
-            if lease is None:
-                raise BrokerError("lease_not_found", "lease does not exist", status_code=404)
-            self._reject_generic_keepalive_mutation(lease)
-            existing = self._idempotent(
-                session, actor=actor, action="lease.bind_observed", key=idempotency_key
-            )
-            if existing is not None:
-                return existing
-            if not self._can_manage_lease(actor, lease):
-                raise BrokerError(
-                    "lease_forbidden", "cannot bind another actor's lease", status_code=403
-                )
-            if lease.state not in {"HELD", "ACTIVE", "CONFLICT"}:
-                raise BrokerError(
-                    "lease_not_bindable",
-                    "当前状态不能绑定这个 GPU 租约",
-                    status_code=409,
-                )
-            was_conflict = lease.state == "CONFLICT"
-            conflict_before = self._lease_dict(session, lease) if was_conflict else None
-            gpu_ids = session.scalars(
-                select(LeaseResource.gpu_id).where(
-                    LeaseResource.lease_id == lease.id, LeaseResource.active.is_(True)
-                )
-            ).all()
-            if not gpu_ids:
-                raise BrokerError("lease_has_no_resources", "这个租约没有活动 GPU", status_code=409)
-            now = utcnow()
-            processes = session.scalars(
-                select(ProcessObservation)
-                .where(
-                    ProcessObservation.gpu_id.in_(gpu_ids),
-                    ProcessObservation.active.is_(True),
-                )
-                .order_by(ProcessObservation.gpu_id, ProcessObservation.pid)
-            ).all()
-            observed_gpu_ids = {process.gpu_id for process in processes}
-            missing_gpu_ids = sorted(set(gpu_ids).difference(observed_gpu_ids))
-            if missing_gpu_ids:
-                raise BrokerError(
-                    "workload_process_not_observed",
-                    "每张已分配 GPU 都检测到新的任务进程后才能完成绑定",
-                    status_code=409,
-                    details={"missing_gpu_ids": missing_gpu_ids},
-                )
-            process_keys = sorted({self._process_key(process) for process in processes})
-            run_id = binding.run_id or f"explicit:lease:{lease.id}"
-            revision = self._bump_revision(session, now)
-            if binding.run_id is None:
-                collector_bindings = session.scalars(
-                    select(WorkloadBinding).where(
-                        WorkloadBinding.lease_id == lease.id,
-                        WorkloadBinding.run_id.in_(
-                            {f"collector:lease:{lease.id}", f"lease:{lease.id}"}
-                        ),
-                    )
-                ).all()
-                for collector_binding in collector_bindings:
-                    session.delete(collector_binding)
-                if collector_bindings:
-                    session.flush()
-            existing_binding = session.scalar(
-                select(WorkloadBinding).where(
-                    WorkloadBinding.lease_id == lease.id, WorkloadBinding.run_id == run_id
-                )
-            )
-            if existing_binding is None:
-                session.add(
-                    WorkloadBinding(
-                        lease_id=lease.id,
-                        run_id=run_id,
-                        process_keys_json=json_dump(process_keys),
-                        created_at=now,
-                    )
-                )
-            else:
-                existing_binding.process_keys_json = json_dump(process_keys)
-            should_promote = lease.state in {"HELD", "CONFLICT"}
-            if was_conflict:
-                # A lease owner explicitly confirming the current, freshly
-                # observed process identities is the safe recovery action for
-                # an attribution conflict. It changes no remote workload;
-                # the lease remains blocked by any future unknown process.
-                lease.state = "HELD"
-                self._audit(
-                    session,
-                    actor_id=actor.id,
-                    action="lease.conflict_resolved",
-                    resource_type="lease",
-                    resource_id=lease.id,
-                    result="success",
-                    before=conflict_before,
-                    after=self._lease_dict(session, lease),
-                    summary={"source": "collector_observed", "run_id": run_id},
-                    now=now,
-                )
-            if should_promote:
-                before_activation = (
-                    conflict_before if was_conflict else self._lease_dict(session, lease)
-                )
-                lease.state = "ACTIVE"
-                lease.activated_at = lease.activated_at or now
-                lease.last_heartbeat_at = now
-                self._audit(
-                    session,
-                    actor_id=actor.id,
-                    action="lease.activated",
-                    resource_type="lease",
-                    resource_id=lease.id,
-                    result="success",
-                    before=before_activation,
-                    after=self._lease_dict(session, lease),
-                    summary={"activation": "observed_workload_bind", "run_id": run_id},
-                    now=now,
-                )
-            event = self._audit(
-                session,
-                actor_id=actor.id,
-                action="lease.workload_bound",
-                resource_type="lease",
-                resource_id=lease.id,
-                result="success",
-                after={"run_id": run_id, "process_key_count": len(process_keys)},
-                summary={
-                    "source": "collector_observed",
-                    "gpu_count": len(gpu_ids),
-                    "resolved_conflict": was_conflict,
-                },
-                now=now,
-            )
-            result = {
-                "event_id": event.id,
-                "snapshot_revision": revision,
-                "lease": self._lease_dict(session, lease),
-                "conflict_resolved": was_conflict,
-            }
-            self._remember_idempotency(
-                session,
-                actor=actor,
-                action="lease.bind_observed",
                 key=idempotency_key,
                 response=result,
                 now=now,
@@ -9948,7 +9447,6 @@ class BrokerService:
                 keepalive_adapter_id=endpoint_data.keepalive_adapter_id,
                 keepalive_policy=endpoint_data.keepalive_policy,
                 labels_json=json_dump(endpoint_data.labels),
-                storage_group=endpoint_data.storage_group,
                 server_group_id=endpoint_data.server_group_id,
                 expected_gpu_count=endpoint_data.expected_gpu_count,
                 expected_gpu_total_vram_mib=endpoint_data.expected_gpu_total_vram_mib,

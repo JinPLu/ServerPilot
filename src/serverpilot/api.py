@@ -12,7 +12,7 @@ import re
 import threading
 import time
 from collections import defaultdict, deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -45,14 +45,12 @@ from serverpilot.schemas import (
     HeartbeatBody,
     JobCancelBody,
     JobsBody,
-    LeaseGPUAssignment,
     ReleaseBody,
     RequestCreate,
     ResizeBody,
     ServerGroupCreate,
     ServerGroupUpdate,
     SessionOpen,
-    TakeOverBody,
 )
 from serverpilot.service import (
     SYSTEM_ACTOR_ID,
@@ -334,20 +332,6 @@ def _public_keepalive_result(
         "snapshot_revision": snapshot_revision,
         "keepalive": public,
     }
-
-
-def _plugin_overlay_gpu_ids(endpoint_id: str, overlay: Mapping[str, Any]) -> list[str]:
-    gpus = overlay.get("gpus")
-    if not isinstance(gpus, list):
-        return []
-    gpu_ids: list[str] = []
-    for item in gpus:
-        if not isinstance(item, dict):
-            continue
-        uuid = item.get("gpu_uuid")
-        if isinstance(uuid, str) and uuid:
-            gpu_ids.append(f"{endpoint_id}:{uuid}")
-    return gpu_ids
 
 
 def claim_candidate_endpoint_ids(
@@ -1528,31 +1512,6 @@ def create_app(
             max_points=points,
         )
 
-    @app.get("/api/v2/gpus")
-    def gpus(
-        actor: ApiActor,
-        state: str | None = None,
-        endpoint_id: str | None = None,
-        only_available: bool = False,
-        compact: bool = False,
-    ) -> dict[str, Any]:
-        return service.list_gpus(
-            actor,
-            state=state,
-            endpoint_id=endpoint_id,
-            only_available=only_available,
-            compact=compact,
-        )
-
-    @app.get("/api/v2/leases")
-    def leases(actor: ApiActor) -> dict[str, Any]:
-        return service.list_leases(actor)
-
-
-    @app.get("/api/v2/events")
-    def events(actor: ApiActor, after_id: int = 0, limit: int = 200) -> dict[str, Any]:
-        return service.list_events(actor, after_id=after_id, limit=limit)
-
     @app.get("/api/v2/settings/collector")
     def collector_settings(actor: ApiActor) -> dict[str, Any]:
         return service.collector_settings(actor)
@@ -1767,13 +1726,6 @@ def create_app(
     def my_leases(actor: ApiActor, project: str | None = None) -> dict[str, Any]:
         return service.agent_leases(actor, project)
 
-    @app.post("/api/v2/leases/take-over")
-    def take_over(body: TakeOverBody, actor: ApiActor) -> dict[str, Any]:
-        return service.take_over_lease(
-            actor, lease_id=body.lease_id, task=body.task, project_id=body.project,
-            reason=body.reason, force=body.force,
-        )
-
     @app.post("/api/v2/leases/{lease_id}/resize")
     async def resize_lease(lease_id: str, body: ResizeBody, actor: ApiActor) -> dict[str, Any]:
         return await change_cards(
@@ -1786,20 +1738,6 @@ def create_app(
     def release_v2(lease_id: str, body: ReleaseBody, actor: ApiActor) -> dict[str, Any]:
         return service.release_lease(
             actor, lease_id, reason=RELEASE_REASONS[body.outcome], idempotency_key=None
-        )
-
-    @app.post("/api/v2/claims")
-    async def claim_now(
-        request_data: RequestCreate,
-        actor: ApiActor,
-        idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
-    ) -> dict[str, Any]:
-        """Create an immediate claim, reclaiming only its selected keepers once."""
-
-        return await claim_request_now(
-            actor,
-            request_data,
-            idempotency_key=_idempotency_key(idempotency_key),
         )
 
     @app.post("/api/v2/operator/leases/{lease_id}/release")
@@ -1871,86 +1809,7 @@ def create_app(
             await shared_collector.collect_selected(service, endpoints)
         return {**released, "stopped_processes": stopped}
 
-    async def apply_lease_gpu_reassignment(
-        actor: ActorContext,
-        lease_id: str,
-        assignment: LeaseGPUAssignment,
-        *,
-        mutation_key: str,
-        operator_override: bool,
-    ) -> dict[str, Any]:
-        endpoint_ids = {
-            endpoint.id for endpoint in await service.in_domain(service.collector_endpoints)
-        }
-        async with keepalive_endpoint_locks(endpoint_ids):
-            try:
-                return await service.in_domain(
-                    service.reassign_lease_gpus,
-                    actor,
-                    lease_id,
-                    assignment.gpu_ids,
-                    idempotency_key=mutation_key,
-                    operator_override=operator_override,
-                )
-            except BrokerError as exc:
-                if exc.code != "gpu_already_assigned":
-                    raise
-                reclaim_request = await service.in_domain(
-                    service.keepalive_reclaim_request_for_reassignment,
-                    actor,
-                    lease_id,
-                    assignment.gpu_ids,
-                    operator_override=operator_override,
-                )
-                if reclaim_request is None:
-                    raise exc
-                reassigned = await reclaim_keepalive_for_claim(
-                    actor,
-                    lambda: reclaim_request,
-                    functools.partial(
-                        service.in_domain,
-                        service.reassign_lease_gpus,
-                        actor,
-                        lease_id,
-                        assignment.gpu_ids,
-                        idempotency_key=mutation_key,
-                        operator_override=operator_override,
-                    ),
-                    idempotency_key=mutation_key,
-                    locked_endpoint_ids=endpoint_ids,
-                )
-                if reassigned is None:
-                    raise exc
-                return reassigned
-
-    @app.patch("/api/v2/operator/leases/{lease_id}/gpus")
-    async def operator_reassign_lease_gpus(
-        request: Request,
-        lease_id: str,
-        assignment: LeaseGPUAssignment,
-        idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
-    ) -> dict[str, Any]:
-        """Human GPU reassignment correction surface for the loopback App."""
-
-        if request.headers.get("x-serverpilot-client") != "desktop-app":
-            raise BrokerError(
-                "operator_client_required",
-                "human lease correction is only available to the local App",
-                status_code=403,
-            )
-        label = request.headers.get("x-serverpilot-actor", "human").strip() or "human"
-        local = await service.in_domain(service.local_actor, label)
-        actor = ActorContext(id=local.id, role="operator", project_ids=local.project_ids)
-        return await apply_lease_gpu_reassignment(
-            actor,
-            lease_id,
-            assignment,
-            mutation_key=_idempotency_key(idempotency_key),
-            operator_override=True,
-        )
-
     @app.post("/api/v2/endpoints/{endpoint_id}/leases/{lease_id}/release-empty")
-    @app.post("/api/v2/endpoints/{endpoint_id}/conflicted-leases/{lease_id}/release-empty")
     async def release_empty_conflicted_lease(
         endpoint_id: str,
         lease_id: str,

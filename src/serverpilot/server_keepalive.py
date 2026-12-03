@@ -706,10 +706,6 @@ class LocalKeepaliveController:
         return self.state_directory / "workers.v3.json"
 
     @property
-    def _legacy_state_path(self) -> Path:
-        return self.state_directory / "workers.v2.json"
-
-    @property
     def _lock_path(self) -> Path:
         return self.state_directory / "control.lock"
 
@@ -727,14 +723,6 @@ class LocalKeepaliveController:
             os.close(descriptor)
 
     def _read_identities(self) -> dict[str, KeepaliveProcessIdentity]:
-        # Never inspect or remove a v2 state file: its PID-only identity format
-        # is not safe to reconcile.  Refuse all operations until an operator
-        # handles the legacy file explicitly.
-        if self._legacy_state_path.exists():
-            raise RuntimeError(
-                "legacy keepalive worker state workers.v2.json is present; "
-                f"schema version mismatch: expected {KEEPALIVE_SCHEMA_VERSION}"
-            )
         try:
             value = json.loads(self._state_path.read_text(encoding="utf-8"))
         except FileNotFoundError:
