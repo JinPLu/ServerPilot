@@ -14,31 +14,16 @@ struct NativeBrokerRoot: View {
     @ObservedObject var store: BrokerStore
     @ObservedObject private var contrast = ContrastState.shared
     @State private var showAddServer = false
-    @State private var showClaim = false
     @State private var groupSheet: ServerGroupSheetMode?
-    @State private var claimInitialEndpointID = ""
     @State private var selectedEndpointDetailID: String?
     @State private var editingEndpointID: String?
-    @State private var selectedDashboardSection: DashboardSection
+    @State private var selectedDashboardSection: DashboardSection = .overview
     /// nil is every server; "" is the servers outside any group.
     @State private var selectedGroupID: String?
     @State private var resourceFilter: EndpointFilter = .all
 
     init(store: BrokerStore) {
         self.store = store
-#if DEBUG || DESKTOP_FIXTURES
-        let requested = ProcessInfo.processInfo.environment["SERVERPILOT_DESKTOP_SECTION"]
-        let initialSection: DashboardSection = switch requested {
-        case "server-pool": .resources
-        case "resource-usage", "leases": .leases
-        case "overview": .overview
-        case "settings": .settings
-        default: .overview
-        }
-        _selectedDashboardSection = State(initialValue: initialSection)
-#else
-        _selectedDashboardSection = State(initialValue: .overview)
-#endif
     }
 
     private var selectedEndpointSelection: Binding<StableRecordSelection?> {
@@ -53,32 +38,6 @@ struct NativeBrokerRoot: View {
             get: { editingEndpointID.map(StableRecordSelection.init(id:)) },
             set: { editingEndpointID = $0?.id }
         )
-    }
-
-    private func openFixtureDetailIfRequested(endpointIDs: [String]) {
-#if DEBUG || DESKTOP_FIXTURES
-        guard
-            selectedEndpointDetailID == nil,
-            let requestedID = ProcessInfo.processInfo.environment["SERVERPILOT_DESKTOP_SELECTED_ENDPOINT"],
-            endpointIDs.contains(requestedID)
-        else { return }
-        selectedEndpointDetailID = requestedID
-#endif
-    }
-
-    /// Fixture captures open the server group sheet the way the sidebar does:
-    /// `create`, `list`, or `edit:<group id>`.
-    private func openFixtureGroupSheetIfRequested() {
-#if DEBUG || DESKTOP_FIXTURES
-        guard let requested = ProcessInfo.processInfo.environment["SERVERPILOT_DESKTOP_GROUP_SHEET"] else { return }
-        if requested == "create" {
-            groupSheet = .create
-        } else if requested == "list" {
-            groupSheet = .list
-        } else if requested.hasPrefix("edit:") {
-            groupSheet = .edit(String(requested.dropFirst("edit:".count)))
-        }
-#endif
     }
 
     var body: some View {
@@ -121,20 +80,12 @@ struct NativeBrokerRoot: View {
                         store: store,
                         selectedSection: selectedDashboardSection,
                         addServer: { showAddServer = true },
-                        claimGPU: {
-                            claimInitialEndpointID = ""
-                            showClaim = true
-                        },
                         refresh: store.reload
                     )
                     .fixedSize(horizontal: false, vertical: true)
                     DashboardView(
                         store: store,
                         addServer: { showAddServer = true },
-                        claimGPU: {
-                            claimInitialEndpointID = ""
-                            showClaim = true
-                        },
                         manageGroups: { groupSheet = .list },
                         openEndpoint: { endpoint in
                             selectedEndpointDetailID = endpoint.id
@@ -157,9 +108,6 @@ struct NativeBrokerRoot: View {
         .sheet(isPresented: $showAddServer) {
             AddServerSheet(store: store)
         }
-        .sheet(isPresented: $showClaim) {
-            ClaimSheet(store: store, initialEndpointID: claimInitialEndpointID)
-        }
         .sheet(item: $groupSheet) { opening in
             ManageServerGroupsSheet(store: store, opening: opening)
         }
@@ -167,11 +115,6 @@ struct NativeBrokerRoot: View {
             ServerDetailSheet(
                 store: store,
                 endpointID: selection.id,
-                claim: {
-                    selectedEndpointDetailID = nil
-                    claimInitialEndpointID = selection.id
-                    showClaim = true
-                },
                 edit: {
                     selectedEndpointDetailID = nil
                     DispatchQueue.main.async {
@@ -188,20 +131,11 @@ struct NativeBrokerRoot: View {
                 }
             }
         }
-        .onAppear {
-            openFixtureDetailIfRequested(endpointIDs: store.snapshot.endpoints.map(\.id))
-            openFixtureGroupSheetIfRequested()
-        }
         .onReceive(NotificationCenter.default.publisher(for: .serverPilotOpenSettings)) { _ in
             selectedGroupID = nil
             selectedDashboardSection = .settings
         }
-        .onReceive(NotificationCenter.default.publisher(for: .serverPilotRequestClaim)) { _ in
-            claimInitialEndpointID = ""
-            showClaim = true
-        }
         .onChange(of: store.snapshot.endpoints.map(\.id)) { _, endpointIDs in
-            openFixtureDetailIfRequested(endpointIDs: endpointIDs)
             if let selectedEndpointDetailID, !endpointIDs.contains(selectedEndpointDetailID) {
                 self.selectedEndpointDetailID = nil
             }
@@ -381,7 +315,6 @@ private struct AppToolbar: View {
     @ObservedObject var store: BrokerStore
     let selectedSection: DashboardSection
     let addServer: () -> Void
-    let claimGPU: () -> Void
     let refresh: () -> Void
 
     var body: some View {
@@ -424,21 +357,10 @@ private struct AppToolbar: View {
                 Button(action: addServer) {
                     Text("添加服务器")
                 }
-                .buttonStyle(SecondaryActionButtonStyle())
+                .buttonStyle(PrimaryActionButtonStyle())
                 .disabled(!store.allowsMutations)
                 .help(store.allowsMutations ? "添加服务器到本机资源池" : store.mutationUnavailableReason)
                 .accessibilityLabel("添加服务器")
-            }
-            if [.overview, .resources, .leases].contains(selectedSection) {
-                Button(action: claimGPU) {
-                    Text("申请 GPU")
-                }
-                .buttonStyle(PrimaryActionButtonStyle())
-                .disabled(!store.allowsMutations || store.snapshot.operationalEndpoints.isEmpty)
-                .help(claimHelp)
-                .accessibilityLabel("申请 GPU")
-                .accessibilityHint(claimHint)
-                .accessibilityValue(claimHint)
             }
         }
         .padding(.horizontal, 24)
@@ -477,19 +399,6 @@ private struct AppToolbar: View {
         case .leases: return "任务"
         case .settings: return "设置"
         }
-    }
-
-    private var claimHelp: String {
-        if !store.allowsMutations { return store.mutationUnavailableReason }
-        if store.snapshot.operationalEndpoints.isEmpty { return "请先添加服务器" }
-        if store.snapshot.serverGroups.isEmpty { return "申请空闲 GPU" }
-        return "先选择服务器组，由控制面在组内选择服务器"
-    }
-
-    private var claimHint: String {
-        store.snapshot.serverGroups.isEmpty
-            ? "申请空闲 GPU"
-            : "先选择服务器组，由控制面在组内选择服务器"
     }
 }
 

@@ -54,7 +54,6 @@ struct FeedbackBanner: View {
 private struct MenuBarPopover: View {
     @ObservedObject var store: BrokerStore
     let openWindow: () -> Void
-    let requestClaim: () -> Void
 
     private var summary: ResourceSummary { store.snapshot.summary }
     private var servers: [EndpointRecord] { serverFleets(in: store.snapshot).flatMap(\.servers) }
@@ -76,11 +75,8 @@ private struct MenuBarPopover: View {
                     .background(DesignTokens.surface, in: RoundedRectangle(cornerRadius: DesignTokens.Radius.panel + 4, style: .continuous))
             }
             HStack(spacing: 8) {
-                Button("申请 GPU", action: requestClaim)
-                    .buttonStyle(PrimaryActionButtonStyle())
-                    .disabled(!store.allowsMutations || store.snapshot.operationalEndpoints.isEmpty)
                 Button("打开 ServerPilot", action: openWindow)
-                    .buttonStyle(SecondaryActionButtonStyle())
+                    .buttonStyle(PrimaryActionButtonStyle())
                 Spacer(minLength: 0)
                 Button {
                     NSApp.terminate(nil)
@@ -190,11 +186,6 @@ final class StatusItemController: NSObject {
             openWindow: { [weak self] in
                 self?.popover.performClose(nil)
                 openWindow()
-            },
-            requestClaim: { [weak self] in
-                self?.popover.performClose(nil)
-                openWindow()
-                NotificationCenter.default.post(name: .serverPilotRequestClaim, object: nil)
             }
         ))
     }

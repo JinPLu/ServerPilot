@@ -92,39 +92,4 @@ public enum FixtureSnapshots {
         }
         return history
     }
-
-    /// What a live store fetches beside the state: the trend lines. Separate
-    /// from the state fixture for the same reason history is.
-    public static func loadDashboardExtras(from url: URL) throws -> UtilizationTrends {
-        let data = try Data(contentsOf: url)
-        guard
-            let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-            let payload = object["trends"] as? [String: Any],
-            let trends = UtilizationTrends(payload: payload)
-        else {
-            throw FixtureSnapshotError.invalid(url)
-        }
-        return trends
-    }
-}
-
-/// A deterministic, in-process history endpoint for desktop visual fixtures.
-/// It accepts exactly one endpoint/range pair and never reaches a real service.
-public final class FixtureEndpointTelemetryHistoryClient: BrokerEndpointTelemetryHistoryClient {
-    private let fixture: EndpointTelemetryHistory
-
-    public init(history: EndpointTelemetryHistory) {
-        fixture = history
-    }
-
-    public func history(
-        endpointID: String,
-        range: EndpointTelemetryRange,
-        actorID: String
-    ) async throws -> EndpointTelemetryHistory {
-        guard fixture.endpointID == endpointID, fixture.range == range else {
-            throw BrokerRefreshError.invalidSnapshot
-        }
-        return fixture
-    }
 }

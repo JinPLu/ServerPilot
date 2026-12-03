@@ -23,7 +23,7 @@ public struct ServiceInfo: Equatable, Sendable {
     public static let fixture = ServiceInfo(
         schemaVersion: "v1",
         version: "fixture",
-        capabilities: ["instant_claims", "endpoint_update", "endpoint_delete", "endpoint_keepalive", "endpoint_conflict_cleanup", "operator_lease_release", "operator_lease_reassignment", "collector_settings", "telemetry_recent_averages", "observation_profiles", "server_group_crud"]
+        capabilities: ["control_plane_state", "endpoint_update", "endpoint_delete", "endpoint_keepalive", "endpoint_conflict_cleanup", "operator_lease_release", "collector_settings", "telemetry_recent_averages", "observation_profiles", "server_group_crud"]
     )
 
     public var supportsEndpointUpdate: Bool {
@@ -48,10 +48,6 @@ public struct ServiceInfo: Equatable, Sendable {
 
     public var supportsOperatorLeaseRelease: Bool {
         supports("operator_lease_release")
-    }
-
-    public var supportsOperatorLeaseReassignment: Bool {
-        supports("operator_lease_reassignment")
     }
 
     public var supportsCollectorSettings: Bool {
@@ -1582,58 +1578,6 @@ public struct LeaseRecord: Identifiable, Equatable, Sendable {
         }
     }
 
-}
-
-public struct ClaimSubmissionResult: Equatable, Sendable {
-    public let allocated: Bool
-    public let message: String
-    public let allocations: [ResourceAllocationRecord]
-
-    public init(allocated: Bool, message: String, allocations: [ResourceAllocationRecord]) {
-        self.allocated = allocated
-        self.message = message
-        self.allocations = allocations
-    }
-}
-
-public struct ClaimDraft: Equatable, Sendable {
-    public var projectID: String
-    public var taskReference: String
-    public var purpose: String
-    public var gpuCount: Int
-    public var durationSeconds: Int
-    public var endpointID: String
-    public var serverGroupID: String?
-    public var minimumCPUCores: Double?
-    public var minimumMemoryMiB: Int?
-    public var minimumTotalVRAMMiB: Int?
-    public var minimumFreeVRAMMiB: Int?
-
-    public init(
-        projectID: String,
-        taskReference: String,
-        purpose: String,
-        gpuCount: Int,
-        durationSeconds: Int,
-        endpointID: String,
-        serverGroupID: String? = nil,
-        minimumCPUCores: Double? = nil,
-        minimumMemoryMiB: Int? = nil,
-        minimumTotalVRAMMiB: Int? = nil,
-        minimumFreeVRAMMiB: Int? = nil
-    ) {
-        self.projectID = projectID
-        self.taskReference = taskReference
-        self.purpose = purpose
-        self.gpuCount = gpuCount
-        self.durationSeconds = durationSeconds
-        self.endpointID = endpointID
-        self.serverGroupID = serverGroupID
-        self.minimumCPUCores = minimumCPUCores
-        self.minimumMemoryMiB = minimumMemoryMiB
-        self.minimumTotalVRAMMiB = minimumTotalVRAMMiB
-        self.minimumFreeVRAMMiB = minimumFreeVRAMMiB
-    }
 }
 
 public struct EndpointDraft: Equatable, Sendable {

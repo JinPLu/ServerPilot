@@ -71,7 +71,6 @@ def test_identity_changes_with_runtime_and_desktop_inputs_but_not_location(tmp_p
     "desktop/ServerPilotCore/Sources/Core/Models.swift",
     "desktop/Info.plist",
     "desktop/assets/ServerPilot.icns",
-    "desktop/Fixtures/dashboard.json",
     "configs/inventory.yaml",
 ])
 def test_packaged_inputs_all_participate_in_app_identity(tmp_path: Path, relative: str) -> None:
@@ -81,6 +80,21 @@ def test_packaged_inputs_all_participate_in_app_identity(tmp_path: Path, relativ
     path.write_bytes(path.read_bytes() + b"changed")
 
     assert bundle.build_identity(tmp_path)["app_build_id"] != original["app_build_id"]
+
+
+def test_fixtures_do_not_participate_in_app_identity_and_are_rejected_in_bundle(tmp_path: Path) -> None:
+    root, home, system_apps = tmp_path / "repo", tmp_path / "home", tmp_path / "Applications"
+    _checkout(root)
+    original = bundle.build_identity(root)
+    (root / "desktop/Fixtures/dashboard.json").write_bytes(b'{"changed": true}\n')
+    assert bundle.build_identity(root)["app_build_id"] == original["app_build_id"]
+
+    app = _app(root / "ServerPilot.app", identity=original)
+    fixtures_dir = app / "Contents/Resources/Fixtures"
+    fixtures_dir.mkdir(parents=True)
+    (fixtures_dir / "dashboard.json").write_bytes(b"{}\n")
+    with pytest.raises(bundle.BundleError, match="must not bundle Fixtures"):
+        bundle.verify_bundle(root, home, system_apps)
 
 
 def test_duplicate_discovery_includes_nested_and_external_apps_without_following_links(tmp_path: Path) -> None:

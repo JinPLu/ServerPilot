@@ -801,53 +801,6 @@ import Testing
 
     }
 
-    @Test func testHumanTaskGPUReassignmentUsesExactPatchRoute() async throws {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [StateRouteURLProtocol.self]
-        let mutationSession = URLSession(configuration: configuration)
-        let snapshot = try Self.snapshot(named: "1")
-        let lease = try #require(LeaseRecord(raw: [
-            "id": "lease-manual-move",
-            "actor_id": "agent-a",
-            "project_id": "project-a",
-            "kind": "workload",
-            "state": "HELD",
-            "gpu_ids": ["fixture-1:GPU-old"],
-        ]))
-        let store = BrokerStore(
-            actorID: "human",
-            refreshTimeoutSeconds: 1,
-            refreshIntervalSeconds: 0,
-            mutationSession: mutationSession
-        )
-        StateRouteURLProtocol.responseData = try JSONSerialization.data(
-            withJSONObject: ["snapshot_revision": 103]
-        )
-        defer { StateRouteURLProtocol.reset() }
-        store.connectForTesting(
-            snapshotClient: RepeatingClient(snapshot),
-            serviceInfo: ServiceInfo(schemaVersion: "v1", capabilities: []),
-            baseURL: URL(string: "http://broker.test/")!
-        )
-        try await waitUntil { store.freshness == .fresh && !store.isRefreshing }
-
-        let recorder = CompletionRecorder()
-        store.reassignLease(lease, gpuIDs: ["fixture-1:GPU-new"]) { success, message in
-            recorder.success = success
-            recorder.message = message
-        }
-
-        try await waitUntil { recorder.success != nil }
-        #expect(recorder.success == true)
-        #expect(StateRouteURLProtocol.lastRequest?.httpMethod == "PATCH")
-        #expect(StateRouteURLProtocol.lastRequest?.url?.path == "/api/v2/operator/leases/lease-manual-move/gpus")
-        #expect(StateRouteURLProtocol.lastRequest?.value(forHTTPHeaderField: "X-ServerPilot-Client") == "desktop-app")
-        let body = try #require(StateRouteURLProtocol.lastBody)
-        let payload = try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
-        #expect(payload["gpu_ids"] as? [String] == ["fixture-1:GPU-new"])
-        #expect(store.notice?.contains("对应 Agent") == true)
-    }
-
     @Test func testHumanReleaseUsesOperatorCorrectionRoute() async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [StateRouteURLProtocol.self]
@@ -1922,11 +1875,9 @@ private final class StateRouteURLProtocol: URLProtocol, @unchecked Sendable {
 
     @Test func aMutationThatWaitsOnAServerIsGivenTimeToFinish() {
         // Ten seconds made the app call these failed while the control plane
-        // went on to finish them: a claim may stop a keeper and observe the
-        // host, a cleanup collects the host first.
-        #expect(BrokerStore.mutationTimeout(forPath: "api/v2/claims") >= 200)
+        // went on to finish them: a keepalive toggle or a cleanup collects
+        // the host first.
         #expect(BrokerStore.mutationTimeout(forPath: "api/v2/endpoints/server-a/keepalive") >= 105)
-        #expect(BrokerStore.mutationTimeout(forPath: "api/v2/operator/leases/l1/gpus") >= 105)
         #expect(BrokerStore.mutationTimeout(forPath: "api/v2/endpoints/server-a/leases/l1/release-empty") > 30)
         #expect(BrokerStore.mutationTimeout(forPath: "api/v2/server-groups") == 10)
     }

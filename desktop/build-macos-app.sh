@@ -59,10 +59,6 @@ cp "${script_dir}/assets/ServerPilot.icns" "${resources_dir}/ServerPilot.icns"
 # daemon install --source-root still seeds Application Support from this file.
 # The GUI is not a second backend: it only needs the inventory, not a runtime.
 cp "${project_root}/configs/inventory.yaml" "${resources_dir}/configs/inventory.yaml"
-if [[ -d "${script_dir}/Fixtures" ]]; then
-  mkdir -p "${resources_dir}/Fixtures"
-  cp "${script_dir}/Fixtures"/*.json(N) "${resources_dir}/Fixtures/"
-fi
 python3 "${project_root}/scripts/macos_app_bundle.py" identity --project-root "${project_root}" >"${staging_root}/identity.json"
 python3 - "${staging_root}/identity.json" "${app_bundle}/Contents/Info.plist" <<'PY'
 import json
@@ -94,10 +90,8 @@ xcrun --sdk macosx swiftc \
   -sdk "${sdk_path}" \
   -target "${target_triple}" \
   -parse-as-library \
-  -D DESKTOP_FIXTURES \
   -framework AppKit \
   -framework SwiftUI \
-  -framework UserNotifications \
   "${swift_sources[@]}" \
   -o "${macos_dir}/ServerPilot"
 xattr -cr "${app_bundle}"
@@ -108,8 +102,7 @@ codesign --verify --deep --strict "${app_bundle}"
 mkdir -p "${project_root}"
 if [[ -e "${final_app_bundle}" || -L "${final_app_bundle}" ]]; then
   existing_bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${final_app_bundle}/Contents/Info.plist" 2>/dev/null || true)"
-  if [[ "${existing_bundle_id}" != "local.serverpilot.desktop" &&
-        "${existing_bundle_id}" != "local.gpu-broker.desktop" ]]; then
+  if [[ "${existing_bundle_id}" != "local.serverpilot.desktop" ]]; then
     print -u2 "Refusing to replace an unrelated app: ${final_app_bundle}"
     exit 1
   fi

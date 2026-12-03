@@ -809,8 +809,13 @@ def test_macos_gui_uses_installed_cli_not_bundled_runtime() -> None:
     assert 'appendingPathComponent("configs/inventory.yaml")' in source
     assert "pyinstaller" not in build_script
     assert "ServerPilotRuntime" not in build_script
+    assert "DESKTOP_FIXTURES" not in build_script
+    assert "UserNotifications" not in build_script
+    assert "local.gpu-broker.desktop" not in build_script
+    assert "Fixtures" not in build_script
     assert "ServerPilotRuntime" in verify_script
     assert "must not bundle ServerPilotRuntime" in verify_script
+    assert "must not bundle Fixtures" in verify_script
     backend_entry = (
         Path(__file__).resolve().parents[1] / "desktop" / "backend_main.py"
     )
@@ -851,10 +856,8 @@ def test_macos_gui_defaults_to_low_composition_surfaces() -> None:
     assert "VisualEffect" not in toolbar_body
     assert ".regularMaterial" not in sidebar_body
     assert ".regularMaterial" not in toolbar_body
-    assert "SERVERPILOT_DESKTOP_VIEWPORT" in window_source
-    assert "SERVERPILOT_DESKTOP_SCREENSHOT" in window_source
-    assert "SERVERPILOT_DESKTOP_EXIT_AFTER_SCREENSHOT" in window_source
-    assert "SERVERPILOT_DESKTOP_SECTION" in window_source
+    assert "DESKTOP_FIXTURES" not in window_source
+    assert "SERVERPILOT_DESKTOP_FIXTURE" not in window_source
     assert "static let interaction = Color(nsColor: .controlAccentColor)" in support_source
     assert "static let cpu = mutedInk" in support_source
     assert "static let memory = mutedInk" in support_source
@@ -971,8 +974,9 @@ def test_macos_task_page_lists_leases_without_claiming_a_tasks_own_telemetry() -
     ).read_text(encoding="utf-8")
     window_source = desktop_swift_source(project_root)
 
-    assert "ResourceUsageDashboard(store: store, claimGPU: claimGPU)" in window_source
-    assert 'case "resource-usage", "leases": .leases' in window_source
+    assert "ResourceUsageDashboard(store: store)" in window_source
+    assert "ClaimSheet" not in window_source
+    assert "LeaseReassignmentSheet" not in window_source
     # The page reads leases and the job queue, nothing older.
     assert "store.snapshot.leases" in usage_source
     assert "store.snapshot.jobs" in usage_source
@@ -986,8 +990,8 @@ def test_macos_task_page_lists_leases_without_claiming_a_tasks_own_telemetry() -
     assert "所在服务器" in usage_source
     assert "endpoint.cpuLoadFraction" not in usage_source
     assert "endpoint.memoryFraction" not in usage_source
-    for action in ("归还", "改派"):
-        assert action in usage_source
+    assert "归还" in usage_source
+    assert "改派" not in usage_source
 
 
 def test_product_copy_is_anchored_on_one_user_with_projects_and_agents() -> None:

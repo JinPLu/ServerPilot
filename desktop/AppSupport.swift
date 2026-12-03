@@ -267,16 +267,7 @@ enum DesignTokens {
     /// `NSAppearance(named: .accessibilityHighContrastAqua)` resolves to plain
     /// aqua on this macOS, so an appearance-based branch never fires.
     static var wantsIncreasedContrast: Bool {
-#if DEBUG || DESKTOP_FIXTURES
-        // `-AppleIncreaseContrast YES` does not drive the accessibility flag,
-        // so without this the fixture harness can only ever report the option
-        // as "not measured".  This proves the token wiring, not the OS
-        // integration: only the real System Settings toggle proves that.
-        if ProcessInfo.processInfo.environment["SERVERPILOT_DESKTOP_FORCE_INCREASE_CONTRAST"] == "1" {
-            return true
-        }
-#endif
-        return NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
     }
 
     static let surfaceStroke = Color(nsColor: NSColor(name: nil) { appearance in

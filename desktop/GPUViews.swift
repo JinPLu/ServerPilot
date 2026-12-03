@@ -252,7 +252,7 @@ struct GPUDetailSheet: View {
                 DetailCallout(
                     icon: "info.circle.fill",
                     color: DesignTokens.warning,
-                    message: "任务仍保持 GPU 指派，采集到的计算进程与此前观测不同。worker 重启或替换会出现这一提示，并不表示 GPU 硬件故障；仅在实际任务-GPU 指派需要更正时，才到“任务”页调整分配。"
+                    message: "任务仍保持 GPU 指派，采集到的计算进程与此前观测不同。worker 重启或替换会出现这一提示，并不表示 GPU 硬件故障；如需结束占用，请在“任务”页归还任务。"
                 )
             } else if let reason = gpu.stateReason {
                 DetailCallout(icon: "info.circle.fill", color: stateColor, message: localizedStateReason(reason))

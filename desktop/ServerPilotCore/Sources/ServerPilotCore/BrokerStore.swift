@@ -144,7 +144,6 @@ public final class BrokerStore: ObservableObject {
     @Published public private(set) var mutatingEndpointIDs: Set<String> = []
     @Published public private(set) var releasingLeaseIDs: Set<String> = []
     @Published public private(set) var cancellingJobIDs: Set<String> = []
-    @Published public private(set) var reassigningLeaseIDs: Set<String> = []
     @Published public private(set) var endpointTelemetryHistory: [String: EndpointTelemetryHistory] = [:]
     @Published public private(set) var endpointTelemetryHistoryLoading: Set<String> = []
     @Published public private(set) var endpointTelemetryHistoryErrors: [String: String] = [:]
@@ -527,19 +526,6 @@ public final class BrokerStore: ObservableObject {
         }
     }
 
-    public func setActor(_ value: String) {
-        let cleaned = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else {
-            errorMessage = "本机操作标识不能为空。"
-            return
-        }
-        actorID = cleaned
-        UserDefaults.standard.set(cleaned, forKey: "serverPilotActorID")
-        notice = "本机操作记录已切换为：\(cleaned)。"
-        invalidateActiveRefresh()
-        requestRefresh()
-    }
-
     /// Connecting runs the provider's own login, which can take a minute: one
     /// request at a time per server, and its outcome said when it lands. A
     /// failed connect comes back as HTTP 200 with `action_required`, which the
@@ -570,55 +556,6 @@ public final class BrokerStore: ObservableObject {
                 }
             }
             self.reload()
-        }
-    }
-
-    public func submitClaim(_ draft: ClaimDraft, completion: @escaping @MainActor @Sendable (ClaimSubmissionResult?, String?) -> Void) {
-        guard allowsMutations else {
-            let message = mutationUnavailableMessage
-            errorMessage = message
-            completion(nil, message)
-            return
-        }
-        let project = draft.projectID.trimmingCharacters(in: .whitespacesAndNewlines)
-        let task = draft.taskReference.trimmingCharacters(in: .whitespacesAndNewlines)
-        let purpose = draft.purpose.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !project.isEmpty, !task.isEmpty, !purpose.isEmpty, draft.gpuCount > 0, (60...2592000).contains(draft.durationSeconds) else {
-            completion(nil, "请完整填写项目、任务、用途和 GPU 数量。")
-            return
-        }
-        performMutationWithPayload(
-            path: "api/v2/claims",
-            payload: [
-                "project_id": project,
-                "task_ref": task,
-                "purpose": purpose,
-                "duration_seconds": draft.durationSeconds,
-                "constraints": Self.claimConstraints(for: draft)
-            ]
-        ) { [weak self] payload, error in
-            guard let self else { return }
-            if let error {
-                completion(nil, error)
-                return
-            }
-            let lease = payload?["lease"] as? [String: Any]
-            let leaseID = lease?.string("id")
-            let allocated = lease != nil
-            let message: String
-            if let leaseID {
-                let gpuIDs = lease?["gpu_ids"] as? [String] ?? []
-                message = "已申请，待使用：\(max(gpuIDs.count, draft.gpuCount)) 个 GPU，租约 \(leaseID) 已生效。这里只分配资源，不会启动任务。"
-            } else {
-                message = "当前没有可用的 GPU，本次申请未排队。未分配到卡，请勿启动任务。"
-            }
-            if allocated {
-                self.notice = message
-            } else {
-                self.feedback = Feedback(.refused, message)
-            }
-            self.reload()
-            completion(ClaimSubmissionResult(allocated: allocated, message: message, allocations: (lease?["allocations"] as? [[String: Any]] ?? []).compactMap(ResourceAllocationRecord.init)), nil)
         }
     }
 
@@ -1028,33 +965,6 @@ public final class BrokerStore: ObservableObject {
         return payload
     }
 
-    static func claimConstraints(for draft: ClaimDraft) -> [String: Any] {
-        var constraints: [String: Any] = [
-            "gpu_count": draft.gpuCount,
-            "placement": "pack",
-            "same_host": true,
-        ]
-        let groupID = draft.serverGroupID?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let groupID, !groupID.isEmpty {
-            constraints["server_group_ids"] = [groupID]
-        } else if !draft.endpointID.isEmpty {
-            constraints["endpoint_ids"] = [draft.endpointID]
-        }
-        if let minimumCPUCores = draft.minimumCPUCores {
-            constraints["min_available_cpu_cores"] = minimumCPUCores
-        }
-        if let minimumMemoryMiB = draft.minimumMemoryMiB {
-            constraints["min_available_memory_mib"] = minimumMemoryMiB
-        }
-        if let minimumTotalVRAMMiB = draft.minimumTotalVRAMMiB {
-            constraints["min_total_vram_mib"] = minimumTotalVRAMMiB
-        }
-        if let minimumFreeVRAMMiB = draft.minimumFreeVRAMMiB {
-            constraints["min_free_vram_mib"] = minimumFreeVRAMMiB
-        }
-        return constraints
-    }
-
     private func performEndpointMutation(
         _ endpoint: EndpointRecord,
         path: String,
@@ -1244,42 +1154,6 @@ public final class BrokerStore: ObservableObject {
             line += " \(left.count) 个没有结束（\(reasons.joined(separator: "；"))），它们仍占着卡。"
         }
         return line
-    }
-
-    public func reassignLease(
-        _ lease: LeaseRecord,
-        gpuIDs: [String],
-        completion: @escaping @MainActor @Sendable (Bool, String?) -> Void
-    ) {
-        guard serviceInfo?.supportsOperatorLeaseReassignment == true else {
-            let message = "当前本机服务不支持人工改派其他 Agent 的租约，请先升级并重启 ServerPilot。"
-            errorMessage = message
-            completion(false, message)
-            return
-        }
-        guard !reassigningLeaseIDs.contains(lease.id) else {
-            completion(false, "这项任务的 GPU 分配正在更新。")
-            return
-        }
-        reassigningLeaseIDs.insert(lease.id)
-        performMutationWithPayload(
-            path: "api/v2/operator/leases/\(lease.id)/gpus",
-            method: "PATCH",
-            payload: ["gpu_ids": gpuIDs],
-            desktopClient: true
-        ) { [weak self] _, error in
-            guard let self else { return }
-            self.reassigningLeaseIDs.remove(lease.id)
-            if let error {
-                completion(false, error)
-                return
-            }
-            let message = "已把任务分配到选定 GPU；请让对应 Agent 按新分配重启任务。"
-            self.notice = message
-            self.errorMessage = nil
-            self.reload()
-            completion(true, nil)
-        }
     }
 
     private func configureSnapshotClient(
@@ -1717,19 +1591,13 @@ public final class BrokerStore: ObservableObject {
 
     /// What the control plane may spend before answering, for the paths that
     /// wait on a server; everything else is a local database write. Giving
-    /// every mutation ten seconds made the app report "提交失败" for a claim, a
-    /// keepalive switch or a cleanup the server went on to finish, and a
-    /// second click could then claim twice. The claim budget is the Python
-    /// client's `CONTROL_PLANE_CLAIM_TIMEOUT_SECONDS`.
+    /// every mutation ten seconds made the app report "提交失败" for a
+    /// keepalive switch or a cleanup the server went on to finish.
     private static let slowMutationTimeouts: [(path: String, suffix: Bool, seconds: TimeInterval)] = [
         // Registering observes the new host once.
         ("api/v2/endpoints", false, 60),
-        // A claim may stop a keeper, then observe the host.
-        ("api/v2/claims", false, 200),
         // Starting or stopping keepers, then observing.
         ("/keepalive", true, 200),
-        // Reassignment may stop a keeper on the target cards first.
-        ("/gpus", true, 200),
         // A provider's connect or disconnect.
         ("/connection", true, 70),
         // One fresh collection of the host before the proof.

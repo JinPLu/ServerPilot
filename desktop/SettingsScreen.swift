@@ -9,7 +9,6 @@ struct DashboardView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var store: BrokerStore
     let addServer: () -> Void
-    let claimGPU: () -> Void
     let manageGroups: () -> Void
     let openEndpoint: (EndpointRecord) -> Void
     @Binding var selectedSection: DashboardSection
@@ -41,7 +40,7 @@ struct DashboardView: View {
                         openEndpoint: openEndpoint
                     )
                 case .leases:
-                    ResourceUsageDashboard(store: store, claimGPU: claimGPU)
+                    ResourceUsageDashboard(store: store)
                 case .settings:
                     SettingsDashboard(store: store)
                 }
