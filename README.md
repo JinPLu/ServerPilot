@@ -21,7 +21,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Python-3.12%2B-2563EB?logo=python&logoColor=white" alt="Python 3.12+">
   <img src="https://img.shields.io/badge/macOS-native%20App-111827?logo=apple&logoColor=white" alt="Native macOS App">
-  <img src="https://img.shields.io/badge/MCP-7%20tools-7C3AED" alt="Seven MCP tools">
+  <img src="https://img.shields.io/badge/MCP-4%20tools-7C3AED" alt="Four MCP tools">
   <a href="https://github.com/JinPLu/ServerPilot/blob/master/LICENSE"><img src="https://img.shields.io/badge/license-MIT-334155" alt="MIT License"></a>
 </p>
 
@@ -34,8 +34,8 @@
 > Your agents write code and run experiments on their own. Are you still handing
 > them GPUs one card at a time?
 
-To an agent, ServerPilot is an MCP server: look at cards, take some, give them
-back, and register or update a host. To you, it is a macOS app showing what
+To an agent, ServerPilot is an MCP server: inspect cards, take some, queue
+unattended runs, and give them back. To you, it is a macOS app showing what
 is free, what is busy, whose job is where, and what is failing
 across every server you registered. There is no browser UI.
 
@@ -46,7 +46,7 @@ plane.
 | What it gives you | How |
 | --- | --- |
 | One source of truth | The GUI, the CLI, and MCP all read the daemon's committed snapshot instead of each deriving state. |
-| A three-step loop for agents | `gpu_status → gpu_apply → gpu_release` covers routine coordination. |
+| A three-step loop for agents | `gpu_status → gpu_apply` (or `gpu_queue`) `→ gpu_release` covers routine and unattended coordination. |
 | A view for humans | Servers, tasks, ownership, and failures, with bounded manual correction when something is wrong. |
 | Per-card idle holding | Optional keepalive yields only the card being requested and restores the rest. |
 
@@ -89,8 +89,9 @@ not an MCP tool, and it refuses while that server holds active leases.
 ### 🛠️ You step in only when something is wrong
 
 While agents work normally you only watch. When ownership looks wrong, a
-connection fails, or a hold is left behind, you confirm and correct it: settle a
-stale lease, or move a task to different GPUs while keeping the card count.
+connection fails, or a hold is left behind, you confirm and correct it: return
+a task (ending its processes on those cards), cancel a queued job, or settle a
+stale lease.
 
 ### 🐶 Optional: hold idle GPUs so nobody else takes them
 
@@ -258,7 +259,8 @@ prepare code and data (no cards) → gpu_status → gpu_apply(duration_seconds=<
   safe default is 1. Never infer it from free capacity.
 - On a grouped host — bare-metal `direct` or plugin `delegated` — pass
   `server_group_id`; the broker then best-fits one host inside that group.
-  `server_id` is only for ungrouped hosts. A plugin-adapted cluster appears as
+  Add `server_id` only when the work must run on that specific host (its data or
+  container lives there), or for ungrouped hosts. A plugin-adapted cluster appears as
   an ordinary group, with `allocation`, `limits`, and
   `largest_allocatable_block` (one apply's max cards, not remaining pool size;
   `null` means unknown — do not invent a number).
@@ -301,9 +303,6 @@ open "./ServerPilot.app"
 ```
 
 There is no browser UI.
-Manual reassignment updates the lease and the CUDA selector; it does not
-migrate a running process, so the agent has to restart its workload against the
-new selector.
 
 ## 🛡️ Boundaries and security
 

@@ -21,7 +21,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Python-3.12%2B-2563EB?logo=python&logoColor=white" alt="Python 3.12+">
   <img src="https://img.shields.io/badge/macOS-native%20App-111827?logo=apple&logoColor=white" alt="Native macOS App">
-  <img src="https://img.shields.io/badge/MCP-7%20tools-7C3AED" alt="Seven MCP tools">
+  <img src="https://img.shields.io/badge/MCP-4%20tools-7C3AED" alt="Four MCP tools">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-334155" alt="MIT License"></a>
 </p>
 
@@ -33,14 +33,14 @@
 
 > 🤖 Agent 会写代码、跑实验了，GPU 还需要一张张指定吗？
 
-对 Agent，ServerPilot 是一个 MCP：查卡、申请、归还，以及登记或更新主机。对人，它是一个 macOS App：看多台服务器的空闲、占用、任务和异常。目前只支持 macOS。没有浏览器界面。
+对 Agent，ServerPilot 是一个 MCP：查卡、申请、提交无人值守队列任务，以及归还。对人，它是一个 macOS App：看多台服务器的空闲、占用、任务和异常。目前只支持 macOS。没有浏览器界面。
 
 一个本机用户，管理多台服务器与协作 Agent；资源状态、申请和人工纠错始终围绕同一份本机控制面快照。
 
 | 核心价值 | ServerPilot 提供什么 |
 | --- | --- |
 | 统一资源事实 | GUI、CLI 和 MCP 共用 daemon 的已提交快照，不再分别推算或采集状态。 |
-| Agent 三步闭环 | Agent 通过 `gpu_status → gpu_apply → gpu_release` 完成日常 GPU 协调。 |
+| Agent 三步闭环 | Agent 通过 `gpu_status → gpu_apply`（或 `gpu_queue`）`→ gpu_release` 完成日常与无人值守 GPU 协调。 |
 | 人类实时监控 | 人可以查看服务器、任务、归属和异常，并在需要时执行受限纠错。 |
 | 逐卡空闲占卡 | 可选的占卡功能只让出被申请的卡，用后按策略恢复待命，不影响同机其他卡。 |
 
@@ -65,7 +65,7 @@ MCP 正好四个工具：
 
 ### 🛠️ 人类纠错反馈：平时不打扰，需要时再纠正
 
-Agent 正常干活时，人只看全局。发现归属不对、连接异常或遗留占用，再人工确认后纠正：可以处理遗留租约，也可以在保持卡数不变的前提下改派 GPU。
+Agent 正常干活时，人只看全局。发现归属不对、连接异常或遗留占用，再人工确认后纠正：可以归还任务（同时结束对应卡上的进程）、取消排队作业，或结清遗留租约。
 
 ### 🐶 一个小彩蛋：空闲 GPU，先占着（可选）
 
@@ -157,11 +157,11 @@ Claude Code 安装时会询问是否允许 Agent 调用这些工具时不再确�
 
 - 任务准备好要上卡时才申请，不要在写代码、调环境时先占着卡；下一次运行不会马上开始，就先归还，准备好再申请。
 
-- 日常申请签名是 `gpu_apply(server_group_id?, server_id?, gpu_count=1, task?)`。Agent 不传 GPU ID，`gpu_apply` 负责选卡，一份租约始终只落在一台机器上。`gpu_count` 来自启动脚本或配置中的任务并行度，安全默认 1，绝不从空闲容量推断。
-- 已分组主机（裸机 `direct` 和插件 `delegated`）传 `server_group_id`，再由分配器在组内 best-fit；`server_id` 只留给未分组主机。插件接入的集群以正常分组出现，带 `allocation`、`limits` 和 `largest_allocatable_block`（一次申请能拿到的最大卡数，不是池子剩余总数；`null` 表示未知，不要编造数字）。
+- 日常申请签名是 `gpu_apply(task, gpu_count=1, server_group_id?, server_id?, duration_seconds?, change?, take_over?, project?)`。Agent 不传 GPU ID，`gpu_apply` 负责选卡，一份租约始终只落在一台机器上。`gpu_count` 来自启动脚本或配置中的任务并行度，安全默认 1，绝不从空闲容量推断。
+- 已分组主机（裸机 `direct` 和插件 `delegated`）传 `server_group_id`，再由分配器在组内 best-fit；数据或容器只在某台机器上时可再指定 `server_id`，未分组主机也用 `server_id`。插件接入的集群以正常分组出现，带 `allocation`、`limits` 和 `largest_allocatable_block`（一次申请能拿到的最大卡数，不是池子剩余总数；`null` 表示未知，不要编造数字）。
 - 登记和更新主机用 `serverpilot endpoint add` / `update` 或 App；在 App 或 REST 移除服务器，有进行中租约时会拒绝。
 - 申请前先看分组的工作目录、环境说明和数据/权重说明。成员继承组工作目录，或按服务器覆盖。环境说明只供阅读，不会被执行或注入。
-- `gpu_status` 按 组 → 服务器 → SKU 讲可申请容量（`name`、`vram_mib`、`total_count`、`available_count`），不是逐张空闲卡菜单，也不带遥测：空闲卡上能看到的负载来自 ServerPilot 自己的占卡程序，分配前会被停掉，不能据此认为这张卡被占用。遥测跟着租约走——`gpu_status(lease_id=…)` 返回 `leased_gpus` 的近 10 分钟均值和 `lease` 汇总（`min_memory_free_mib`、`slowest_gpu`），用来判断自己的任务有没有把卡用好。GUI 与 MCP 读的都是 daemon 同一份 REST 快照，不会重复 SSH 采集；GUI 的逐卡瞬时遥测另有 REST 投影。首次只读采集会把 endpoint 标记为 GPU、纯 CPU 或尚未确认；纯 CPU 服务器保留 CPU/内存监控，会在 `cpu_only_servers` 里列出供参考，但不参与 GPU 分配；这里和 GUI 的 CPU/内存都按该服务器实际拥有的额度算——容器上是 cgroup 配额，不是宿主机的核数和 MemTotal。
+- `gpu_status` 按 组 → 服务器 → SKU 讲可申请容量（`name`、`vram_mib`、`total_count`、`available_count`），不是逐张空闲卡菜单，也不带遥测：空闲卡上能看到的负载来自 ServerPilot 自己的占卡程序，分配前会被停掉，不能据此认为这张卡被占用。遥测跟着租约走——`gpu_status(task=…, telemetry=true)` 返回 `leased_gpus` 的近 10 分钟均值和 `lease` 汇总（`min_memory_free_mib`、`slowest_gpu`），用来判断自己的任务有没有把卡用好。GUI 与 MCP 读的都是 daemon 同一份 REST 快照，不会重复 SSH 采集；GUI 的逐卡瞬时遥测另有 REST 投影。首次只读采集会把 endpoint 标记为 GPU、纯 CPU 或尚未确认；纯 CPU 服务器保留 CPU/内存监控，会在 `cpu_only_servers` 里列出供参考，但不参与 GPU 分配；这里和 GUI 的 CPU/内存都按该服务器实际拥有的额度算——容器上是 cgroup 配额，不是宿主机的核数和 MemTotal。
 - SSH 后先进入返回的 `cwd`，再设置返回的 `env`。`cwd` 是远端工作目录，不是代码仓库。
 - CUDA 初始化或工作负载启动失败时，立即 `gpu_release`。
 - `no_capacity` 表示不分配、不排队；不要在同一轮反复申请。
@@ -178,12 +178,12 @@ Claude Code 安装时会询问是否允许 Agent 调用这些工具时不再确�
 open "./ServerPilot.app"
 ```
 
-没有浏览器界面。人工改派只更新租约和 CUDA selector，不迁移正在运行的进程；受影响的 Agent 要按新 selector 重启工作负载。
+没有浏览器界面。
 
 ## 🛡️ 边界与安全
 
-- ServerPilot 管理自己的占卡进程和插件侧分配，不启动、迁移或抢占你的工作负载。唯一会结束你的进程的情况：你在 App 里归还一个任务并确认，ServerPilot 会核对后结束这个任务的卡上、属于 SSH 登录账号的进程（先 SIGTERM，10 秒后 SIGKILL）。占卡功能会在远端启停每卡一个 CUDA 占卡进程，把该卡的 GPU 利用率、显存和它那一份 CPU、主机内存拉到这台服务器设置的目标（别的程序要用 CPU 和内存时会退让）；`gpu_apply` 交出该卡前会先停掉它。声明了 `apply` / `release` 的插件会在申请、归还时执行对应的分配操作。
-- 服务器状态来自固定采集：内置 `linux` 探针（固定只读查询，远端不需要安装任何东西），或本机插件的 `observe`。插件调用契约是四个固定动词 `info`、`observe`、`apply`、`release`。不接收任意远端命令，也不提供密码或私钥。契约见 [观测与占卡](docs/OBSERVATION_zh.md)。
+- ServerPilot 管理自己的占卡进程和插件侧分配，不启动、迁移或抢占你的工作负载（经队列提交的无人值守作业由 ServerPilot 在轮到时按 SSH 登录账号启动，退出后归还卡，取消时停止该作业进程组）。唯一会结束交互任务进程的情况：你在 App 里归还一个任务并确认，ServerPilot 会核对后结束这个任务的卡上、属于 SSH 登录账号的进程（先 SIGTERM，10 秒后 SIGKILL）。占卡功能会在远端启停每卡一个 CUDA 占卡进程，把该卡的 GPU 利用率、显存和它那一份 CPU、主机内存拉到这台服务器设置的目标（别的程序要用 CPU 和内存时会退让）；`gpu_apply` 交出该卡前会先停掉它。声明了 `apply` / `release` 的插件会在申请、归还时执行对应的分配操作。
+- 服务器状态来自固定采集：内置 `linux` 探针（固定只读查询，远端不需要安装任何东西），或本机插件的 `observe`。插件调用契约是 v5 固定动词：`info`、`observe`、`apply`、`release`，以及可选的 `connect` / `disconnect`。不接收任意远端命令，也不提供密码或私钥。契约见 [观测与占卡](docs/OBSERVATION_zh.md)。
 - 采集过期、连接异常、未知进程或资源冲突时，本机校验一律拒绝分配（fail closed）。这只对采集**报告的事实**成立：SSH 用户属于受信前提，委托型集群还额外信任插件可执行文件。插件若被替换或本身恶意，漏报了计算进程，该卡就会被判为可申请。
 - 控制面默认只监听本机 loopback。没有认证：`X-ServerPilot-Actor` 只是审计标签，任意本机进程都可以带上这个头，以 `allocator` 角色创建 endpoint、改占卡策略、申请 GPU，甚至冒充其他 actor 释放其租约。同一用户账户下的本机进程互不隔离，都相当于操作者本人。GPU UUID 与 endpoint 是资源身份边界。
 

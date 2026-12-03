@@ -122,7 +122,7 @@ Swift 端不再用子串匹配 Python 的自由文本英文 SSH 报错。rc=255 
 `ControlMaster` 方案在三台真实主机上用生产查询实测通过（热复用 0.2–0.34 秒），
 承重假设（master 不持有 stdout 管道）已用 `| cat` 立即返回证明。
 用户同时决定删除 Windows GUI、收口观测 profile、删除四类死路径与人为轴，
-并解除了[控制面计划](serverpilot-control-plane-optimization.md)对 AllocationRequest 表的保护。
+并解除了早期控制面计划（已归档至 git 历史）对 AllocationRequest 表的保护。
 
 ### 2026-09-03 — 修法上线后被一次真实抖动当场验证
 

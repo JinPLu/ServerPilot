@@ -52,11 +52,11 @@ curl --noproxy '*' -s http://127.0.0.1:8787/health/live
 
 ## 2. 重连 MCP 客户端，强制重新 `tools/list`
 
-`serverpilot mcp install` **只写启动命令**（Codex / Claude 的 `mcp add`，或 Cursor 的 `~/.cursor/mcp.json`）。它不刷新客户端已经缓存的工具 schema。
+`serverpilot mcp install` **只写启动命令**（Codex / Claude 的 `mcp add`，Cursor 的 `~/.cursor/mcp.json`，Antigravity 的 `~/.gemini/antigravity/mcp_config.json` 或共享 `~/.gemini/config/mcp_config.json`，Gemini CLI 的 `~/.gemini/settings.json`）。它不刷新客户端已经缓存的工具 schema。
 
-Cursor：对该 server Disable → Enable，或重载窗口。其它客户端同样要让 MCP 连接重建一次。
+升级后要让各客户端重建 MCP 连接：Cursor 对该 server Disable → Enable 或重载窗口；Antigravity 在 **MCP Servers** 面板刷新/重连或重启；Gemini CLI 重启会话并用 `/mcp` 核对；其它客户端同样要重连一次。
 
-漏做：客户端仍按旧 schema 调工具。现场出现过源码已是 5 个工具（`gpu_status` / `gpu_apply` / `gpu_release` / `gpu_add_server` / `gpu_update_server`），客户端仍按旧的 3 工具 schema 调用。
+漏做：客户端仍按旧 schema 调工具。
 
 ## 3. 重装 Agent 全局规则
 
@@ -64,9 +64,9 @@ Cursor：对该 server Disable → Enable，或重载窗口。其它客户端同
 serverpilot mcp policy --install
 ```
 
-Cursor 不能写盘：只能 `--print`，再手工粘贴到 User Rules。Codex / Claude Code 的 `--install` 会更新它们的全局 Markdown。
+Cursor 不能写盘：只能 `--print`，再手工粘贴到 User Rules。Codex、Claude Code、Antigravity 与 Gemini CLI 的 `--install` 会更新它们各自的全局 Markdown（Antigravity 与 Gemini CLI 共用 `~/.gemini/GEMINI.md`）。
 
-漏做：Agent 仍按旧规则理解工具和分组，例如继续找已经取消的 `scheduler_servers`，或用空闲容量反推 `gpu_count`。
+漏做：Agent 仍按旧规则理解工具和分组，例如缺少 `project` 传参规则或 `gpu_queue` 说明。
 
 ## 4. GPU 服务器无需任何安装
 
