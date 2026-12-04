@@ -50,6 +50,25 @@ plane.
 | A view for humans | Servers, tasks, ownership, and failures, with bounded manual correction when something is wrong. |
 | Per-card idle holding | Optional keepalive yields only the card being requested and restores the rest. |
 
+## 🖼️ Desktop app preview
+
+*All screenshots below are rendered from the native macOS app using sanitized demo data.*
+
+### Overview — fleet capacity, 24h utilization trend, and per-group cards
+<p align="center">
+  <img src="docs/assets/screenshot-overview.png" width="960" alt="ServerPilot Overview showing free GPU ring, 24h utilization trend, and server groups">
+</p>
+
+### Servers — per-card load dots and real-time GPU / VRAM / CPU / memory bars
+<p align="center">
+  <img src="docs/assets/screenshot-servers.png" width="960" alt="ServerPilot Servers table showing per-card load indicators and utilization bars">
+</p>
+
+### Tasks — per-server Gantt timeline, live job progress, and unattended queue
+<p align="center">
+  <img src="docs/assets/screenshot-tasks.png" width="960" alt="ServerPilot Tasks page showing server Gantt timeline, running job progress, queued jobs, and completed history">
+</p>
+
 ## ✨ What it does
 
 ### 🛰️ One picture of every server

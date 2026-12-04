@@ -44,6 +44,25 @@
 | 人类实时监控 | 人可以查看服务器、任务、归属和异常，并在需要时执行受限纠错。 |
 | 逐卡空闲占卡 | 可选的占卡功能只让出被申请的卡，用后按策略恢复待命，不影响同机其他卡。 |
 
+## 🖼️ 界面预览
+
+*以下截图均由原生 macOS App 基于脱敏演示数据直接渲染。*
+
+### 总览 — 全局空闲容量环、24 小时利用率趋势与分组卡片
+<p align="center">
+  <img src="docs/assets/screenshot-overview.png" width="960" alt="ServerPilot 总览页：空闲 GPU 容量环、24 小时利用率趋势与分组卡片">
+</p>
+
+### 服务器 — 逐卡负载圆点与 GPU / 显存 / CPU / 内存实时指标条
+<p align="center">
+  <img src="docs/assets/screenshot-servers.png" width="960" alt="ServerPilot 服务器页：逐卡负载圆点与实时 GPU、显存、CPU、内存指标条">
+</p>
+
+### 任务 — 按服务器分组的甘特图、实时进度上报与无人值守队列
+<p align="center">
+  <img src="docs/assets/screenshot-tasks.png" width="960" alt="ServerPilot 任务页：按服务器分组的甘特图、运行中作业进度、排队与今日已完成列表">
+</p>
+
 ## ✨ 核心功能
 
 ### 🛰️ 人类实时监控：多台服务器，一张图
