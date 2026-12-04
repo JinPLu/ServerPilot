@@ -4,6 +4,16 @@
 
 This changelog records user-visible changes; implementation details belong in Git history.
 
+## 6.1.1 - 2026-12-04
+
+**Upgrade notes:** Run `serverpilot mcp policy --install` after upgrading to refresh global rule files. The database migrates automatically on daemon startup without interrupting running or queued jobs.
+
+- **Honest queued card ranges and unassigned server display.** Queued jobs with `max_gpus > gpu_count` now expose `max_gpus` in MCP responses and display their full range (such as `4–8`) until they claim cards. When `expected_start` is unknown because earlier work declared no duration, speculative placeholder hosts are no longer shown as assigned servers; the UI displays the server group and unassigned state instead (explicitly pinned `server_id` hosts still appear).
+- **Accurate Gantt tails for open-ended jobs.** Running jobs without `duration_seconds` now terminate just past "now" with a short fading dashed tail and an undeclared-duration (or live progress) label instead of stretching across the entire 7-hour future horizon; the timeline subtitle notes how many unscheduled queued jobs wait below.
+- **Completed-today summary with quick jump and elapsed durations.** The Tasks header now shows today's completed count and batch ratio with a one-click jump to the completed list, ended rows include actual elapsed duration, and the sidebar Tasks badge counts both running and queued jobs.
+- **Noise-resistant progress reporting via `$SERVERPILOT_PROGRESS_FILE`.** Jobs launched by `gpu_queue` now receive `SERVERPILOT_PROGRESS_FILE`; writing a single `done/total` (e.g. `1893/2000`), percentage, or `0..1` line updates real-time progress in `gpu_status(task)` and the desktop progress bars without being drowned out by stdout logs.
+- **Clearer sidebar group capacity (`free/total`) and status dots.** Server groups in the sidebar now show `free/total` (e.g. `0/20` with a blue busy dot when full, green when cards are free, and red when offline) so full groups no longer look offline or empty.
+
 ## 6.1.0 - 2026-12-04
 
 **Upgrade notes:** Restart each MCP client and run `serverpilot mcp policy --install` after upgrading to refresh global rule files.

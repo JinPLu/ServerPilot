@@ -934,8 +934,9 @@ async def gpu_apply(
 
 #: What an agent reads of a job: where it stands, not who filed it or how.
 JOB_VIEW_KEYS = (
-    "task", "state", "position", "waiting_for", "attempt", "server_id", "gpu_count", "expected_start",
-    "started_at", "expected_end", "progress", "ended_at", "exit_code", "end_reason", "log_path", "lease_id",
+    "task", "state", "position", "waiting_for", "attempt", "server_id", "gpu_count", "max_gpus",
+    "expected_start", "started_at", "expected_end", "progress", "progress_label",
+    "ended_at", "exit_code", "end_reason", "log_path", "lease_id",
 )
 
 

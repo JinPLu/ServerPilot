@@ -1216,6 +1216,9 @@ def create_app(
         if not same:
             await finish_job(job_id, ended_by_itself, reason="its process ended without leaving an exit code")
             return
+        reported = seen.progress.get(flight["run_id"])
+        if reported is not None:
+            await service.in_domain(service.record_job_progress, job_id, reported[0], reported[1])
         if stopping:
             await job_runner.stop(
                 app.state.job_command_runner, endpoint, pid=flight["pid"],

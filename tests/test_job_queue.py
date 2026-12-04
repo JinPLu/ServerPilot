@@ -51,6 +51,7 @@ class FakeServer:
             self._pid += 1
             self.jobs[job_id] = {
                 "pid": self._pid, "server": endpoint.id, "exit": None, "gone": False,
+                "progress": None,
                 "devices": re.search(r"CUDA_VISIBLE_DEVICES=(\S+)", command).group(1),
                 "count": int(re.search(r"SERVERPILOT_GPU_COUNT=(\d+)", command).group(1)),
                 "command": base64.b64decode(re.search(r"printf '%s' (\S+) \| base64", command).group(1)).decode(),
@@ -79,6 +80,8 @@ class FakeServer:
                 lines.append(f"gone {job_id}")
             else:
                 lines.append(f"alive {job_id} 5000")
+                if job.get("progress") is not None:
+                    lines.append(f"progress {job_id} {job['progress']}")
         return RawSSHResult(0, "\n".join(lines) + "\n", "")
 
 
@@ -357,6 +360,65 @@ def test_a_job_whose_server_is_gone_fails_instead_of_waiting_forever(queue, admi
     queue.dispatch()
     job = queue.jobs()["pinned"]
     assert job["state"] == "failed" and "no longer exists" in job["end_reason"]
+
+
+def test_unscheduled_flexible_queued_job_exposes_range_and_no_speculative_server(queue) -> None:  # type: ignore[no-untyped-def]
+    queue.cards(8, "endpoint-a")
+    queue.cards(4, "endpoint-b")
+    queue.submit(
+        {"task": "run-a", "command": "python a.py", "gpu_count": 8},
+        {"task": "run-b", "command": "python b.py", "gpu_count": 4},
+        {"task": "wait-flex", "command": "python c.py", "gpu_count": 4, "max_gpus": 8},
+        {"task": "wait-pinned", "command": "python d.py", "gpu_count": 4, "server_id": "endpoint-b"},
+    )
+    queue.dispatch()
+    jobs = queue.jobs()
+    assert jobs["wait-flex"]["expected_start"] is None
+    assert jobs["wait-flex"]["server_id"] is None
+    assert jobs["wait-flex"]["max_gpus"] == 8
+    assert jobs["wait-pinned"]["server_id"] == "endpoint-b"
+    assert "max_gpus" not in jobs["wait-pinned"]
+
+    mine = queue.rest.get("/api/v2/leases/mine", params={"project": "project-a"}, headers=HEADERS).json()
+    by_task = {item["task"]: item for item in mine["jobs"]["active"]}
+    assert by_task["wait-flex"]["max_gpus"] == 8
+    assert "server_id" not in by_task["wait-flex"]
+    assert by_task["wait-pinned"]["server_id"] == "endpoint-b"
+
+
+def test_job_progress_file_is_parsed_reported_and_cleared_on_retry(queue) -> None:  # type: ignore[no-untyped-def]
+    assert job_runner.parse_progress("1893/2000") == (0.9465, "1893/2000")
+    assert job_runner.parse_progress("SERVERPILOT_PROGRESS=1,893 / 2,000 episodes") == (0.9465, "1,893/2,000 episodes")
+    assert job_runner.parse_progress("94.7%") == (0.947, None)
+    assert job_runner.parse_progress("0.5 half") == (0.5, "half")
+    assert job_runner.parse_progress("garbage line") is None
+
+    cmd = job_runner.launch_command(
+        job_id="run-1", task="eval", command="echo hi", cwd="/tmp", visible_devices="0", gpu_count=1,
+    )
+    assert 'SERVERPILOT_PROGRESS_FILE="$d/progress"' in cmd
+
+    queue.cards(1)
+    queue.submit({"task": "eval", "command": "python eval.py", "retries": 1})
+    queue.dispatch()
+    queue.fake.started("eval.py")[0]["progress"] = "1893/2000"
+    queue.dispatch()
+
+    job = queue.jobs()["eval"]
+    assert job["progress"] == 0.9465
+    assert job["reported_progress"] == 0.9465
+    assert job["progress_label"] == "1893/2000"
+
+    mine = queue.rest.get("/api/v2/leases/mine", params={"project": "project-a"}, headers=HEADERS).json()
+    assert mine["jobs"]["active"][0]["progress"] == 0.9465
+    assert mine["jobs"]["active"][0]["progress_label"] == "1893/2000"
+
+    queue.fake.exit("eval.py", 1)
+    queue.dispatch()
+    retried = queue.jobs()["eval"]
+    assert retried["attempt"] == 2
+    assert retried["reported_progress"] is None
+    assert retried["progress_label"] is None
 
 
 @pytest.fixture

@@ -75,6 +75,8 @@ daemon 未运行时，macOS 上的 MCP 会尝试启动同一用户的 LaunchAgen
 - Claude Code 和 Cursor 通过 MCP `roots` 提供项目；Codex 和 Gemini CLI 通常以工作区目录为 `cwd`（在项目目录外启动时同样回退到 `SERVERPILOT_PROJECT` 或显式 `project`）。
 - Antigravity 以单一全局 `serverpilot-mcp` 进程服务多个工作区，启动目录为 `/` 且不提供 MCP `roots`：不要在全局 `mcp_config.json` 中固定写死 `SERVERPILOT_PROJECT`（否则多个项目会混成同一个项目，只有单项目专用配置才适合设置该环境变量）；让 Agent 在每次工具调用时显式传 `project`。缺省时会返回 `project_required` 与可执行的 `next` 提示；同一全局 MCP 进程上的不同 `project` 会隔离到各自的 session，互不串用 `mine` 任务与租约。
 
+经 `gpu_queue` 启动的作业会自动注入环境变量 `SERVERPILOT_PROGRESS_FILE`：驱动脚本向该文件覆写一行 `done/total`（如 `1893/2000` 或 `1893/2000 episodes`）、百分比（如 `94.7%`）或 `0..1` 小数（如 `0.947`），即可避开 stdout 日志噪声，在 `gpu_status(task)` 与桌面端进度条中实时展示准确进度。
+
 ## 边界
 
 - 服务器登记和更新不在 MCP 里：用 `serverpilot endpoint add` / `update` 或 App，并先取得人的明确同意。登记会当场观测一次，`observed=false` 说明记录建好了但机器没连上，修好后下一轮采集自己接上，不要重复登记。

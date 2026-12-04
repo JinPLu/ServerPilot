@@ -15,6 +15,7 @@ public struct JobRecord: Identifiable, Equatable, Sendable {
     public let gpuMax: Int
     public let durationSeconds: Int?
     /// Where it runs, or where the plan puts it while it waits.
+    public let serverGroupID: String?
     public let serverID: String?
     public let leaseID: String?
     public let position: Int?
@@ -22,6 +23,8 @@ public struct JobRecord: Identifiable, Equatable, Sendable {
     public let startedAt: Date?
     public let endedAt: Date?
     public let expectedStart: Date?
+    public let reportedProgress: Double?
+    public let progressLabel: String?
     public let exitCode: Int?
     public let endReason: String?
     public let logPath: String?
@@ -47,6 +50,7 @@ public struct JobRecord: Identifiable, Equatable, Sendable {
         self.gpuMax = raw.optionalInt("gpu_max") ?? gpuMin
         self.gpuCount = raw.optionalInt("gpu_count") ?? gpuMin
         self.durationSeconds = raw.optionalInt("duration_seconds")
+        self.serverGroupID = raw.string("server_group_id")
         self.serverID = raw.string("server_id")
         self.leaseID = raw.string("lease_id")
         self.position = raw.optionalInt("position")
@@ -54,6 +58,8 @@ public struct JobRecord: Identifiable, Equatable, Sendable {
         self.startedAt = JobRecord.date(raw.string("started_at"))
         self.endedAt = JobRecord.date(raw.string("ended_at"))
         self.expectedStart = JobRecord.date(raw.string("expected_start"))
+        self.reportedProgress = raw.optionalDouble("reported_progress")
+        self.progressLabel = raw.string("progress_label")
         self.exitCode = raw.optionalInt("exit_code")
         self.endReason = raw.string("end_reason")
         self.logPath = raw.string("log_path")
@@ -66,6 +72,14 @@ public struct JobRecord: Identifiable, Equatable, Sendable {
     public var isQueued: Bool { state == "queued" }
     public var isRunning: Bool { ["starting", "running", "stopping"].contains(state) }
     public var hasEnded: Bool { endedAt != nil }
+
+    /// A queued job with a flexible card range shows its range until it claims cards.
+    public var gpuCountLabel: String {
+        if isQueued && gpuMax > gpuMin {
+            return "\(gpuMin)–\(gpuMax) 张卡"
+        }
+        return "\(gpuCount) 张卡"
+    }
 
     public var stateLabel: String {
         switch state {
@@ -82,11 +96,15 @@ public struct JobRecord: Identifiable, Equatable, Sendable {
         }
     }
 
-    /// How far a running job is through the time it said it needs, at `now`.
-    /// Nil when it named no duration: elapsed time is all there is to show.
+    /// How far a running job is: self-reported progress takes precedence over time.
+    /// Nil when neither progress nor a duration was given.
     public func progress(at now: Date) -> Double? {
         if state == "succeeded" { return 1 }
-        guard isRunning, let startedAt, let durationSeconds, durationSeconds > 0 else { return nil }
+        guard isRunning else { return nil }
+        if let reportedProgress {
+            return min(max(reportedProgress, 0), 1)
+        }
+        guard let startedAt, let durationSeconds, durationSeconds > 0 else { return nil }
         return min(max(now.timeIntervalSince(startedAt) / Double(durationSeconds), 0), 1)
     }
 

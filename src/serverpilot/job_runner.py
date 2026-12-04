@@ -33,7 +33,7 @@ import base64
 import re
 import shlex
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -72,6 +72,56 @@ class Seen:
 class Observed:
     boot_id: str
     jobs: dict[str, Seen]
+    progress: dict[str, tuple[float, str | None]] = field(default_factory=dict)
+
+
+_RATIO_RE = re.compile(r"^([0-9][0-9,]*(?:\.[0-9]+)?)\s*/\s*([0-9][0-9,]*(?:\.[0-9]+)?)(?:\s+(.*))?$")
+_PERCENT_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)%(?:\s+(.*))?$")
+_FLOAT_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)(?:\s+(.*))?$")
+
+
+def parse_progress(raw: str) -> tuple[float, str | None] | None:
+    """Parse one line from ``$SERVERPILOT_PROGRESS_FILE`` into ``(0..1, optional label)``.
+
+    Accepts ``done/total`` (e.g. ``1893/2000`` or ``1893/2000 episodes``),
+    a percentage (``94.7%``), or a fraction in ``[0, 1]`` (``0.947``),
+    with an optional ``SERVERPILOT_PROGRESS=`` prefix.
+    """
+
+    text = raw.strip()
+    if not text:
+        return None
+    if text.upper().startswith("SERVERPILOT_PROGRESS="):
+        text = text.split("=", 1)[1].strip()
+    if not text:
+        return None
+    if match := _RATIO_RE.match(text):
+        done_raw, total_raw, note = match.groups()
+        done = float(done_raw.replace(",", ""))
+        total = float(total_raw.replace(",", ""))
+        if total <= 0 or done < 0:
+            return None
+        fraction = min(max(done / total, 0.0), 1.0)
+        label = f"{done_raw}/{total_raw}"
+        if note and note.strip():
+            label = f"{label} {note.strip()}"
+        return round(fraction, 4), label[:64]
+    if match := _PERCENT_RE.match(text):
+        pct_raw, note = match.groups()
+        pct = float(pct_raw)
+        if pct < 0:
+            return None
+        fraction = min(max(pct / 100.0, 0.0), 1.0)
+        label = note.strip()[:64] if note and note.strip() else None
+        return round(fraction, 4), label
+    if match := _FLOAT_RE.match(text):
+        val_raw, note = match.groups()
+        val = float(val_raw)
+        if not (0.0 <= val <= 1.0):
+            return None
+        label = note.strip()[:64] if note and note.strip() else None
+        return round(val, 4), label
+    return None
 
 
 def sealed_runner(control_dir: Path) -> Runner:
@@ -134,8 +184,8 @@ def launch_command(
         f'log="$PWD/{LOG_DIRECTORY}/{log_name(job_id, task)}"',
         'printf \'%s\' "$log" > "$d/log"',
         f"printf '%s' {encoded} | base64 -d > \"$d/run.sh\"",
-        'rm -f "$d/pid" "$d/exit"',
-        f"export {environment}",
+        'rm -f "$d/pid" "$d/exit" "$d/progress"',
+        f"export {environment} SERVERPILOT_PROGRESS_FILE=\"$d/progress\"",
         f"setsid nohup sh -c {shlex.quote(wrapper)} sh \"$d\" >> \"$log\" 2>&1 < /dev/null &",
         "i=0",
         'while [ ! -s "$d/pid" ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done',
@@ -168,7 +218,8 @@ def observe_command(jobs: Sequence[tuple[str, int]]) -> str:
         lines.append(
             f'if [ -s {directory}/exit ]; then printf \'exit {job_id} %s\\n\' "$(cat {directory}/exit)"; '
             f"elif [ -r /proc/{int(pid)}/stat ]; then printf 'alive {job_id} %s\\n' \"{_start_ticks(str(int(pid)))}\"; "
-            f"else printf 'gone {job_id}\\n'; fi"
+            f"else printf 'gone {job_id}\\n'; fi; "
+            f'if [ -s {directory}/progress ]; then printf \'progress {job_id} %s\\n\' "$(tail -n 1 {directory}/progress | tr \'\\r\\n\' \'  \' | head -c 120)"; fi'
         )
     return "\n".join(lines)
 
@@ -176,7 +227,15 @@ def observe_command(jobs: Sequence[tuple[str, int]]) -> str:
 def parse_observe(stdout: str) -> Observed:
     boot_id = ""
     jobs: dict[str, Seen] = {}
+    progress: dict[str, tuple[float, str | None]] = {}
     for line in stdout.splitlines():
+        if line.startswith("progress "):
+            parts = line.split(" ", 2)
+            if len(parts) == 3:
+                parsed = parse_progress(parts[2])
+                if parsed is not None:
+                    progress[parts[1]] = parsed
+            continue
         parts = line.split()
         if len(parts) >= 2 and parts[0] == "boot":
             boot_id = parts[1]
@@ -185,7 +244,7 @@ def parse_observe(stdout: str) -> Observed:
             jobs[parts[1]] = Seen(parts[0], int(value) if value.lstrip("-").isdigit() else None)
     if not boot_id:
         raise JobRunnerError("the server did not report its boot id")
-    return Observed(boot_id, jobs)
+    return Observed(boot_id, jobs, progress)
 
 
 def recover_command(job_id: str) -> str:

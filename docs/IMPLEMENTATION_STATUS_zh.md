@@ -2,8 +2,17 @@
 
 更新时间：2026-12-04（Asia/Taipei）
 
-当前包装版本为 `6.1.0`。下方最新条目是当前交付状态，
+当前包装版本为 `6.1.1`。下方最新条目是当前交付状态，
 更早日期的验证条目保留为实施证据，不能替代本轮现场结论。
+
+## 作业队列实盘展示修正与 `$SERVERPILOT_PROGRESS_FILE` 进度上报（2026-12-04，6.1.1）
+
+改动：
+- 弹性卡数与待分配语义：`_job_views` 与 `_project_queue` / MCP `JOB_VIEW_KEYS` 为排队中且 `gpu_max > gpu_min` 的作业补充 `max_gpus`；当 `placement.start` 为空时不再把暂定 `placement.server_id` 作为已分配机器暴露（仅保留显式 `pinned_endpoint_id`），桌面端显示 `4–8 张卡` 与 `分组 · 待分配`。
+- 进度上报：`job_runner.py` 启动时注入 `SERVERPILOT_PROGRESS_FILE="$d/progress"` 并在既有 10 秒 `observe` 中零额外 SSH 开销回读末行，解析 `done/total`、百分比与 `0..1` 小数写入新增列 `reported_progress` / `reported_progress_text`（迁移 `20261204_0049_job_progress`），在 `gpu_status(task)` 与桌面端优先于时长估算展示；同步更新 `agent_contract.py`（预算 4400 → 4500，现 4421 字符）、生成物与 `docs/AGENT_MCP_zh.md`。
+- 桌面端任务与侧栏修正：`LaneTimeline` 对未声明时长作业改画短渐隐虚线尾与提示；`ResourceUsageDashboard` 顶部补齐可点击跳转的「今日已完成」与批次比，已结束行补充实际耗时；`AppShell` 侧栏分组改为 `空闲/总数` + 绿/蓝/红语义状态点，任务徽标计入排队作业。
+
+验证：Ruff、`serverpilot mcp policy --check`、队列/迁移/协议/release_metadata Python 测试、Swift 测试（99 项）、`scripts/release_metadata.py` 校验，以及本机 27 作业队列在跑状态下的无损升级与全部本地 Agent MCP 同步均通过。
 
 ## MCP 多项目隔离、Antigravity/Gemini CLI 接入与代码/App 精简（2026-12-04，6.1.0）
 

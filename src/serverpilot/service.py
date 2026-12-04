@@ -7077,9 +7077,12 @@ class BrokerService:
             progress: float | None = None
             if job.state == "succeeded":
                 progress = 1.0
+            elif job.reported_progress is not None and job.ended_at is None:
+                progress = round(min(max(job.reported_progress, 0.0), 1.0), 4)
             elif started is not None and duration and job.ended_at is None:
                 progress = round(min((now - started).total_seconds() / duration, 1.0), 4)
             predecessors = self._job_predecessors(session, job)
+            planned_server = placement.server_id if (placement is not None and placement.start is not None) else None
             view: dict[str, Any] = {
                 "job_id": job.id, "task": job.task_ref, "project_id": job.project_id,
                 "actor_id": job.actor_id, "batch_id": job.batch_id, "state": job.state,
@@ -7088,13 +7091,16 @@ class BrokerService:
                 "gpu_count": job.gpu_count or (placement.gpu_count if placement else job.gpu_min),
                 "duration_seconds": duration,
                 "server_group_id": job.server_group_id,
-                "server_id": job.endpoint_id or (placement.server_id if placement else job.pinned_endpoint_id),
+                "server_id": job.endpoint_id or planned_server or job.pinned_endpoint_id,
                 "submitted_at": _iso(job.submitted_at), "started_at": _iso(started),
                 "ended_at": _iso(job.ended_at),
                 "expected_start": _iso(expected_start),
                 "expected_end": _iso(expected_start + timedelta(seconds=duration))
                 if expected_start is not None and duration else None,
-                "progress": progress, "exit_code": job.exit_code, "end_reason": job.end_reason,
+                "progress": progress,
+                "reported_progress": job.reported_progress,
+                "progress_label": job.reported_progress_text,
+                "exit_code": job.exit_code, "end_reason": job.end_reason,
                 "log_path": job.log_path, "lease_id": job.lease_id,
                 "after": [other.task_ref for other in predecessors],
                 "waiting_for": [
@@ -7103,6 +7109,8 @@ class BrokerService:
                 "attempt": job.attempts + (0 if job.ended_at is not None else 1),
                 "retries": job.retries,
             }
+            if job.state == "queued" and job.gpu_max > job.gpu_min:
+                view["max_gpus"] = job.gpu_max
             if job.id in positions:
                 view["position"] = positions[job.id]
             views[job.id] = view
@@ -7114,7 +7122,10 @@ class BrokerService:
         views = [view for view in self._job_views(session, now).values() if view["project_id"] == project_id]
         if not views:
             return {}
-        keys = ("task", "state", "position", "server_id", "gpu_count", "expected_start", "progress", "waiting_for")
+        keys = (
+            "task", "state", "position", "server_id", "gpu_count", "max_gpus",
+            "expected_start", "progress", "progress_label", "waiting_for",
+        )
         ended = Counter(view["state"] for view in views if view["ended_at"] is not None)
         queue: dict[str, Any] = {
             "active": [
@@ -7276,6 +7287,24 @@ class BrokerService:
 
         return self._read(operation)
 
+    def record_job_progress(self, job_id: str, progress: float, label: str | None = None) -> None:
+        """Store self-reported progress from ``$SERVERPILOT_PROGRESS_FILE`` when it changed."""
+
+        clamped = round(min(max(progress, 0.0), 1.0), 4)
+        clean_label = label.strip()[:120] if label and label.strip() else None
+
+        def operation(session: Session) -> None:
+            job = session.get(Job, job_id)
+            if job is None or job.ended_at is not None:
+                return
+            if job.reported_progress == clamped and job.reported_progress_text == clean_label:
+                return
+            job.reported_progress = clamped
+            job.reported_progress_text = clean_label
+            self._bump_revision(session, utcnow())
+
+        self._write(operation)
+
     def requeue_unstarted(self, job_id: str) -> None:
         """Put back in line a job whose cards were claimed but whose command never started."""
 
@@ -7298,6 +7327,7 @@ class BrokerService:
             if job.state == "cancelled":
                 job.ended_at, job.end_reason = now, "cancelled before it started"
             job.lease_id = job.endpoint_id = job.gpu_count = None
+            job.reported_progress = job.reported_progress_text = None
             self._bump_revision(session, now)
 
         self._write(operation)
@@ -7341,6 +7371,7 @@ class BrokerService:
                 stored.end_reason = f"attempt {stored.attempts}: {reason}; queued again"[:500]
                 stored.lease_id = stored.endpoint_id = stored.gpu_count = None
                 stored.pid = stored.boot_id = stored.start_ticks = stored.started_at = None
+                stored.reported_progress = stored.reported_progress_text = None
                 action = "job.retried"
             else:
                 stored.state = state

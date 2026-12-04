@@ -10,6 +10,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -735,5 +736,8 @@ class Job(Base):
     start_ticks: Mapped[int | None] = mapped_column(BigInteger)
     log_path: Mapped[str | None] = mapped_column(Text)
     exit_code: Mapped[int | None] = mapped_column(Integer)
+    #: Self-reported progress from ``$SERVERPILOT_PROGRESS_FILE`` (0..1 and optional label).
+    reported_progress: Mapped[float | None] = mapped_column(Float)
+    reported_progress_text: Mapped[str | None] = mapped_column(String(120))
     #: Why it ended, in the words the App shows.
     end_reason: Mapped[str | None] = mapped_column(String(500))

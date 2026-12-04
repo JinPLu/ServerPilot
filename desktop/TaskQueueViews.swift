@@ -29,6 +29,16 @@ struct LaneTimeline: View {
         )
     }
 
+    private var unscheduledQueuedCount: Int {
+        store.snapshot.jobs.filter { $0.isQueued && $0.expectedStart == nil }.count
+    }
+
+    private var subtitle: String {
+        let base = "按服务器排开，过去 1 小时到未来 7 小时"
+        guard unscheduledQueuedCount > 0 else { return base }
+        return "\(base) · 另有 \(unscheduledQueuedCount) 个排队作业未声明前置时长，见下方列表"
+    }
+
     var body: some View {
         if !lanes.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
@@ -37,9 +47,11 @@ struct LaneTimeline: View {
                         .font(Typography.sectionTitle)
                         .foregroundStyle(DesignTokens.ink)
                         .accessibilityAddTraits(.isHeader)
-                    Text("按服务器排开，过去 1 小时到未来 7 小时")
+                    Text(subtitle)
                         .font(Typography.annotation)
                         .foregroundStyle(DesignTokens.mutedInk)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                     Spacer()
                     legend
                 }
@@ -73,7 +85,7 @@ struct LaneTimeline: View {
 
     private func legendBar(_ label: String, style: TaskLane.Kind) -> some View {
         HStack(spacing: 6) {
-            Bar(kind: style, color: DesignTokens.mutedInk, done: style == .running ? 0.6 : nil, openEnded: false)
+            Bar(kind: style, color: DesignTokens.mutedInk, done: style == .running ? 0.6 : nil, openEnded: false, clippedRight: false)
                 .frame(width: 26, height: 9)
             Text(label)
         }
@@ -151,7 +163,7 @@ struct LaneTimeline: View {
         let waiting = lane.blocks.filter { $0.kind == .queued }.count
         let rows = lane.blocks.sorted { order($0) < order($1) }
         let bounds = lane.blocks.map(\.start).min().map { first in
-            (first, lane.blocks.map { $0.end ?? start.addingTimeInterval(span) }.max() ?? first)
+            (first, lane.blocks.map { $0.end ?? now }.max() ?? first)
         }
         return HStack(alignment: .top, spacing: 0) {
             VStack(alignment: .leading, spacing: 0) {
@@ -239,15 +251,21 @@ struct LaneTimeline: View {
     @ViewBuilder
     private func bar(_ block: TaskLane.Block, color: Color, width: CGFloat) -> some View {
         let windowEnd = start.addingTimeInterval(span)
+        let nowX = x(for: now, width: width)
         let left = x(for: max(block.start, start), width: width)
-        let right = x(for: min(block.end ?? windowEnd, windowEnd), width: width)
+        let isOpenEnded = block.end == nil
+        let clippedRight = (block.end ?? now) > windowEnd
+        let openTail: CGFloat = isOpenEnded ? min(34, max(width - nowX, 0)) : 0
+        let right: CGFloat = isOpenEnded
+            ? min(max(nowX, left + 6) + openTail, width)
+            : x(for: min(block.end ?? windowEnd, windowEnd), width: width)
         let length = max(right - left, 6)
         let progress = job(block)?.progress(at: now)
         let done: Double? = block.kind == .running
-            ? Double(min(max((x(for: now, width: width) - left) / length, 0), 1))
+            ? Double(min(max((nowX - left) / length, 0), 1))
             : nil
         ZStack(alignment: .leading) {
-            Bar(kind: block.kind, color: color, done: done, openEnded: block.end == nil || (block.end ?? windowEnd) > windowEnd)
+            Bar(kind: block.kind, color: color, done: done, openEnded: isOpenEnded, clippedRight: clippedRight)
                 .frame(width: length, height: Self.barHeight)
                 .help(tooltip(block))
                 .offset(x: left)
@@ -288,11 +306,13 @@ struct LaneTimeline: View {
         switch block.kind {
         case .running:
             if let job = job(block), job.isOverdue(at: now) { return "超时" }
-            return progress.map { "\(Int(($0 * 100).rounded()))%" }
+            if let progress { return "\(Int((progress * 100).rounded()))%" }
+            if block.end == nil { return "未声明时长" }
+            return nil
         case .queued:
             return job(block)?.expectedStart.map { "\(clock($0)) 开始" }
         case .task:
-            return nil
+            return block.end == nil ? "未声明时长" : nil
         }
     }
 
@@ -300,12 +320,19 @@ struct LaneTimeline: View {
         guard let job = job(block) else {
             return block.end.map { "\(block.title) · 预计 \(clock($0)) 结束" } ?? "\(block.title) · 未声明时长"
         }
-        var lines = [job.task, job.stateLabel, "\(job.gpuCount) 张卡"]
+        var lines = [job.task, job.stateLabel, job.gpuCountLabel]
+        if let label = job.progressLabel {
+            lines.append("进度 \(label)")
+        } else if let pct = job.progress(at: now) {
+            lines.append("进度 \(Int((pct * 100).rounded()))%")
+        }
         if job.isQueued, let start = job.expectedStart {
             lines.append("预计 \(clock(start)) 开始")
         }
         if let end = job.expectedEnd {
             lines.append("预计 \(clock(end)) 结束")
+        } else if job.isRunning {
+            lines.append("未声明时长")
         }
         return lines.joined(separator: " · ")
     }
@@ -323,37 +350,80 @@ struct LaneTimeline: View {
     }
 }
 
-/// One Gantt bar. A running job is solid up to now and pale after; a waiting
-/// job is a dashed outline; other work is solid throughout. An open end has
-/// no rounded cap, so it reads as running on past the edge.
+/// One Gantt bar. A running job is solid up to now and pale after; an
+/// open-ended job (no declared duration) finishes with a short fading dashed
+/// tail right past now instead of filling the future horizon.
 private struct Bar: View {
     let kind: TaskLane.Kind
     let color: Color
     let done: Double?
     let openEnded: Bool
+    let clippedRight: Bool
 
     var body: some View {
         GeometryReader { geometry in
+            let trailing = (openEnded || clippedRight) ? 2 : geometry.size.height / 2
             let shape = UnevenRoundedRectangle(
                 topLeadingRadius: geometry.size.height / 2, bottomLeadingRadius: geometry.size.height / 2,
-                bottomTrailingRadius: openEnded ? 2 : geometry.size.height / 2,
-                topTrailingRadius: openEnded ? 2 : geometry.size.height / 2
+                bottomTrailingRadius: trailing, topTrailingRadius: trailing
             )
             ZStack(alignment: .leading) {
                 switch kind {
                 case .task:
-                    shape.fill(color.opacity(0.42))
+                    if openEnded {
+                        let solidWidth = max(geometry.size.width - 34, 6)
+                        shape.fill(color.opacity(0.42))
+                            .mask(alignment: .leading) { Rectangle().frame(width: solidWidth) }
+                        openTail(width: geometry.size.width - solidWidth, height: geometry.size.height, opacity: 0.42)
+                            .offset(x: solidWidth)
+                    } else {
+                        shape.fill(color.opacity(0.42))
+                    }
                 case .running:
-                    shape.fill(color.opacity(0.22))
-                    shape.fill(color)
-                        .mask(alignment: .leading) {
-                            Rectangle().frame(width: geometry.size.width * (done ?? 0))
-                        }
+                    if openEnded {
+                        let solidWidth = geometry.size.width * (done ?? 0)
+                        shape.fill(color)
+                            .mask(alignment: .leading) { Rectangle().frame(width: solidWidth) }
+                        openTail(width: max(geometry.size.width - solidWidth, 0), height: geometry.size.height, opacity: 0.72)
+                            .offset(x: solidWidth)
+                    } else {
+                        shape.fill(color.opacity(0.22))
+                        shape.fill(color)
+                            .mask(alignment: .leading) {
+                                Rectangle().frame(width: geometry.size.width * (done ?? 0))
+                            }
+                    }
                 case .queued:
                     shape.fill(color.opacity(0.08))
                     shape.stroke(color.opacity(0.8), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func openTail(width: CGFloat, height: CGFloat, opacity: Double) -> some View {
+        if width > 1 {
+            let tailShape = UnevenRoundedRectangle(
+                topLeadingRadius: 0, bottomLeadingRadius: 0,
+                bottomTrailingRadius: 3, topTrailingRadius: 3
+            )
+            ZStack {
+                tailShape.fill(
+                    LinearGradient(
+                        colors: [color.opacity(opacity * 0.35), color.opacity(0)],
+                        startPoint: .leading, endPoint: .trailing
+                    )
+                )
+                tailShape.stroke(
+                    LinearGradient(
+                        colors: [color.opacity(opacity), color.opacity(0)],
+                        startPoint: .leading, endPoint: .trailing
+                    ),
+                    style: StrokeStyle(lineWidth: 1, dash: [4, 3])
+                )
+            }
+            .frame(width: width, height: height)
         }
     }
 }
@@ -425,8 +495,14 @@ private struct JobRow: View {
     let now: Date
 
     private var server: String {
-        guard let id = job.serverID else { return "等待安排服务器" }
-        return store.snapshot.endpoint(id: id)?.connectionAddress ?? id
+        if let id = job.serverID {
+            return store.snapshot.endpoint(id: id)?.connectionAddress ?? id
+        }
+        if let groupID = job.serverGroupID {
+            let groupName = store.snapshot.serverGroup(id: groupID)?.displayName ?? groupID
+            return "\(groupName) · 待分配"
+        }
+        return "待分配"
     }
 
     /// Status is a coloured dot beside neutral words: blue runs, red failed.
@@ -448,14 +524,21 @@ private struct JobRow: View {
         }
         if job.isRunning, let startedAt = job.startedAt {
             let ran = elapsedLabel(Int(now.timeIntervalSince(startedAt)))
-            guard let declared = job.durationSeconds else { return "已运行 \(ran) · 未声明时长" + attemptNote }
-            if job.isOverdue(at: now) { return "已运行 \(ran) · 超出声明的 \(durationLabel(declared))" + attemptNote }
-            return "已运行 \(ran) / \(durationLabel(declared))" + attemptNote
+            let prefix = job.progressLabel.map { "\($0) · " } ?? ""
+            guard let declared = job.durationSeconds else { return "\(prefix)已运行 \(ran) · 未声明时长" + attemptNote }
+            if job.isOverdue(at: now) { return "\(prefix)已运行 \(ran) · 超出声明的 \(durationLabel(declared))" + attemptNote }
+            return "\(prefix)已运行 \(ran) / \(durationLabel(declared))" + attemptNote
+        }
+        var endedParts: [String] = []
+        if let startedAt = job.startedAt, let endedAt = job.endedAt {
+            endedParts.append("耗时 \(elapsedLabel(max(Int(endedAt.timeIntervalSince(startedAt)), 0)))")
         }
         if let code = job.exitCode {
-            return code == 0 ? "退出码 0" : "退出码 \(code)"
+            endedParts.append(code == 0 ? "退出码 0" : "退出码 \(code)")
+        } else if let reason = job.endReason, !reason.isEmpty {
+            endedParts.append(reason)
         }
-        return job.endReason ?? ""
+        return endedParts.joined(separator: " · ")
     }
 
     /// A rerun says which run it is; a first run says nothing.
@@ -471,7 +554,7 @@ private struct JobRow: View {
                     .foregroundStyle(DesignTokens.ink)
                     .lineLimit(1)
                     .help(job.command)
-                Text("\(job.projectID) · \(server) · \(job.gpuCount) 张卡")
+                Text("\(job.projectID) · \(server) · \(job.gpuCountLabel)")
                     .font(Typography.annotation)
                     .foregroundStyle(DesignTokens.mutedInk)
                     .lineLimit(1)

@@ -375,6 +375,21 @@ struct ServerFleet: Identifiable {
             return total + snapshot.gpus(for: endpoint).filter(\.isPubliclyAvailable).count
         }
     }
+
+    @MainActor
+    func totalCardCount(in snapshot: BrokerSnapshot) -> Int {
+        servers.reduce(0) { total, endpoint in
+            if let capacity = endpoint.schedulerCapacity {
+                return total + max(capacity.freeGPUCount, snapshot.gpus(for: endpoint).count)
+            }
+            return total + snapshot.gpus(for: endpoint).count
+        }
+    }
+
+    @MainActor
+    func hasOnlineServer(in snapshot: BrokerSnapshot) -> Bool {
+        servers.contains { $0.monitorStatus == "ONLINE" }
+    }
 }
 
 func serverFleets(in snapshot: BrokerSnapshot) -> [ServerFleet] {

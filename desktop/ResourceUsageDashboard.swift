@@ -26,6 +26,8 @@ struct ResourceUsageDashboard: View {
     private var endedJobs: [JobRecord] {
         store.snapshot.jobs.filter(\.hasEnded).sorted { ($0.endedAt ?? .distantPast) > ($1.endedAt ?? .distantPast) }
     }
+    private var succeededTodayCount: Int { endedJobs.filter { $0.state == "succeeded" }.count }
+    private var failedTodayCount: Int { endedJobs.filter { ["failed", "lost"].contains($0.state) }.count }
 
     private var heldCards: Int { store.snapshot.leases.reduce(0) { $0 + $1.gpuCount } }
 
@@ -34,32 +36,51 @@ struct ResourceUsageDashboard: View {
             ContentUnavailableView("当前没有资源分配。", systemImage: "square.stack.3d.up.slash")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            ScrollView {
-                // Progress and the line at now move with the clock, not only
-                // when the server's data changes.
-                TimelineView(.periodic(from: .now, by: 30)) { context in
-                    VStack(alignment: .leading, spacing: 18) {
-                        Text(summaryLine)
-                            .font(Typography.annotation)
-                            .monospacedDigit()
-                            .foregroundStyle(DesignTokens.mutedInk)
-                        if !queuedJobs.isEmpty || !runningJobs.isEmpty {
-                            // The queue runs in this Mac's ServerPilot, not on the servers.
-                            Label("有作业在排队或运行时，ServerPilot 会让这台 Mac 保持唤醒；合盖或关机时队列暂停，醒来后继续。", systemImage: "moon.zzz")
-                                .font(Typography.annotation)
-                                .foregroundStyle(DesignTokens.mutedInk)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    // Progress and the line at now move with the clock, not only
+                    // when the server's data changes.
+                    TimelineView(.periodic(from: .now, by: 30)) { context in
+                        VStack(alignment: .leading, spacing: 18) {
+                            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                Text(summaryLine)
+                                    .font(Typography.annotation)
+                                    .monospacedDigit()
+                                    .foregroundStyle(DesignTokens.mutedInk)
+                                if !endedJobs.isEmpty {
+                                    Button {
+                                        withAnimation(.easeOut(duration: 0.2)) {
+                                            proxy.scrollTo("ended-jobs-section", anchor: .top)
+                                        }
+                                    } label: {
+                                        Text(endedJumpLabel)
+                                            .font(Typography.annotation)
+                                            .monospacedDigit()
+                                            .foregroundStyle(DesignTokens.interaction)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("跳转到今天结束的作业列表")
+                                }
+                            }
+                            if !queuedJobs.isEmpty || !runningJobs.isEmpty {
+                                // The queue runs in this Mac's ServerPilot, not on the servers.
+                                Label("有作业在排队或运行时，ServerPilot 会让这台 Mac 保持唤醒；合盖或关机时队列暂停，醒来后继续。", systemImage: "moon.zzz")
+                                    .font(Typography.annotation)
+                                    .foregroundStyle(DesignTokens.mutedInk)
+                            }
+                            LaneTimeline(store: store, now: context.date)
+                            JobListSection(store: store, title: "运行中的作业", jobs: runningJobs, now: context.date)
+                            JobListSection(store: store, title: "排队中", jobs: queuedJobs, now: context.date)
+                            section("需要留意", leases: quiet)
+                            section("运行中的任务", leases: running)
+                            JobListSection(store: store, title: "今天结束的作业", jobs: endedJobs, now: context.date)
+                                .id("ended-jobs-section")
                         }
-                        LaneTimeline(store: store, now: context.date)
-                        JobListSection(store: store, title: "运行中的作业", jobs: runningJobs, now: context.date)
-                        JobListSection(store: store, title: "排队中", jobs: queuedJobs, now: context.date)
-                        section("需要留意", leases: quiet)
-                        section("运行中的任务", leases: running)
-                        JobListSection(store: store, title: "今天结束的作业", jobs: endedJobs, now: context.date)
+                        .padding(.horizontal, 24)
+                        .padding(.top, 20)
+                        .padding(.bottom, 20)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .padding(.horizontal, 24)
-                    .padding(.top, 20)
-                    .padding(.bottom, 20)
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             // The sidebar item and the page title already name this page; a
@@ -75,6 +96,21 @@ struct ResourceUsageDashboard: View {
         if !queuedJobs.isEmpty { parts.append("\(queuedJobs.count) 个排队") }
         parts.append("占用 \(heldCards) 张卡")
         return parts.joined(separator: " · ")
+    }
+
+    private var endedJumpLabel: String {
+        let total = runningJobs.count + queuedJobs.count + endedJobs.count
+        var parts: [String] = []
+        if succeededTodayCount > 0 {
+            let ratio = (!runningJobs.isEmpty || !queuedJobs.isEmpty) ? "（\(succeededTodayCount)/\(total)）" : ""
+            parts.append("今日已完成 \(succeededTodayCount)\(ratio)")
+        } else {
+            parts.append("今日已结束 \(endedJobs.count)")
+        }
+        if failedTodayCount > 0 {
+            parts.append("失败 \(failedTodayCount)")
+        }
+        return "· " + parts.joined(separator: " · ") + " ↓"
     }
 
     @ViewBuilder

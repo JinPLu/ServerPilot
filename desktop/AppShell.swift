@@ -172,6 +172,30 @@ private struct AppSidebar: View {
         store.allowsMutations && store.supportsServerGroupCRUD
     }
 
+    private var activeTaskCount: Int {
+        let jobLeaseIDs = Set(store.snapshot.jobs.compactMap(\.leaseID))
+        let nonJobLeases = store.snapshot.leases.filter { !jobLeaseIDs.contains($0.id) }.count
+        let activeJobs = store.snapshot.jobs.filter { $0.isRunning || $0.isQueued }.count
+        return nonJobLeases + activeJobs
+    }
+
+    private func fleetBadge(_ fleet: ServerFleet) -> (text: String?, dot: Color?, help: String) {
+        guard !fleet.servers.isEmpty else { return (nil, nil, fleet.name) }
+        let free = fleet.freeCardCount(in: store.snapshot)
+        let total = fleet.totalCardCount(in: store.snapshot)
+        let online = fleet.hasOnlineServer(in: store.snapshot)
+        if !online {
+            let text = total > 0 ? "0/\(total)" : "离线"
+            return (text, DesignTokens.danger, "\(fleet.name)：离线（共 \(total) 张卡）")
+        }
+        if total > 0 {
+            let dot = free > 0 ? DesignTokens.success : DesignTokens.loadBlue
+            let state = free > 0 ? "空闲 \(free) / 共 \(total) 张卡" : "全部使用中（0/\(total) 空闲）"
+            return ("\(free)/\(total)", dot, "\(fleet.name)：\(state)")
+        }
+        return ("\(free)", free > 0 ? DesignTokens.success : DesignTokens.mutedInk, "\(fleet.name)：空闲 \(free) 张卡")
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             Color.clear.frame(height: 8)
@@ -182,7 +206,7 @@ private struct AppSidebar: View {
             SidebarSelection(title: "服务器", systemImage: "server.rack", selected: selectedSection == .resources && selectedGroupID == nil, compact: compact) {
                 navigate(.resources)
             }
-            SidebarSelection(title: "任务", systemImage: "list.bullet.rectangle", badge: store.snapshot.leases.isEmpty ? nil : "\(store.snapshot.leases.count)", selected: selectedSection == .leases, compact: compact) {
+            SidebarSelection(title: "任务", systemImage: "list.bullet.rectangle", badge: activeTaskCount == 0 ? nil : "\(activeTaskCount)", selected: selectedSection == .leases, compact: compact) {
                 navigate(.leases)
             }
 
@@ -210,10 +234,13 @@ private struct AppSidebar: View {
                 .padding(.trailing, 12)
                 .padding(.top, 10)
                 ForEach(groupRows) { fleet in
+                    let indicator = fleetBadge(fleet)
                     SidebarSelection(
                         title: fleet.name,
                         systemImage: nil,
-                        badge: fleet.servers.isEmpty ? nil : "\(fleet.freeCardCount(in: store.snapshot))",
+                        badge: indicator.text,
+                        badgeDot: indicator.dot,
+                        helpText: indicator.help,
                         selected: selectedSection == .resources && selectedGroupID == fleet.id,
                         compact: false
                     ) {
@@ -264,6 +291,8 @@ private struct SidebarSelection: View {
     let title: String
     let systemImage: String?
     var badge: String? = nil
+    var badgeDot: Color? = nil
+    var helpText: String? = nil
     let selected: Bool
     let compact: Bool
     let action: () -> Void
@@ -284,10 +313,18 @@ private struct SidebarSelection: View {
                         .lineLimit(1)
                     Spacer(minLength: 4)
                     if let badge {
-                        Text(badge)
-                            .font(Typography.annotation)
-                            .monospacedDigit()
-                            .foregroundStyle(DesignTokens.mutedInk)
+                        HStack(spacing: 5) {
+                            if let badgeDot {
+                                Circle()
+                                    .fill(badgeDot)
+                                    .frame(width: 6, height: 6)
+                                    .accessibilityHidden(true)
+                            }
+                            Text(badge)
+                                .font(Typography.annotation)
+                                .monospacedDigit()
+                                .foregroundStyle(DesignTokens.mutedInk)
+                        }
                     }
                 }
             }
@@ -302,7 +339,7 @@ private struct SidebarSelection: View {
         }
         .buttonStyle(.plain)
         .padding(.horizontal, compact ? 8 : 10)
-        .help(title)
+        .help(helpText ?? title)
         .accessibilityLabel(title)
         .accessibilityValue(selected ? "当前页面" : (badge ?? "未选中"))
         .onHover { hovering = $0 }

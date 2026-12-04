@@ -51,6 +51,25 @@ struct JobQueueTests {
         #expect(job("late", state: "running", started: -90).isOverdue(at: now))
     }
 
+    @Test func reportedProgressAndFlexibleQueuedRangeDisplayHonestly() {
+        let reported = JobRecord(raw: [
+            "job_id": "r1", "task": "eval", "project_id": "vision", "state": "running",
+            "gpu_count": 8, "gpu_min": 4, "gpu_max": 8, "started_at": iso(-20),
+            "reported_progress": 0.9465, "progress_label": "1893/2000",
+        ])!
+        #expect(reported.progress(at: now) == 0.9465)
+        #expect(reported.progressLabel == "1893/2000")
+        #expect(reported.gpuCountLabel == "8 张卡")
+
+        let flexQueued = JobRecord(raw: [
+            "job_id": "q1", "task": "next", "project_id": "vision", "state": "queued",
+            "gpu_count": 4, "gpu_min": 4, "gpu_max": 8, "server_group_id": "baidu-baige",
+        ])!
+        #expect(flexQueued.gpuCountLabel == "4–8 张卡")
+        #expect(flexQueued.serverGroupID == "baidu-baige")
+        #expect(flexQueued.serverID == nil)
+    }
+
     @Test func aJobSaysWhatItWaitsForWhichRunItIsAndWhenItWasSkipped() {
         let waiting = JobRecord(raw: ["job_id": "2", "task": "eval", "project_id": "vision", "state": "queued",
                                       "after": ["train"], "waiting_for": ["train"], "attempt": 2, "retries": 1])!

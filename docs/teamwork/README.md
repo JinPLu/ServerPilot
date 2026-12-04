@@ -8,6 +8,7 @@
 
 ## Project current state
 
+- **6.1.1（12 月 4 日）**：基于 27 作业队列实盘反馈完成 5 项修正——排队弹性卡数暴露 `max_gpus` 与区间展示且未知开始时间不伪绑服务器、未声明时长作业甘特图改画短渐隐虚线尾、任务页顶部补齐「今日已完成」跳转与已结束耗时、新增 `$SERVERPILOT_PROGRESS_FILE` 抗日志噪声进度上报（迁移 `20261204_0049`）、侧栏服务器组改为 `空闲/总数` + 状态点。
 - **6.1.0（12 月 4 日）**：四个 MCP 工具全部支持显式 `project` 并按 `(MCP 进程, project)` 隔离多项目会话，修复 Antigravity 等无 workspace root 客户端的 `project_required` 死锁；`mcp install` / `config` / `policy` 原生支持 Antigravity 与 Gemini CLI（含 `~/.gemini/GEMINI.md` 规则同步与悬空符号链接/非 UTF-8 容错）；按批准范围精简 App（移除手动申请/改派 UI、测试夹具与 `UserNotifications` 链接）、CLI（移除冗余手动命令及 `import-servers`/`gpu-broker` 兼容）与 `prometheus-client` 依赖，并重写 6.0.0/6.1.0 更新日志。
 - **6.0.0（11 月 29 日，派发排查）**：用户反映 Agent“老是起不动任务”。查明主因是分组内 `server_id` 被忽略，数据只在某台机器上的任务反复拿到同组别的机器（一个任务空转 25 小时、80 次）；用户选“允许指定”，并要求记下 SSH 报错原文、长期失败的服务器降频探测，均已实现。证据与未验证项见[状态文档](../IMPLEMENTATION_STATUS_zh.md)同日条目。
 - **6.0.0（11 月 29 日）**：任务排队（MCP `gpu_queue`，ServerPilot 在直连服务器上启动、看守、归还）、按服务器排线路（单卡作业铺满空卡、卡数范围、保守补空隙）、任务页甘特图，方向由用户选定并推翻“不排队”。第二轮按推荐补上作业依赖 `after`、项目轮流、`gpu_apply` 不占排队预留、登录 shell、重试、启动中途重启接回、有作业时阻止 Mac 空闲睡眠。真实服务器试跑通过，已随 6.0.0 发布；待定项第 5、7–12 项未做。见[计划](plans/task-queue-and-lanes.md)。
