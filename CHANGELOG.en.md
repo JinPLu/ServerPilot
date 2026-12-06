@@ -4,6 +4,12 @@
 
 This changelog records user-visible changes; implementation details belong in Git history.
 
+## 6.1.2 - 2026-12-07
+
+- **Accurate `reserved_for_queue` reporting on keepalive hosts and non-blocking replanning for unpinned queued jobs.** When `gpu_apply` cannot claim a keepalive host because its cards are reserved for queued jobs, it now reports `reserved_for_queue` (with guidance to pass `duration_seconds` to backfill) instead of a misleading `keepalive` exclusion. Explicitly requesting a host that only held an unpinned queued job by tie-breaker now succeeds when another equally free host absorbs the queued job without delay.
+- **Visible keepalive cooldown in the desktop App and immediate manual start.** Servers and GPUs in post-release keepalive cooldown now display their remaining cooldown instead of a silent green Idle dot, and explicitly enabling keepalive (or clicking "Start Now") bypasses the automatic 10-minute cooldown immediately.
+- **Settle in-flight queued jobs whose server was deleted.** Deleting an unreachable server or checking an in-flight job on a removed server now settles the job cleanly instead of retrying and spamming `daemon.log`.
+
 ## 6.1.1 - 2026-12-04
 
 **Upgrade notes:** Run `serverpilot mcp policy --install` after upgrading to refresh global rule files. The database migrates automatically on daemon startup without interrupting running or queued jobs.

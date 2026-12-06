@@ -183,6 +183,8 @@ def _idempotency_key(value: str | None) -> str:
 
 
 def _public_error_message(exc: BrokerError) -> str:
+    if exc.code == "no_capacity" and (exc.details or {}).get("reason") == "reserved_for_queue":
+        return "空闲 GPU 已为排队任务预留；声明 duration_seconds 可在排队任务开始前插空使用，或稍后重试。"
     messages = {
         "no_capacity": "当前没有满足本次申请的可用 GPU；本次申请未排队。",
         "keepalive_cuda_target_unavailable": (
@@ -312,6 +314,9 @@ def _public_keepalive_result(
         "error_gpu_count": max(0, int(keepalive.get("error_gpu_count") or 0)),
         "eligible_idle_gpu_count": max(0, int(keepalive.get("eligible_idle_gpu_count") or 0)),
     }
+    cooldown = max(0, int(keepalive.get("cooldown_remaining_seconds") or 0))
+    if cooldown > 0:
+        public["cooldown_remaining_seconds"] = cooldown
     message = keepalive.get("message")
     if isinstance(message, str) and message:
         public["message"] = message
@@ -515,6 +520,7 @@ def create_app(
         endpoint_id: str,
         *,
         idempotency_key: str,
+        ignore_cooldown: bool = False,
     ) -> None:
         """Execute a service-produced per-GPU keepalive transition plan.
 
@@ -527,7 +533,9 @@ def create_app(
 
         async with keepalive_reconcile_lock(endpoint_id):
             endpoint = await service.in_domain(service.collector_endpoint, endpoint_id)
-            plan = await service.in_domain(service.list_keepalive_transitions, endpoint_id)
+            plan = await service.in_domain(
+                service.list_keepalive_transitions, endpoint_id, ignore_cooldown=ignore_cooldown
+            )
             transitions = plan.get("transitions")
             if not isinstance(transitions, list):
                 raise BrokerError(
@@ -846,6 +854,24 @@ def create_app(
                         details={"failed_gpu_ids": [item["gpu_id"] for item in stop_failures]},
                     )
 
+    def _refine_no_capacity(exc: BrokerError, plan: dict[str, Any]) -> BrokerError:
+        """Replace first-pass keepalive exclusions with the post-reclaim reason.
+
+        The ordinary claim excludes keepalive cards before queue reservation or
+        other filters ever see them. When reclaim planning still cannot satisfy
+        the claim, its exclusion map carries the real blocker (for example
+        ``reserved_for_queue`` or ``keepalive_not_verified``).
+        """
+
+        excluded = plan.get("excluded")
+        if not isinstance(excluded, dict):
+            return exc
+        details = dict(exc.details or {})
+        details["excluded"] = excluded
+        if isinstance(plan.get("candidate_count"), int):
+            details["candidate_count"] = plan["candidate_count"]
+        return BrokerError(exc.code, exc.message, status_code=exc.status_code, details=details)
+
     async def reclaim_keepalive_for_claim(
         actor: ActorContext,
         request_data_provider: Callable[[], RequestCreate],
@@ -853,7 +879,7 @@ def create_app(
         *,
         idempotency_key: str | None,
         locked_endpoint_ids: set[str] | None = None,
-    ) -> dict[str, Any] | None:
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         """Make only a fully matching, verified keeper placement claimable.
 
         This is not generic preemption: the service's regular allocator first
@@ -864,20 +890,18 @@ def create_app(
         the claim blocked rather than broadening the set.
         """
 
-        async def execute_locked() -> dict[str, Any] | None:
+        async def execute_locked() -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
             request_data = request_data_provider()
             plan = await service.in_domain(service.plan_keepalive_reclaim, request_data)
             transitions = plan.get("transitions")
-            if (
-                plan.get("complete") is not True
-                or not isinstance(transitions, list)
-                or not transitions
-            ):
-                return None
+            if plan.get("complete") is not True:
+                return None, plan
+            if not isinstance(transitions, list) or not transitions:
+                return None, None
             targets: list[dict[str, str]] = []
             for transition in transitions:
                 if not isinstance(transition, dict) or transition.get("action") != "reclaim":
-                    return None
+                    return None, None
                 endpoint_id = transition.get("endpoint_id")
                 gpu_id = transition.get("gpu_id")
                 gpu_uuid = transition.get("gpu_uuid")
@@ -886,7 +910,7 @@ def create_app(
                     isinstance(value, str) and value
                     for value in (endpoint_id, gpu_id, gpu_uuid, lease_id)
                 ):
-                    return None
+                    return None, None
                 targets.append(
                     {
                         "endpoint_id": endpoint_id,
@@ -896,7 +920,7 @@ def create_app(
                     }
                 )
             if len({target["gpu_id"] for target in targets}) != len(targets):
-                return None
+                return None, None
             by_endpoint: dict[str, list[dict[str, str]]] = defaultdict(list)
             for target in targets:
                 by_endpoint[target["endpoint_id"]].append(target)
@@ -904,11 +928,11 @@ def create_app(
                 endpoint = await service.in_domain(service.collector_endpoint, endpoint_id)
                 adapter_id = endpoint.keepalive_adapter_id
                 if adapter_id is None:
-                    return None
+                    return None, None
                 try:
                     adapter = keepalive_adapter_resolver(adapter_id)
                 except (KeyError, ValueError):
-                    return None
+                    return None, None
                 prepared: list[dict[str, str]] = []
                 for target in endpoint_targets:
                     pending = await service.in_domain(
@@ -919,7 +943,7 @@ def create_app(
                     )
                     observed_lease_id = pending.get("keepalive", {}).get("lease_id")
                     if observed_lease_id != target["lease_id"]:
-                        return None
+                        return None, None
                     prepared.append(target)
                 gpu_uuids = [target["gpu_uuid"] for target in prepared]
                 adapter_code: str | None = None
@@ -988,7 +1012,7 @@ def create_app(
             # Keep the endpoint locks through the ordinary claim.
             # Otherwise collector reconciliation could observe the fresh
             # empty GPU and restart its keeper in the gap.
-            return await claim()
+            return await claim(), None
 
         if locked_endpoint_ids is not None:
             return await execute_locked()
@@ -1026,9 +1050,9 @@ def create_app(
                     persistent_lease=persistent_lease,
                 )
             except BrokerError as exc:
-                if exc.code != "no_capacity":
+                if exc.code != "no_capacity" or (exc.details or {}).get("project_policy"):
                     raise
-                claimed = await reclaim_keepalive_for_claim(
+                claimed, reclaim_plan = await reclaim_keepalive_for_claim(
                     actor,
                     lambda: request_data,
                     functools.partial(
@@ -1044,6 +1068,8 @@ def create_app(
                 )
                 if claimed is not None:
                     return claimed
+                if reclaim_plan is not None:
+                    exc = _refine_no_capacity(exc, reclaim_plan)
                 claimed = await service.claim_provider(
                     actor,
                     request_data,
@@ -1236,6 +1262,14 @@ def create_app(
 
         try:
             endpoint = await service.in_domain(service.collector_endpoint, flight["server_id"])
+        except BrokerError as exc:
+            if exc.code in {"endpoint_not_found", "endpoint_not_collectable"}:
+                state = "cancelled" if flight["state"] == "stopping" else "lost"
+                await finish_job(flight["job_id"], state, reason="its server no longer exists")
+                return
+            logger.warning("could not check a starting job on %s", flight["server_id"], exc_info=True)
+            return
+        try:
             launched = await job_runner.recover(app.state.job_command_runner, endpoint, flight["run_id"])
         except Exception:
             logger.warning("could not check a starting job on %s", flight["server_id"], exc_info=True)
@@ -1258,6 +1292,15 @@ def create_app(
         for server_id, flights in by_server.items():
             try:
                 endpoint = await service.in_domain(service.collector_endpoint, server_id)
+            except BrokerError as exc:
+                if exc.code in {"endpoint_not_found", "endpoint_not_collectable"}:
+                    for flight in flights:
+                        state = "cancelled" if flight["state"] == "stopping" else "lost"
+                        await finish_job(flight["job_id"], state, reason="its server no longer exists")
+                    continue
+                logger.warning("could not check queued jobs on %s", server_id, exc_info=True)
+                continue
+            try:
                 seen = await job_runner.observe(
                     app.state.job_command_runner, endpoint,
                     [(flight["run_id"], flight["pid"]) for flight in flights],
@@ -1601,14 +1644,16 @@ def create_app(
             try:
                 return await resize()
             except BrokerError as exc:
-                if exc.code != "no_capacity":
+                if exc.code != "no_capacity" or (exc.details or {}).get("project_policy"):
                     raise
-                resized = await reclaim_keepalive_for_claim(
+                resized, reclaim_plan = await reclaim_keepalive_for_claim(
                     actor, lambda: request_data, resize,
                     idempotency_key=None, locked_endpoint_ids=endpoint_ids,
                 )
                 if resized is not None:
                     return resized
+                if reclaim_plan is not None:
+                    exc = _refine_no_capacity(exc, reclaim_plan)
                 raise explained_no_capacity(actor, exc, add_count) from None
 
     async def redeclare_task(actor: ActorContext, body: ApplyBody, holding: dict[str, Any]) -> dict[str, Any]:
@@ -1989,6 +2034,7 @@ def create_app(
             actor,
             endpoint_id,
             idempotency_key=mutation_key,
+            ignore_cooldown=state.enabled,
         )
         # Only this caller reads the aggregate. The collector reconciles after
         # every probe and used to compute it too, then throw it away -- about a

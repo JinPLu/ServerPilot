@@ -421,6 +421,93 @@ def test_job_progress_file_is_parsed_reported_and_cleared_on_retry(queue) -> Non
     assert retried["progress_label"] is None
 
 
+def test_unpinned_queued_job_does_not_block_explicit_server_when_another_host_fits(queue) -> None:  # type: ignore[no-untyped-def]
+    from serverpilot.models import Endpoint
+
+    queue.cards(4, "endpoint-a")
+    queue.cards(4, "endpoint-b")
+    # Register a third host so the predecessor runs there while both endpoint-a
+    # and endpoint-b stay equally free when the dependent 4-GPU job is planned.
+    # Tie-breaking places the unpinned dependent job on endpoint-a even though
+    # endpoint-b is equally free.
+    def add_third_endpoint(session):  # type: ignore[no-untyped-def]
+        base = session.get(Endpoint, "endpoint-a")
+        assert base is not None
+        now = utcnow()
+        session.add(
+            Endpoint(
+                id="endpoint-c",
+                host="10.0.0.3",
+                port=22,
+                ssh_user=base.ssh_user,
+                workspace_path=base.workspace_path,
+                observation_profile=base.observation_profile,
+                labels_json="[]",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+
+    queue.service._write(add_third_endpoint)
+    queue.cards(1, "endpoint-c")
+    queue.submit(
+        {"task": "prep", "command": "python prep.py", "gpu_count": 1, "server_id": "endpoint-c",
+         "duration_seconds": HOUR},
+        {"task": "after-prep", "command": "python train.py", "gpu_count": 4,
+         "duration_seconds": HOUR, "after": ["prep"]},
+    )
+    queue.dispatch()
+    assert queue.jobs()["after-prep"]["server_id"] == "endpoint-a"
+
+    # An open-ended claim pinned to endpoint-a succeeds because after-prep moves
+    # cleanly to endpoint-b at the exact same expected_start.
+    first = queue.rest.post(
+        "/api/v2/leases",
+        json={"project": "project-b", "task": "claim-a", "gpu_count": 4, "server_id": "endpoint-a"},
+        headers=HEADERS,
+    ).json()
+    assert first["lease"]["state"] in {"HELD", "ACTIVE"}
+    assert queue.jobs()["after-prep"]["server_id"] == "endpoint-b"
+
+    # A second open-ended claim on endpoint-b would truly delay after-prep, so
+    # it is still held back for the queue.
+    second = queue.rest.post(
+        "/api/v2/leases",
+        json={"project": "project-b", "task": "claim-b", "gpu_count": 4, "server_id": "endpoint-b"},
+        headers=HEADERS,
+    ).json()
+    assert second["error"]["code"] == "no_capacity"
+    assert second["error"]["details"]["reason"] == "reserved_for_queue"
+
+
+def test_stopping_job_on_deleted_server_settles_instead_of_looping(queue, admin_actor) -> None:  # type: ignore[no-untyped-def]
+    from serverpilot.models import Endpoint, Job
+
+    queue.cards(1, "endpoint-b")
+    queue.submit({"task": "doomed", "command": "python doomed.py", "server_id": "endpoint-b"})
+    queue.dispatch()
+    assert queue.cancel("doomed")["job"]["state"] == "stopping"
+
+    # Simulate an endpoint row already gone while a stopping job still points at it.
+    def drop_endpoint(session):  # type: ignore[no-untyped-def]
+        job = session.scalar(select(Job).where(Job.task_ref == "doomed"))
+        assert job is not None
+        lease = session.get(Lease, job.lease_id)
+        if lease is not None:
+            lease.state = "RELEASED"
+            lease.released_at = utcnow()
+        queue.service._purge_endpoint_restrict_history(session, "endpoint-b", now=utcnow())
+        endpoint = session.get(Endpoint, "endpoint-b")
+        if endpoint is not None:
+            session.delete(endpoint)
+
+    queue.service._write(drop_endpoint)
+    queue.dispatch()
+    settled = queue.jobs()["doomed"]
+    assert settled["state"] == "cancelled"
+    assert "no longer exists" in settled["end_reason"]
+
+
 @pytest.fixture
 def admin_actor(queue):  # type: ignore[no-untyped-def]
     return queue.service.local_actor("claude-code")

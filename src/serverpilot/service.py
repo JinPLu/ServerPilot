@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
+import math
 import random
 import re
 import secrets
@@ -1182,6 +1183,40 @@ class BrokerService:
                 now=now,
             )
             settled.append(lease.id)
+        for job in session.scalars(select(Job).where(
+            Job.endpoint_id == endpoint_id,
+            Job.ended_at.is_(None),
+            Job.state.in_(("starting", "running", "stopping")),
+        )).all():
+            reason = "its server was deleted while unreachable"
+            job.attempts += 1
+            if job.state == "stopping":
+                job.state = "cancelled"
+                job.ended_at = now
+                job.end_reason = reason
+                action = "job.cancelled"
+            elif job.attempts <= job.retries and job.pinned_endpoint_id != endpoint_id:
+                job.state = "queued"
+                job.end_reason = f"attempt {job.attempts}: {reason}; queued again"[:500]
+                job.lease_id = job.endpoint_id = job.gpu_count = None
+                job.pid = job.boot_id = job.start_ticks = job.started_at = None
+                job.reported_progress = job.reported_progress_text = None
+                action = "job.retried"
+            else:
+                job.state = "lost"
+                job.ended_at = now
+                job.end_reason = reason
+                action = "job.lost"
+            self._audit(
+                session,
+                actor_id=actor.id,
+                action=action,
+                resource_type="job",
+                resource_id=job.id,
+                result="success",
+                summary={"reason": reason, "endpoint_id": endpoint_id, "attempt": job.attempts},
+                now=now,
+            )
         if settled:
             session.flush()
         return settled
@@ -2918,12 +2953,16 @@ class BrokerService:
         available = cls._gpu_payload_is_publicly_available(gpu)
         keepalive = gpu.get("keepalive")
         keepalive = keepalive if isinstance(keepalive, dict) else {}
+        cooldown = keepalive.get("cooldown_remaining_seconds") or 0
         if monitor_status in {"ERROR", "STALE"}:
             status = "连接失败"
         elif available and (gpu.get("state") == "KEEPALIVE" or keepalive.get("actual") == "ON"):
             status = "空闲 · 占卡中"
         elif available and keepalive.get("actual") == "ERROR":
             status = f"空闲 · 占卡异常：{keepalive.get('reason') or '未知原因'}"
+        elif available and keepalive.get("desired") == "ON" and cooldown > 0:
+            minutes = max(1, math.ceil(cooldown / 60))
+            status = f"空闲 · 占卡冷却中（约 {minutes} 分钟）"
         elif available and keepalive.get("desired") == "ON":
             status = "空闲 · 占卡未运行"
         elif available:
@@ -2958,6 +2997,7 @@ class BrokerService:
         gpu_keepalive: Iterable[dict[str, Any]],
         *,
         eligible_idle_gpu_count: int,
+        cooldown_remaining_seconds: int = 0,
     ) -> dict[str, Any]:
         values = list(gpu_keepalive)
         status_counts: dict[str, int] = defaultdict(int)
@@ -2978,7 +3018,7 @@ class BrokerService:
         else:
             state = "OFF"
         desired = "ON" if endpoint.keepalive_policy == "idle_keepalive" else "OFF"
-        return {
+        result = {
             "configured": endpoint.keepalive_adapter_id is not None,
             "policy": endpoint.keepalive_policy,
             **BrokerService._endpoint_keepalive_targets(endpoint).as_dict(),
@@ -2990,6 +3030,9 @@ class BrokerService:
             "eligible_idle_gpu_count": eligible_idle_gpu_count,
             "reasons": reasons,
         }
+        if cooldown_remaining_seconds > 0:
+            result["cooldown_remaining_seconds"] = int(cooldown_remaining_seconds)
+        return result
 
     def _endpoint_keepalive_summary(
         self, session: Session, endpoint: Endpoint, now: datetime
@@ -3001,6 +3044,7 @@ class BrokerService:
         ).all()
         statuses = []
         eligible_idle_gpu_count = 0
+        max_cooldown = 0
         for gpu in gpus:
             lease = self._active_lease_for_gpu(session, gpu.id)
             gpu_state, _gpu_reason = self._gpu_state(session, gpu, now)
@@ -3022,16 +3066,22 @@ class BrokerService:
                 endpoint.keepalive_policy == "idle_keepalive"
                 and endpoint.keepalive_adapter_id is not None
                 and gpu_state == "AVAILABLE"
+            ):
                 # Same question as the transition planner's, so the same
                 # answer: a card still inside its post-release cooldown is not
                 # somewhere occupancy is about to start.
-                and self._workload_release_cooldown_remaining_seconds(session, gpu.id, now) <= 0
-            ):
-                eligible_idle_gpu_count += 1
+                cooldown = math.ceil(
+                    self._workload_release_cooldown_remaining_seconds(session, gpu.id, now)
+                )
+                if cooldown <= 0:
+                    eligible_idle_gpu_count += 1
+                else:
+                    max_cooldown = max(max_cooldown, cooldown)
         return self._keepalive_aggregate(
             endpoint,
             statuses,
             eligible_idle_gpu_count=eligible_idle_gpu_count,
+            cooldown_remaining_seconds=max_cooldown,
         )
 
     @staticmethod
@@ -3219,7 +3269,9 @@ class BrokerService:
         elapsed = (now - (_as_utc(released_at) or now)).total_seconds()
         return max(0.0, cooldown - elapsed)
 
-    def list_keepalive_transitions(self, endpoint_id: str | None = None) -> dict[str, Any]:
+    def list_keepalive_transitions(
+        self, endpoint_id: str | None = None, *, ignore_cooldown: bool = False
+    ) -> dict[str, Any]:
         """Return policy-driven start/stop work without starting remote processes.
 
         The result is a point-in-time work list. A start is written only after
@@ -3371,7 +3423,9 @@ class BrokerService:
                         continue
                     state, reason = self._gpu_state(session, gpu, now)
                     cooldown_remaining = (
-                        self._workload_release_cooldown_remaining_seconds(session, gpu.id, now)
+                        0.0
+                        if ignore_cooldown
+                        else self._workload_release_cooldown_remaining_seconds(session, gpu.id, now)
                         if state == "AVAILABLE"
                         else 0.0
                     )
@@ -4413,6 +4467,17 @@ class BrokerService:
                     keepalive_state,
                     keepalive_reason,
                 )
+                cooldown_remaining_seconds = (
+                    math.ceil(
+                        self._workload_release_cooldown_remaining_seconds(session, gpu.id, now)
+                    )
+                    if (
+                        endpoint.keepalive_policy == "idle_keepalive"
+                        and endpoint.keepalive_adapter_id is not None
+                        and gpu_state == "AVAILABLE"
+                    )
+                    else 0
+                )
                 payload = {
                     "id": gpu.id,
                     "endpoint_id": gpu.endpoint_id,
@@ -4450,6 +4515,11 @@ class BrokerService:
                         "lease_id": (
                             lease.id if lease is not None and lease.kind == "keepalive" else None
                         ),
+                        **(
+                            {"cooldown_remaining_seconds": cooldown_remaining_seconds}
+                            if cooldown_remaining_seconds > 0
+                            else {}
+                        ),
                     },
                 }
                 gpu_payloads.append(payload)
@@ -4485,12 +4555,23 @@ class BrokerService:
                         for item in endpoint_gpu_payloads
                     ],
                     eligible_idle_gpu_count=(
-                        sum(item["state"] == "AVAILABLE" for item in endpoint_gpu_payloads)
+                        sum(
+                            item["state"] == "AVAILABLE"
+                            and item["keepalive"].get("cooldown_remaining_seconds", 0) == 0
+                            for item in endpoint_gpu_payloads
+                        )
                         if (
                             endpoint.keepalive_policy == "idle_keepalive"
                             and endpoint.keepalive_adapter_id is not None
                         )
                         else 0
+                    ),
+                    cooldown_remaining_seconds=max(
+                        (
+                            item["keepalive"].get("cooldown_remaining_seconds", 0)
+                            for item in endpoint_gpu_payloads
+                        ),
+                        default=0,
                     ),
                 )
 
@@ -6964,17 +7045,14 @@ class BrokerService:
             keyed.append((turns[job.project_id] / weights.get(job.project_id, 1), job.sequence, job))
         return [job for _turn, _sequence, job in sorted(keyed, key=lambda item: (item[0], item[1]))]
 
-    def _job_plan(self, session: Session, now: datetime) -> tuple[list[Job], Plan]:
-        """Where and when every queued job runs, from what is free and when more frees up.
-
-        Cards come free at the end a lease declared; a lease that declared none
-        never gives its cards back in this plan, and neither do cards held by a
-        program ServerPilot does not own.
-        """
+    def _job_plan_inputs(
+        self, session: Session, now: datetime
+    ) -> tuple[list[Job], list[QueuedJob], list[PlannedServer], dict[str, datetime | None]]:
+        """Inputs to ``plan_jobs``: queued jobs, server capacity/releases, and running ends."""
 
         queued = self._queue_order(session)
         if not queued:
-            return [], plan_jobs([], [], now)
+            return [], [], [], {}
         totals = self._server_card_totals(session)
         eligible, _excluded = self._eligible_gpus(
             session, constraints=ResourceConstraints(gpu_count=1), now=now,
@@ -7021,11 +7099,65 @@ class BrokerService:
                 self._job_server_ids(session, job.server_group_id, job.pinned_endpoint_id),
                 job.duration_seconds, tuple(waiting),
             ))
+        return queued, jobs, servers, known_ends
+
+    def _job_plan(self, session: Session, now: datetime) -> tuple[list[Job], Plan]:
+        """Where and when every queued job runs, from what is free and when more frees up.
+
+        Cards come free at the end a lease declared; a lease that declared none
+        never gives its cards back in this plan, and neither do cards held by a
+        program ServerPilot does not own.
+        """
+
+        queued, jobs, servers, known_ends = self._job_plan_inputs(session, now)
+        if not queued:
+            return [], plan_jobs([], [], now)
         return queued, plan_jobs(jobs, servers, now, known_ends=known_ends)
 
     @staticmethod
     def _job_predecessors(session: Session, job: Job) -> list[Job]:
         return [other for other_id in json_load(job.after_json) if (other := session.get(Job, other_id)) is not None]
+
+    @staticmethod
+    def _claim_preserves_queue_plan(
+        jobs: list[QueuedJob],
+        servers: list[PlannedServer],
+        known_ends: dict[str, datetime | None],
+        baseline: Plan,
+        tentative: list[GPUDevice],
+        now: datetime,
+        end: datetime,
+    ) -> bool:
+        """Whether taking ``tentative`` over ``[now, end)`` delays or shrinks no placed queued job."""
+
+        taken = Counter(gpu.endpoint_id for gpu in tentative)
+        if any(server_id in baseline._waited_on for server_id in taken):
+            return False
+        adjusted: list[PlannedServer] = []
+        for server in servers:
+            count = taken.get(server.server_id, 0)
+            if not count:
+                adjusted.append(server)
+                continue
+            if count > server.free_now:
+                return False
+            releases = server.releases
+            if end < JOB_PLAN_FOREVER:
+                releases = tuple(sorted((*releases, (end, count))))
+            adjusted.append(
+                PlannedServer(server.server_id, server.total, server.free_now - count, releases)
+            )
+        replanned = plan_jobs(jobs, adjusted, now, known_ends=known_ends)
+        by_job = {placement.job_id: placement for placement in replanned.placements}
+        for old in baseline.placements:
+            new = by_job.get(old.job_id)
+            if new is None or (not old.never and new.never):
+                return False
+            if old.start is not None and (
+                new.start is None or new.start > old.start or new.gpu_count < old.gpu_count
+            ):
+                return False
+        return True
 
     def _within_queue_plan(
         self, session: Session, request_data: RequestCreate, candidates: list[GPUDevice], now: datetime
@@ -7042,7 +7174,8 @@ class BrokerService:
             return candidates, 0
         if not session.scalar(select(func.count()).select_from(Job).where(Job.state == "queued")):
             return candidates, 0
-        _queued, result = self._job_plan(session, now)
+        _queued, jobs, servers, known_ends = self._job_plan_inputs(session, now)
+        result = plan_jobs(jobs, servers, now, known_ends=known_ends)
         end = (
             JOB_PLAN_FOREVER if request_data.duration_seconds >= UNDECLARED_DURATION_SECONDS
             else now + timedelta(seconds=request_data.duration_seconds)
@@ -7057,6 +7190,20 @@ class BrokerService:
                 taken[gpu.endpoint_id] += 1
             else:
                 held_back += 1
+        if held_back and self._select_resources_in_group_partitions(
+            session, kept, request_data.constraints
+        ) is None:
+            # Tie-breaking in the static plan can park an unpinned queued job on
+            # the server a caller asked for even when another server in its reach
+            # can take it at the same time. Re-check with this concrete selection
+            # removed so we never block a harmless claim or starve a queued job.
+            tentative = self._select_resources_in_group_partitions(
+                session, candidates, request_data.constraints
+            )
+            if tentative is not None and self._claim_preserves_queue_plan(
+                jobs, servers, known_ends, result, tentative, now, end
+            ):
+                return tentative, 0
         return kept, held_back
 
     def _job_views(self, session: Session, now: datetime) -> dict[str, dict[str, Any]]:
@@ -7849,6 +7996,7 @@ class BrokerService:
                     "snapshot_revision": self._revision(session),
                     "complete": False,
                     "transitions": [],
+                    "candidate_count": len(candidates),
                     "excluded": excluded,
                 }
             transitions: list[dict[str, Any]] = []

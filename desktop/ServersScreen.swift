@@ -1511,6 +1511,7 @@ private struct EndpointTableRow: View {
         if let primaryLease { return primaryLease.projectID }
         if endpoint.keepalive.isActive || endpoint.keepalive.isTransitioning { return "空闲 · 占卡中" }
         if showsKeepaliveError { return "占卡异常" }
+        if endpoint.keepalive.isInCooldown { return "空闲 · 占卡冷却中" }
         if hasUnattributedWorkload { return "外部进程" }
         if !isSnapshotFresh { return "任务未确认" }
         return "—"
@@ -1528,13 +1529,16 @@ private struct EndpointTableRow: View {
         if showsKeepaliveError {
             return endpoint.keepalive.message ?? "\(max(endpoint.keepalive.errorGPUCount, 1)) 张 GPU 占卡失败"
         }
+        if endpoint.keepalive.isInCooldown {
+            return "约 \(endpoint.keepalive.cooldownMinutes) 分钟后自动占卡"
+        }
         if hasUnattributedWorkload { return "服务器上检测到任务" }
         if !isSnapshotFresh { return "显示上次数据" }
         return gpus.isEmpty ? "无 GPU 任务" : "暂无运行任务"
     }
 
     private var assignmentHelp: String {
-        if endpoint.keepalive.isActive || endpoint.keepalive.isTransitioning {
+        if endpoint.keepalive.isActive || endpoint.keepalive.isTransitioning || endpoint.keepalive.isInCooldown {
             return "\(assignmentTitle) · \(assignmentDetail)"
         }
         if primaryLease == nil, showsKeepaliveError {

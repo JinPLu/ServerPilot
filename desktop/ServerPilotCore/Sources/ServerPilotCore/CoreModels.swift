@@ -352,6 +352,7 @@ public struct EndpointKeepaliveSummary: Equatable, Sendable {
     public let activeGPUCount: Int
     public let errorGPUCount: Int
     public let eligibleIdleGPUCount: Int
+    public let cooldownRemainingSeconds: Int
     public let reasons: [String]
     public let message: String?
     /// What each held card is driven to. A worker keeps the targets it
@@ -372,6 +373,7 @@ public struct EndpointKeepaliveSummary: Equatable, Sendable {
         activeGPUCount = max(0, raw.int("active_gpu_count"))
         errorGPUCount = max(0, raw.int("error_gpu_count"))
         eligibleIdleGPUCount = max(0, raw.int("eligible_idle_gpu_count"))
+        cooldownRemainingSeconds = max(0, raw.int("cooldown_remaining_seconds"))
         reasons = (raw["reasons"] as? [String] ?? []).filter { !$0.isEmpty }
             + (raw["reasons"] as? [[String: Any]] ?? []).compactMap { $0.string("reason") }
         message = raw.string("message") ?? reasons.first
@@ -387,6 +389,8 @@ public struct EndpointKeepaliveSummary: Equatable, Sendable {
     public var isEnabled: Bool { policy == "idle_keepalive" }
     public var isActive: Bool { activeGPUCount > 0 || state == "ON" }
     public var hasError: Bool { isEnabled && (errorGPUCount > 0 || state == "ERROR") }
+    public var isInCooldown: Bool { isEnabled && !isActive && !hasError && cooldownRemainingSeconds > 0 }
+    public var cooldownMinutes: Int { max(1, Int(ceil(Double(cooldownRemainingSeconds) / 60.0))) }
     public var isTransitioning: Bool { false }
     public var hasResidualLease: Bool {
         activeGPUCount > 0 || errorGPUCount > 0
@@ -401,7 +405,13 @@ public struct EndpointKeepaliveSummary: Equatable, Sendable {
         var details: [String] = ["\(min(activeGPUCount, max(totalGPUCount, 0)))/\(totalGPUCount) 占卡"]
         if taskGPUCount > 0 { details.append("\(taskGPUCount) 卡任务中") }
         if errorGPUCount > 0 { details.append("\(errorGPUCount) 卡异常") }
-        if activeGPUCount == 0, taskGPUCount == 0, eligibleIdleGPUCount == 0, errorGPUCount == 0 {
+        if cooldownRemainingSeconds > 0 {
+            if activeGPUCount == 0, taskGPUCount == 0, errorGPUCount == 0 {
+                details = ["占卡冷却中（约 \(cooldownMinutes) 分钟）"]
+            } else {
+                details.append("冷却中（约 \(cooldownMinutes) 分钟）")
+            }
+        } else if activeGPUCount == 0, taskGPUCount == 0, eligibleIdleGPUCount == 0, errorGPUCount == 0 {
             details = ["等待空闲 GPU"]
         }
         return "已开启 · " + details.joined(separator: "，")
@@ -415,6 +425,7 @@ public struct GPUKeepaliveStatus: Equatable, Sendable {
     public let state: String
     public let leaseID: String?
     public let reason: String?
+    public let cooldownRemainingSeconds: Int
 
     public init?(raw: [String: Any], fallbackConfigured: Bool, fallbackState: String) {
         configured = raw.bool("configured", default: fallbackConfigured)
@@ -431,15 +442,21 @@ public struct GPUKeepaliveStatus: Equatable, Sendable {
         state = suppliedState
         leaseID = raw.string("lease_id")
         reason = raw.string("reason") ?? raw.string("message")
+        cooldownRemainingSeconds = max(0, raw.int("cooldown_remaining_seconds"))
     }
 
     public var isActive: Bool { state == "ON" }
+    public var cooldownMinutes: Int { max(1, Int(ceil(Double(cooldownRemainingSeconds) / 60.0))) }
 
     public var presentationLabel: String {
         switch state {
         case "ON": return "空闲占卡"
         case "ERROR": return "占卡异常"
-        default: return desired == "ON" ? "占卡未运行" : "未占卡"
+        default:
+            if desired == "ON", cooldownRemainingSeconds > 0 {
+                return "占卡冷却中（约 \(cooldownMinutes) 分钟）"
+            }
+            return desired == "ON" ? "占卡未运行" : "未占卡"
         }
     }
 

@@ -1249,6 +1249,43 @@ import Testing
         ))
         #expect(!disabledErrorSummary.hasError)
 
+        let cooldownSummary = try #require(EndpointKeepaliveSummary(
+            raw: [
+                "configured": true,
+                "policy": "idle_keepalive",
+                "actual": "OFF",
+                "state": "OFF",
+                "active_gpu_count": 0,
+                "error_gpu_count": 0,
+                "eligible_idle_gpu_count": 0,
+                "cooldown_remaining_seconds": 305,
+            ],
+            fallbackConfigured: true
+        ))
+        #expect(cooldownSummary.isInCooldown)
+        #expect(cooldownSummary.cooldownMinutes == 6)
+        #expect(cooldownSummary.coverageSummary(totalGPUCount: 8, taskGPUCount: 0) == "已开启 · 占卡冷却中（约 6 分钟）")
+
+        let cooldownGPU = try #require(GPURecord(raw: [
+            "id": "fixture-1:GPU-cooldown",
+            "endpoint_id": "fixture-1",
+            "gpu_uuid": "GPU-cooldown",
+            "gpu_index": 5,
+            "name": "Fixture GPU",
+            "total_vram_mib": 81920,
+            "state": "AVAILABLE",
+            "keepalive": [
+                "configured": true,
+                "policy": "idle_keepalive",
+                "desired": "ON",
+                "actual": "OFF",
+                "state": "OFF",
+                "cooldown_remaining_seconds": 180,
+            ],
+        ]))
+        #expect(cooldownGPU.keepalive.cooldownRemainingSeconds == 180)
+        #expect(cooldownGPU.keepalive.presentationLabel == "占卡冷却中（约 3 分钟）")
+
         #expect(GPURecord(raw: [
             "id": "fixture-1:GPU-invalid-public-projection",
             "endpoint_id": "fixture-1",

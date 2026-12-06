@@ -410,6 +410,20 @@ def test_no_capacity_after_an_unsent_retry_is_still_an_answer(scripted) -> None:
     assert client.posts == ["/api/v2/leases", "/api/v2/leases"]
 
 
+def test_no_capacity_reserved_for_queue_guides_duration_backfill(scripted) -> None:  # type: ignore[no-untyped-def]
+    scripted(
+        BrokerClientError(
+            "broker HTTP 409: no_capacity: reserved",
+            code="no_capacity",
+            status_code=409,
+            details={"retry_after_seconds": 600, "reason": "reserved_for_queue"},
+        )
+    )
+    reply = tools.gpu_apply(task="t")
+    assert reply["ok"] is False
+    assert "duration_seconds" in reply["error"]["next"]["args"]
+
+
 def test_a_read_timeout_is_not_replayed(scripted) -> None:  # type: ignore[no-untyped-def]
     client = scripted(BrokerClientError("read timed out", unsent=False), LEASE)
     with pytest.raises(BrokerClientError):

@@ -2386,3 +2386,134 @@ def test_a_target_out_of_range_is_refused(
     )
     assert refused.status_code == 422
     assert adapter.calls == []
+
+
+def test_keepalive_reclaim_reports_reserved_for_queue_and_allows_timed_backfill(
+    build_app, inventory: InventoryConfig
+) -> None:
+    adapter = FakeKeepaliveAdapter()
+    collector = FakeTargetedCollector(adapter)
+    app, _ = _keepalive_app(build_app, inventory, adapter=adapter, collector=collector)
+    client = TestClient(app)
+    service = app.state.service
+
+    # Enable keepalive so GPU 0 is actively held by a keeper, while GPU 1 holds
+    # a 1-hour timed workload lease.
+    timed = client.post(
+        "/api/v2/leases",
+        json={"project": "project-b", "task": "timed-holder", "gpu_count": 1, "duration_seconds": 3600},
+        headers=_headers("timed-holder"),
+    )
+    assert timed.status_code == 200, timed.text
+    enabled = client.post(
+        "/api/v2/endpoints/endpoint-a/keepalive",
+        json=_keepalive(True),
+        headers=_headers("enable-for-queue-test"),
+    )
+    assert enabled.status_code == 200, enabled.text
+    assert enabled.json()["keepalive"]["active_gpu_count"] == 1
+
+    # Queue a 2-GPU job that will need both cards when the 1-hour lease ends.
+    queued = client.post(
+        "/api/v2/jobs",
+        json={
+            "project": "project-a",
+            "jobs": [
+                {
+                    "task": "needs-both",
+                    "command": "python train.py",
+                    "gpu_count": 2,
+                    "duration_seconds": 3600,
+                }
+            ],
+        },
+        headers=_headers("queue-both"),
+    )
+    assert queued.status_code == 200, queued.text
+
+    # An open-ended claim on the remaining keepalive card must be refused with
+    # reserved_for_queue (not a misleading first-pass keepalive exclusion).
+    refused = client.post(
+        "/api/v2/leases",
+        json={"project": "project-b", "task": "open-ended-claim", "gpu_count": 1},
+        headers=_headers("open-ended-claim"),
+    )
+    assert refused.status_code == 409
+    error = refused.json()["error"]
+    assert error["code"] == "no_capacity"
+    assert error["details"]["reason"] == "reserved_for_queue"
+    assert error["details"]["excluded"].get("reserved_for_queue") == 1
+    assert "keepalive" not in error["details"]["excluded"]
+    assert "duration_seconds" in error["message"]
+
+    # A short timed claim that finishes before the queued job starts reclaims
+    # the keepalive card automatically and succeeds.
+    short = client.post(
+        "/api/v2/leases",
+        json={
+            "project": "project-b",
+            "task": "short-backfill",
+            "gpu_count": 1,
+            "duration_seconds": 1800,
+        },
+        headers=_headers("short-backfill"),
+    )
+    assert short.status_code == 200, short.text
+    assert service.snapshot(service.local_actor("agent-a"))["data"]["gpus"]
+
+
+def test_explicit_keepalive_enable_overrides_cooldown_and_state_exposes_it(
+    build_app, inventory: InventoryConfig
+) -> None:
+    adapter = FakeKeepaliveAdapter()
+    collector = FakeTargetedCollector(adapter)
+    app, _ = _keepalive_app(build_app, inventory, adapter=adapter, collector=collector)
+    client = TestClient(app)
+    service = app.state.service
+    service.inventory.keepalive_start_cooldown_seconds = 600
+
+    # Claim and release a workload lease so its card enters the 10-minute cooldown.
+    claimed = client.post(
+        "/api/v2/leases",
+        json={"project": "project-a", "task": "cooldown-task", "gpu_count": 1},
+        headers=_headers("cooldown-claim"),
+    )
+    assert claimed.status_code == 200, claimed.text
+    lease_id = claimed.json()["lease"]["id"]
+    released = client.post(
+        f"/api/v2/leases/{lease_id}/release",
+        json={"outcome": "completed"},
+        headers=_headers("cooldown-release"),
+    )
+    assert released.status_code == 200, released.text
+
+    # Configure idle_keepalive policy without bypassing cooldown; state must
+    # expose the remaining cooldown and background reconcile must leave it alone.
+    admin = service.local_actor("admin")
+    service.configure_keepalive_policy(
+        admin, "endpoint-a", "idle_keepalive", idempotency_key="policy-on-in-cooldown"
+    )
+    state = client.get("/api/v2/state", headers={"X-ServerPilot-Actor": "admin"}).json()["data"][
+        "current"
+    ]
+    endpoint_state = next(ep for ep in state["endpoints"] if ep["id"] == "endpoint-a")
+    assert endpoint_state["keepalive"]["cooldown_remaining_seconds"] > 0
+    assert endpoint_state["keepalive"]["eligible_idle_gpu_count"] == 1  # only the non-released GPU
+    cooled_gpu = next(
+        gpu
+        for gpu in state["gpus"]
+        if gpu["endpoint_id"] == "endpoint-a"
+        and gpu["keepalive"].get("cooldown_remaining_seconds", 0) > 0
+    )
+    assert "占卡冷却中" in cooled_gpu["public_status"]
+
+    # Explicit POST /keepalive with enabled=True overrides cooldown immediately
+    # and starts keepalive on both GPUs.
+    started = client.post(
+        "/api/v2/endpoints/endpoint-a/keepalive",
+        json=_keepalive(True),
+        headers=_headers("override-cooldown-start"),
+    )
+    assert started.status_code == 200, started.text
+    assert started.json()["keepalive"]["active_gpu_count"] == 2
+    assert started.json()["keepalive"].get("cooldown_remaining_seconds", 0) == 0

@@ -133,6 +133,17 @@ struct ServerDetailSheet: View {
                             )
                         }
 
+                        if endpoint.monitorStatus == "ONLINE",
+                           endpoint.keepalive.isEnabled,
+                           !endpoint.keepalive.hasError,
+                           endpoint.keepalive.cooldownRemainingSeconds > 0 {
+                            DetailCallout(
+                                icon: "clock.fill",
+                                color: DesignTokens.interaction,
+                                message: "刚释放任务，为避免打断后续批次，空闲占卡冷却中（约 \(endpoint.keepalive.cooldownMinutes) 分钟后自动拉起）；如需马上占卡可点击「立即占卡」。"
+                            )
+                        }
+
                         // Only the missing case is a callout.  A configured
                         // path is a fact, and it now sits with the other host
                         // facts instead of taking a full-width banner.
@@ -564,6 +575,29 @@ struct ServerDetailSheet: View {
                         || isMutating
                 )
                 .help(occupancyActionHelp)
+
+                if endpoint.keepalive.isEnabled, endpoint.keepalive.cooldownRemainingSeconds > 0 {
+                    Button {
+                        actionError = nil
+                        store.setEndpointKeepalive(
+                            endpoint,
+                            enabled: true,
+                            targets: endpoint.keepalive.targets
+                        ) { _, error in
+                            actionError = error
+                        }
+                    } label: {
+                        Label(isMutating ? "处理中" : "立即占卡", systemImage: "shield.fill")
+                    }
+                    .buttonStyle(SecondaryActionButtonStyle())
+                    .accessibilityIdentifier("endpoint-keepalive-start-now")
+                    .disabled(
+                        gpus.isEmpty
+                            || !store.allowsEndpointLifecycleMutations
+                            || isMutating
+                    )
+                    .help("跳过释放后冷却期，立即开始空闲 GPU 的占卡")
+                }
 
                 keepaliveTargetsMenu(endpoint)
             }

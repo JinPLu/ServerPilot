@@ -833,7 +833,9 @@ public final class BrokerStore: ObservableObject {
             payload: (["enabled": enabled] as [String: Any]).merging(targets.payload) { _, target in target },
             successMessage: changed.isEmpty
                 ? (enabled
-                    ? "已开启 \(endpoint.displayName) 的空闲自动占卡策略。"
+                    ? (endpoint.keepalive.isEnabled && endpoint.keepalive.cooldownRemainingSeconds > 0
+                        ? "已立即启动 \(endpoint.displayName) 的空闲占卡。"
+                        : "已开启 \(endpoint.displayName) 的空闲自动占卡策略。")
                     : "已关闭 \(endpoint.displayName) 的空闲自动占卡策略。")
                 : (enabled && endpoint.keepalive.isActive
                     ? "已把 \(endpoint.displayName) 的占卡目标改为\(targets.describe(changed))，正在占卡的卡已按新目标重新占上。"

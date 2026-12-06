@@ -263,6 +263,9 @@ func gpuPresentationLabel(_ gpu: GPURecord) -> String {
             : "占卡异常：\(reason)"
     }
     if gpu.state == "AVAILABLE" {
+        if gpu.keepalive.desired == "ON", gpu.keepalive.cooldownRemainingSeconds > 0 {
+            return "空闲 · 占卡冷却中（约 \(gpu.keepalive.cooldownMinutes) 分钟）"
+        }
         return gpu.keepalive.desired == "ON"
             ? "空闲 · 占卡未运行"
             : "空闲"
@@ -457,6 +460,9 @@ struct ServerStatus {
             if endpoint.keepalive.hasError {
                 word = "空闲 · 占卡异常"
                 tone = .fault
+            } else if endpoint.keepalive.isInCooldown {
+                word = "空闲 · 占卡冷却（约 \(endpoint.keepalive.cooldownMinutes) 分）"
+                tone = .free
             } else {
                 word = "空闲"
                 tone = .free

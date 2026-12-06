@@ -599,6 +599,11 @@ def _next_step(code: str, details: dict[str, Any]) -> dict[str, Any] | None:
     if code == "lease_taken_over":
         return {"tool": "gpu_status", "args": {}}
     if code == "no_capacity":
+        if details.get("reason") == "reserved_for_queue":
+            return {
+                "tool": "gpu_apply",
+                "args": "pass duration_seconds to fit before a queued job starts, or repeat after retry_after_seconds",
+            }
         return {"tool": "gpu_apply", "args": "repeat the same call after retry_after_seconds"}
     if code in {"lease_not_found", "endpoint_not_found", "server_group_not_found", "job_not_found"}:
         return {"tool": "gpu_status", "args": {}}
