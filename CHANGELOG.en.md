@@ -4,6 +4,13 @@
 
 This changelog records user-visible changes; implementation details belong in Git history.
 
+## 6.1.3 - 2026-12-11
+
+**Upgrade notes:** Restart each MCP client and run `serverpilot mcp policy --install` after upgrading to refresh global rule files.
+
+- **In-place queued job replacement, cross-call duplicate-command protection, and existing-queue reminders.** `gpu_queue` now accepts `replace=True` to update matching `queued` jobs in place (preserving queue position and downstream `after` chains while refusing to silently kill `running` jobs). Submitting an active project's identical command and target scope under a new task name is refused with `duplicate_command` pointing to the existing job, and queueing new runs surfaces `existing_queued` when earlier queued jobs are still waiting.
+- **Visible job commands in `gpu_status` and `outcome="cancelled"` support in `gpu_release`.** `gpu_status()` now includes a single-line command summary, `cwd`, and `duration_seconds` for each entry in `jobs.active`, while `gpu_status(task)` returns the full `command`, `cwd`, `after`, and `retries`. `gpu_release` now accepts `outcome="cancelled"` (avoiding validation failures when cancelling jobs alongside re-queueing), and both `task_already_held` guidance and agent rules now direct agents to inspect, replace in place, or cancel stale queued jobs instead of stacking renamed duplicates.
+
 ## 6.1.2 - 2026-12-07
 
 - **Accurate `reserved_for_queue` reporting on keepalive hosts and non-blocking replanning for unpinned queued jobs.** When `gpu_apply` cannot claim a keepalive host because its cards are reserved for queued jobs, it now reports `reserved_for_queue` (with guidance to pass `duration_seconds` to backfill) instead of a misleading `keepalive` exclusion. Explicitly requesting a host that only held an unpinned queued job by tie-breaker now succeeds when another equally free host absorbs the queued job without delay.

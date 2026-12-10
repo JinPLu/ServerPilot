@@ -1,9 +1,19 @@
 # ServerPilot 当前实现与验证状态
 
-更新时间：2026-12-04（Asia/Taipei）
+更新时间：2026-12-11（Asia/Taipei）
 
-当前包装版本为 `6.1.1`。下方最新条目是当前交付状态，
+当前包装版本为 `6.1.3`。下方最新条目是当前交付状态，
 更早日期的验证条目保留为实施证据，不能替代本轮现场结论。
+
+## 防止队列重复堆积：原地更新、同命令去重、命令可见与取消参数修补（2026-12-11，6.1.3）
+
+起因：真实多轮科研实验会话复现出五处叠加问题——`gpu_status()` / `gpu_status(task)` 不返回 `command`/`cwd` 导致队列成盲盒（Agent 甚至被迫翻查本地日志识别旧版本任务）；无原地更新机制导致代码或计划变更后 Agent 持续往队尾叠加新任务而非刷新旧排队项；`task_already_held` 的 `error.next` 反向诱导换名重排；`gpu_release` 不接受 `outcome="cancelled"` 引发多次参数校验失败（甚至与并行 `gpu_queue` 组合出现「取消失败、新任务照排」）；服务端未拦跨调用同命令重复入队。
+
+改动：
+- 后端（`schemas.py`、`service.py`、`api.py`）：`POST /api/v2/jobs` 新增 `replace: bool = False`，对项目内同名且处于 `queued` 的作业原地更新命令、工作目录、卡数范围、时长、依赖与重试配置，保留原 `id`/`sequence` 队位及下游 `after` 依赖链并维持 `attempts` 单调以防远端运行目录冲突；运行中/停止中/普通租约仍拒绝覆盖。新增跨调用同 `(command, cwd, server_group_id, server_id)` 去重（`duplicate_command`，跳过 `stopping` 与本次替换项）。`_project_queue` 透出单行命令摘要（≤240 字符）、`cwd` 与 `duration_seconds`；提交新作业时若项目仍有其他 `queued` 作业，返回 `existing_queued` 提醒列表。
+- MCP 与契约（`mcp_server.py`、`agent_contract.py` 及三份生成物）：`gpu_queue` 暴露 `replace` 参数并在存在 `existing_queued` 时在 `next` 提醒核对旧排队项；`gpu_status(task)` 返回完整 `command`、`cwd`、`duration_seconds`、`after`、`retries`；`gpu_release` 的 `outcome` 新增接受 `"cancelled"`（普通租约映射为 `abandoned`）；`task_already_held` 与 `duplicate_command` 的 `error.next` 全部改为引导先检查再原地更新或取消，删除换名重排诱导；`agent_contract.py` 规则预算 4500 → 4800（现 4712 字符）并同步重生成 `docs/AGENT_MCP_policy.en.md`、`.cursor/rules/serverpilot.mdc`、`CardVocabulary.generated.swift`。
+
+验证：`tests/test_job_queue.py`、`tests/test_job_planner.py`、`tests/test_mcp_tools.py`、`tests/test_agent_policy.py`、`tests/test_mcp_protocol.py`、`tests/test_mcp_async.py`、`tests/test_api_gui_mcp.py`、`tests/test_release_metadata.py`、`tests/test_task_sessions.py`、`tests/test_keepalive_api_mcp.py`、`uv run ruff check .`、`serverpilot mcp policy --check` 与本机 `update-macos-app.sh` / `verify-macos-app.sh` / `mcp policy --install` 闭环验证。
 
 ## 作业队列实盘展示修正与 `$SERVERPILOT_PROGRESS_FILE` 进度上报（2026-12-04，6.1.1）
 

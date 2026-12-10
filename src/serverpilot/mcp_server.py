@@ -571,8 +571,8 @@ DOCUMENTED_REFUSALS = frozenset({
     "lease_holder_recently_alive", "conflict_process_present", "conflict_observation_stale",
     "conflict_observation_incomplete", "lease_has_no_resources", "lease_endpoint_mismatch",
     # The job queue.
-    "task_is_job", "duplicate_task", "invalid_gpu_range", "no_direct_server", "job_not_found", "job_forbidden",
-    "unknown_dependency", "server_not_in_group",
+    "task_is_job", "duplicate_task", "duplicate_command", "invalid_gpu_range", "no_direct_server",
+    "job_not_found", "job_forbidden", "unknown_dependency", "server_not_in_group",
 })
 RETRYABLE_REFUSALS = frozenset({
     "no_capacity", "allocation_unconfirmed", "keepalive_helper_unreachable",
@@ -584,7 +584,56 @@ _ASK_A_PERSON = "Ask a person to return this task in the ServerPilot app"
 
 def _next_step(code: str, details: dict[str, Any]) -> dict[str, Any] | None:
     if code == "task_already_held" and "tasks" in details:
-        return {"tool": "gpu_queue", "args": {"jobs": "<the same jobs under task names not in details.tasks>"}}
+        tasks = details.get("tasks") or []
+        existing = [item for item in (details.get("existing") or []) if isinstance(item, dict)]
+        all_queued_jobs = bool(existing) and all(
+            item.get("kind") == "job" and item.get("state") == "queued" for item in existing
+        )
+        if all_queued_jobs:
+            if len(tasks) == 1:
+                return {
+                    "tool": "gpu_queue",
+                    "args": (
+                        f"check gpu_status(task={tasks[0]!r}) first; pass replace=True to update it "
+                        f"in place, or gpu_release(task={tasks[0]!r}) to cancel it"
+                    ),
+                }
+            return {
+                "tool": "gpu_queue",
+                "args": (
+                    "check gpu_status() first; pass replace=True to update queued jobs in place, "
+                    "or gpu_release(task) to cancel them"
+                ),
+            }
+        if len(tasks) == 1:
+            return {
+                "tool": "gpu_status",
+                "args": (
+                    f"inspect task={tasks[0]!r}; wait for it or call gpu_release(task={tasks[0]!r}) "
+                    "to stop it before re-queueing (do not stack a duplicate under a new name)"
+                ),
+            }
+        return {"tool": "gpu_status", "args": {}}
+    if code == "duplicate_command":
+        duplicates = [item for item in (details.get("duplicates") or []) if isinstance(item, dict)]
+        if len(duplicates) == 1 and duplicates[0].get("existing_task"):
+            existing_task = duplicates[0]["existing_task"]
+            if duplicates[0].get("existing_state") == "queued":
+                return {
+                    "tool": "gpu_status",
+                    "args": (
+                        f"inspect task={existing_task!r}; update it with gpu_queue(..., replace=True) "
+                        f"or cancel it with gpu_release(task={existing_task!r}) instead of queueing a duplicate"
+                    ),
+                }
+            return {
+                "tool": "gpu_status",
+                "args": (
+                    f"inspect task={existing_task!r}; it is already {duplicates[0].get('existing_state', 'active')} "
+                    f"(call gpu_release(task={existing_task!r}) first if you need to replace it)"
+                ),
+            }
+        return {"tool": "gpu_status", "args": {}}
     if code == "task_is_job":
         return {"tool": "gpu_status", "args": {"task": "<this task>"}}
     if code == "task_already_held":
@@ -851,7 +900,7 @@ async def gpu_status(
         if task is not None:
             view = await _task_view(client, resolved, task)
             if "job" in view:
-                view["job"] = _job_view(view["job"])
+                view["job"] = _job_view(view["job"], include_spec=True)
             lease_id = view["job"].get("lease_id") if "job" in view else view.get("lease_id")
             running = view["job"]["state"] == "running" if "job" in view else "ended" not in view
             if telemetry and running and lease_id:
@@ -943,49 +992,74 @@ JOB_VIEW_KEYS = (
     "expected_start", "started_at", "expected_end", "progress", "progress_label",
     "ended_at", "exit_code", "end_reason", "log_path", "lease_id",
 )
+#: Additional spec details returned on single-job inspection (`gpu_status(task)`).
+JOB_SPEC_VIEW_KEYS = ("command", "cwd", "duration_seconds", "after", "retries")
 
 
-def _job_view(job: dict[str, Any]) -> dict[str, Any]:
-    view = {key: job[key] for key in JOB_VIEW_KEYS if key in job and (job[key] is not None or key == "ended_at")}
-    # A first attempt and an empty wait say nothing.
+def _job_view(job: dict[str, Any], *, include_spec: bool = False) -> dict[str, Any]:
+    keys = (*JOB_VIEW_KEYS, *JOB_SPEC_VIEW_KEYS) if include_spec else JOB_VIEW_KEYS
+    view = {key: job[key] for key in keys if key in job and (job[key] is not None or key == "ended_at")}
+    # A first attempt, zero retries, and empty dependency lists say nothing.
     if view.get("attempt") == 1:
         view.pop("attempt")
     if not view.get("waiting_for"):
         view.pop("waiting_for", None)
+    if not view.get("after"):
+        view.pop("after", None)
+    if view.get("retries") == 0:
+        view.pop("retries", None)
     return view
 
 
 @mcp.tool(annotations=_ACTS)
 async def gpu_queue(
     jobs: Annotated[list[JobSpec], Field(min_length=1, max_length=200, description="Runs to queue, in order")],
+    replace: Annotated[bool, Field(description="Update matching queued jobs of this project in place, keeping their queue position (never stops running jobs)")] = False,
     project: Annotated[str | None, Field(description=_PROJECT_DESCRIPTION)] = None,
     context: Context | None = None,
 ) -> dict[str, Any]:
-    """Hand over commands to run unattended: each starts when its cards are free and returns them when it exits."""
+    """Hand over commands to run unattended: each starts when its cards are free and returns them when it exits. Set replace=True to update queued jobs in place."""
 
     try:
         client, resolved = await _identity(context, project, tool="gpu_queue")
-        payload = await _client_call(client, "post", "/api/v2/jobs", {
-            "project": resolved, "jobs": [job.model_dump(exclude_none=True) for job in jobs],
-        })
+        body: dict[str, Any] = {
+            "project": resolved,
+            "jobs": [job.model_dump(exclude_none=True) for job in jobs],
+        }
+        if replace:
+            body["replace"] = True
+        payload = await _client_call(client, "post", "/api/v2/jobs", body)
     except BrokerClientError as exc:
         return _refusal(exc)
-    return {
+    existing_queued = payload.get("existing_queued") or []
+    next_hint = (
+        "Nothing to watch: gpu_status() lists your queue, gpu_status(task) shows one job, "
+        "gpu_queue(..., replace=True) updates a queued job in place, gpu_release(task) cancels or stops it."
+    )
+    if existing_queued:
+        next_hint = (
+            "Review existing_queued: earlier queued jobs for this project are still waiting — "
+            "update stale ones with gpu_queue(..., replace=True) or cancel superseded ones with gpu_release(task). "
+            + next_hint
+        )
+    answer: dict[str, Any] = {
         "ok": True,
         "jobs": [_job_view(job) for job in payload["jobs"]],
-        "next": (
-            "Nothing to watch: gpu_status() lists your queue, gpu_status(task) shows one job, "
-            "gpu_release(task) cancels or stops it."
-        ),
+        "next": next_hint,
     }
+    if payload.get("replaced"):
+        answer["replaced"] = payload["replaced"]
+    if existing_queued:
+        answer["existing_queued"] = existing_queued
+    return answer
 
 
 @mcp.tool(annotations=_RETURNS)
 async def gpu_release(
-    task: Annotated[str | None, Field(description="The task name you applied with")] = None,
+    task: Annotated[str | None, Field(description="The task name you applied or queued with")] = None,
     lease_id: Annotated[str | None, Field(description="From gpu_status(): your task's, or an abandoned one's")] = None,
     gpu_ids: Annotated[list[str] | None, Field(description="Return only these cards; omit to end the task")] = None,
-    outcome: Literal["completed", "failed", "abandoned"] = "completed",
+    outcome: Literal["completed", "failed", "abandoned", "cancelled"] = "completed",
     project: Annotated[str | None, Field(description=_PROJECT_DESCRIPTION)] = None,
     context: Context | None = None,
 ) -> dict[str, Any]:
@@ -1029,7 +1103,8 @@ async def gpu_release(
                 # Every card it holds: that is the task ending.
                 if exc.code != "use_release":
                     raise
-        await _client_call(client, "post", f"/api/v2/leases/{lease_id}/release", {"outcome": outcome})
+        lease_outcome = "abandoned" if outcome == "cancelled" else outcome
+        await _client_call(client, "post", f"/api/v2/leases/{lease_id}/release", {"outcome": lease_outcome})
     except BrokerClientError as exc:
         return _refusal(exc)
     return {"ok": True, "lease_id": lease_id, "ended": True}

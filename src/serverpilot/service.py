@@ -6959,8 +6959,40 @@ class BrokerService:
                 status_code=409, details={"task": spec.task, "largest_server": largest},
             )
 
-    def submit_jobs(self, actor: ActorContext, *, project_id: str, jobs: list[JobSpec]) -> dict[str, Any]:
-        """Put commands in the queue, in the order given. Nothing starts from here."""
+    _JOB_COMMAND_SUMMARY_CHARS = 240
+
+    @classmethod
+    def _command_summary(cls, command: str) -> str:
+        """One-line command preview so agents can spot stale checkouts or scripts."""
+
+        compact = " ".join(command.split())
+        if len(compact) <= cls._JOB_COMMAND_SUMMARY_CHARS:
+            return compact
+        return compact[: cls._JOB_COMMAND_SUMMARY_CHARS - 1].rstrip() + "…"
+
+    @staticmethod
+    def _job_command_signature(
+        command: str,
+        cwd: str | None,
+        server_group_id: str | None,
+        pinned_endpoint_id: str | None,
+    ) -> tuple[str, str, str | None, str | None]:
+        return (
+            command.strip(),
+            (cwd or "").strip().rstrip("/"),
+            server_group_id,
+            pinned_endpoint_id,
+        )
+
+    def submit_jobs(
+        self,
+        actor: ActorContext,
+        *,
+        project_id: str,
+        jobs: list[JobSpec],
+        replace: bool = False,
+    ) -> dict[str, Any]:
+        """Put commands in the queue, in the order given, or update queued ones in place."""
 
         self._require_role(actor, MUTATING_ROLES)
         names = [spec.task for spec in jobs]
@@ -6974,25 +7006,88 @@ class BrokerService:
         def operation(session: Session) -> dict[str, Any]:
             now = utcnow()
             self._ensure_claim_project(session, project_id, now)
-            taken = [
-                name for name in names
-                if self._active_job(session, project_id, name) is not None
-                or self._find_task_lease(session, project_id, name) is not None
-            ]
+            preexisting = session.scalars(select(Job).where(
+                Job.project_id == project_id, Job.ended_at.is_(None),
+            ).order_by(Job.sequence)).all()
+            preexisting_by_task = {job.task_ref: job for job in preexisting}
+
+            replacing: dict[str, Job] = {}
+            taken: list[str] = []
+            existing_details: list[dict[str, Any]] = []
+            for name in names:
+                active_job = preexisting_by_task.get(name)
+                if active_job is not None:
+                    if replace and active_job.state == "queued":
+                        replacing[name] = active_job
+                        continue
+                    taken.append(name)
+                    existing_details.append({"task": name, "kind": "job", "state": active_job.state})
+                    continue
+                active_lease = self._find_task_lease(session, project_id, name)
+                if active_lease is not None:
+                    taken.append(name)
+                    existing_details.append({"task": name, "kind": "lease", "state": active_lease.state})
             if taken:
-                raise BrokerError(
-                    "task_already_held", "these task names are already in use in this project",
-                    status_code=409, details={"tasks": taken},
+                message = (
+                    "these tasks are already running, stopping, or held as active leases "
+                    "and cannot be replaced in place"
+                    if replace
+                    else "these task names are already in use in this project"
                 )
+                raise BrokerError(
+                    "task_already_held", message, status_code=409,
+                    details={"tasks": taken, "existing": existing_details, "replace": replace},
+                )
+
             for spec in jobs:
                 self._check_job_scope(session, spec, now)
+
+            # Reject cross-call duplicate commands targeting the same scope while an
+            # earlier job is still queued or running. Stopping jobs are excluded so a
+            # caller can stop a live run and immediately queue its replacement.
+            replacing_ids = {job.id for job in replacing.values()}
+            existing_by_sig: dict[tuple[str, str, str | None, str | None], Job] = {}
+            for existing_job in preexisting:
+                if existing_job.id in replacing_ids or existing_job.state == "stopping":
+                    continue
+                sig = self._job_command_signature(
+                    existing_job.command,
+                    existing_job.cwd,
+                    existing_job.server_group_id,
+                    existing_job.pinned_endpoint_id,
+                )
+                existing_by_sig.setdefault(sig, existing_job)
+            duplicate_commands: list[dict[str, Any]] = []
+            for spec in jobs:
+                sig = self._job_command_signature(
+                    spec.command, spec.cwd, spec.server_group_id, spec.server_id
+                )
+                match = existing_by_sig.get(sig)
+                if match is not None:
+                    duplicate_commands.append({
+                        "task": spec.task,
+                        "existing_task": match.task_ref,
+                        "existing_state": match.state,
+                    })
+            if duplicate_commands:
+                raise BrokerError(
+                    "duplicate_command",
+                    "an active job in this project already runs the same command",
+                    status_code=409,
+                    details={"duplicates": duplicate_commands},
+                )
+
             sequence = session.scalar(select(func.max(Job.sequence))) or 0
             batch_id = secrets.token_hex(16)
-            created: list[Job] = []
+            touched: list[Job] = []
+            replaced_names: list[str] = []
+            created_count = 0
             by_name: dict[str, Job] = {}
             for spec in jobs:
+                target = replacing.get(spec.task)
                 # A job waits only for jobs handed over before it, here or in
-                # an earlier call, so no chain can wait on itself.
+                # an earlier call, so no chain can wait on itself and queue
+                # sequence stays topological for the planner.
                 after_ids: list[str] = []
                 for name in spec.after:
                     other = by_name.get(name) or self._task_job(session, project_id, name)
@@ -7002,29 +7097,82 @@ class BrokerService:
                             f"{spec.task} waits for {name}, which is not a job of this project handed over before it",
                             status_code=422, details={"task": spec.task, "after": name},
                         )
+                    if target is not None:
+                        if other.id == target.id:
+                            raise BrokerError(
+                                "unknown_dependency",
+                                f"{spec.task} cannot wait for itself",
+                                status_code=422, details={"task": spec.task, "after": name},
+                            )
+                        if other.state == "queued" and other.sequence >= target.sequence:
+                            raise BrokerError(
+                                "unknown_dependency",
+                                f"{spec.task} cannot wait for {name}, which is queued after it; "
+                                "cancel and re-queue to change order",
+                                status_code=422, details={"task": spec.task, "after": name},
+                            )
                     after_ids.append(other.id)
-                sequence += 1
-                job = Job(
-                    id=secrets.token_hex(16), sequence=sequence, batch_id=batch_id,
-                    actor_id=actor.id, project_id=project_id, task_ref=spec.task,
-                    command=spec.command, cwd=spec.cwd, gpu_min=spec.gpu_count,
-                    gpu_max=spec.max_gpus or spec.gpu_count, server_group_id=spec.server_group_id,
-                    pinned_endpoint_id=spec.server_id, duration_seconds=spec.duration_seconds,
-                    after_json=json_dump(after_ids), retries=spec.retries, attempts=0,
-                    state="queued", submitted_at=now,
-                )
-                session.add(job)
-                created.append(job)
+                if target is not None:
+                    target.actor_id = actor.id
+                    target.command = spec.command
+                    target.cwd = spec.cwd
+                    target.gpu_min = spec.gpu_count
+                    target.gpu_max = spec.max_gpus or spec.gpu_count
+                    target.server_group_id = spec.server_group_id
+                    target.pinned_endpoint_id = spec.server_id
+                    target.duration_seconds = spec.duration_seconds
+                    target.after_json = json_dump(after_ids)
+                    # Keep attempts monotonic so remote run directories (<id>-<attempt>)
+                    # never collide with a prior failed attempt's exit file.
+                    target.retries = target.attempts + spec.retries
+                    target.exit_code = None
+                    target.end_reason = None
+                    target.reported_progress = None
+                    target.reported_progress_text = None
+                    job = target
+                    replaced_names.append(spec.task)
+                else:
+                    sequence += 1
+                    job = Job(
+                        id=secrets.token_hex(16), sequence=sequence, batch_id=batch_id,
+                        actor_id=actor.id, project_id=project_id, task_ref=spec.task,
+                        command=spec.command, cwd=spec.cwd, gpu_min=spec.gpu_count,
+                        gpu_max=spec.max_gpus or spec.gpu_count, server_group_id=spec.server_group_id,
+                        pinned_endpoint_id=spec.server_id, duration_seconds=spec.duration_seconds,
+                        after_json=json_dump(after_ids), retries=spec.retries, attempts=0,
+                        state="queued", submitted_at=now,
+                    )
+                    session.add(job)
+                    created_count += 1
+                touched.append(job)
                 by_name[spec.task] = job
             session.flush()
+            summary: dict[str, Any] = {"project": project_id, "tasks": names}
+            if replaced_names:
+                summary["replaced"] = replaced_names
             self._audit(
-                session, actor_id=actor.id, action="jobs.submitted", resource_type="job_batch",
-                resource_id=batch_id, result="success",
-                summary={"project": project_id, "tasks": names}, now=now,
+                session, actor_id=actor.id,
+                action="jobs.replaced" if replaced_names and created_count == 0 else "jobs.submitted",
+                resource_type="job_batch", resource_id=batch_id, result="success",
+                summary=summary, now=now,
             )
             self._bump_revision(session, now)
             views = self._job_views(session, now)
-            return {"batch_id": batch_id, "jobs": [views[job.id] for job in created]}
+            touched_ids = {job.id for job in touched}
+            other_queued = [
+                self._compact_queue_entry(views[job.id])
+                for job in preexisting
+                if job.id not in touched_ids and job.state == "queued" and job.id in views
+            ]
+            result: dict[str, Any] = {
+                "batch_id": batch_id,
+                "jobs": [views[job.id] for job in touched],
+            }
+            if replaced_names:
+                result["replaced"] = replaced_names
+            if other_queued:
+                result["existing_queued"] = other_queued[:20]
+            return result
 
         return self._write(operation)
 
@@ -7263,20 +7411,30 @@ class BrokerService:
             views[job.id] = view
         return views
 
+    def _compact_queue_entry(self, view: dict[str, Any]) -> dict[str, Any]:
+        keys = (
+            "task", "state", "position", "server_id", "gpu_count", "max_gpus",
+            "duration_seconds", "expected_start", "progress", "progress_label",
+        )
+        row = {key: view[key] for key in keys if view.get(key) is not None}
+        if view.get("waiting_for"):
+            row["waiting_for"] = view["waiting_for"]
+        if view.get("command"):
+            row["command"] = self._command_summary(view["command"])
+        if view.get("cwd"):
+            row["cwd"] = view["cwd"]
+        return row
+
     def _project_queue(self, session: Session, project_id: str | None, now: datetime) -> dict[str, Any]:
         """A project's queue as an agent reads it: what is in play, and how the rest ended."""
 
         views = [view for view in self._job_views(session, now).values() if view["project_id"] == project_id]
         if not views:
             return {}
-        keys = (
-            "task", "state", "position", "server_id", "gpu_count", "max_gpus",
-            "expected_start", "progress", "progress_label", "waiting_for",
-        )
         ended = Counter(view["state"] for view in views if view["ended_at"] is not None)
         queue: dict[str, Any] = {
             "active": [
-                {key: view[key] for key in keys if view.get(key) is not None}
+                self._compact_queue_entry(view)
                 for view in views if view["ended_at"] is None
             ],
         }

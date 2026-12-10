@@ -565,6 +565,7 @@ class JobSpec(StrictModel):
 class JobsBody(StrictModel):
     project: str = Field(min_length=1, max_length=64)
     jobs: list[JobSpec] = Field(min_length=1, max_length=200)
+    replace: bool = False
 
 
 class JobCancelBody(StrictModel):

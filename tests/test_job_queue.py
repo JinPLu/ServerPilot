@@ -101,8 +101,11 @@ def queue(build_app, monkeypatch):  # type: ignore[no-untyped-def]
         def cards(self, count: int, endpoint: str = "endpoint-a") -> None:
             self.service.ingest_observation(observation(endpoint, count=count))
 
-        def submit(self, *jobs: dict, project: str = "project-a") -> dict:
-            return self.rest.post("/api/v2/jobs", json={"project": project, "jobs": list(jobs)}, headers=HEADERS).json()
+        def submit(self, *jobs: dict, project: str = "project-a", replace: bool = False) -> dict:
+            body: dict = {"project": project, "jobs": list(jobs)}
+            if replace:
+                body["replace"] = True
+            return self.rest.post("/api/v2/jobs", json=body, headers=HEADERS).json()
 
         def dispatch(self) -> None:
             loop.run_until_complete(app.state.dispatch_jobs())
@@ -506,6 +509,157 @@ def test_stopping_job_on_deleted_server_settles_instead_of_looping(queue, admin_
     settled = queue.jobs()["doomed"]
     assert settled["state"] == "cancelled"
     assert "no longer exists" in settled["end_reason"]
+
+
+def test_replace_updates_queued_job_in_place_preserving_position_and_dependents(queue) -> None:  # type: ignore[no-untyped-def]
+    queue.cards(2)
+    initial = queue.submit(
+        {"task": "prep", "command": "python prep.py --sha old", "gpu_count": 2, "duration_seconds": HOUR},
+        {"task": "mid", "command": "python mid.py", "gpu_count": 2, "duration_seconds": HOUR},
+        {"task": "eval", "command": "python eval.py", "gpu_count": 1, "duration_seconds": HOUR, "after": ["prep"]},
+    )
+    prep_id = initial["jobs"][0]["job_id"]
+
+    updated = queue.submit(
+        {
+            "task": "prep",
+            "command": "python prep.py --sha new",
+            "gpu_count": 1,
+            "max_gpus": 2,
+            "duration_seconds": 1800,
+        },
+        replace=True,
+    )
+    assert updated["replaced"] == ["prep"]
+    assert updated["jobs"][0]["job_id"] == prep_id
+    assert updated["jobs"][0]["position"] == 1
+    assert [row["task"] for row in updated["existing_queued"]] == ["mid", "eval"]
+
+    queue.dispatch()
+    jobs = queue.jobs()
+    assert jobs["prep"]["state"] == "running"
+    assert jobs["eval"]["state"] == "queued" and jobs["eval"]["waiting_for"] == ["prep"]
+    assert len(queue.fake.started("--sha new")) == 1
+    assert queue.fake.started("--sha old") == []
+
+    queue.fake.exit("--sha new", 0)
+    queue.dispatch()
+    assert queue.jobs()["prep"]["state"] == "succeeded"
+    assert queue.jobs()["eval"]["state"] == "queued" or queue.jobs()["eval"]["state"] == "running"
+    assert queue.jobs()["eval"]["waiting_for"] == []
+
+
+def test_replace_refuses_running_job_and_invalid_dependency_order(queue) -> None:  # type: ignore[no-untyped-def]
+    queue.cards(1)
+    queue.submit(
+        {"task": "first", "command": "python a.py", "duration_seconds": HOUR},
+        {"task": "second", "command": "python b.py", "duration_seconds": HOUR},
+        {"task": "third", "command": "python c.py", "duration_seconds": HOUR},
+    )
+    queue.dispatch()
+    assert queue.jobs()["first"]["state"] == "running"
+
+    running_refusal = queue.submit(
+        {"task": "first", "command": "python a.py --v2", "duration_seconds": HOUR},
+        replace=True,
+    )
+    assert running_refusal["error"]["code"] == "task_already_held"
+    assert running_refusal["error"]["details"]["existing"] == [
+        {"task": "first", "kind": "job", "state": "running"}
+    ]
+
+    self_dep = queue.submit(
+        {"task": "second", "command": "python b.py --v2", "after": ["second"]},
+        replace=True,
+    )
+    assert self_dep["error"]["code"] == "unknown_dependency"
+
+    later_dep = queue.submit(
+        {"task": "second", "command": "python b.py --v2", "after": ["third"]},
+        replace=True,
+    )
+    assert later_dep["error"]["code"] == "unknown_dependency"
+
+
+def test_replace_on_retrying_queued_job_keeps_run_id_monotonic(queue) -> None:  # type: ignore[no-untyped-def]
+    queue.cards(1)
+    queue.submit({"task": "flaky", "command": "python flaky.py --v1", "retries": 1})
+    queue.dispatch()
+    first_run_ids = set(queue.fake.jobs)
+    queue.fake.exit("--v1", 1)
+    # After failure with retries=1, it re-queues and immediately restarts in the same
+    # dispatch pass unless cards are busy; occupy the card first so it stays queued.
+    queue.service.ingest_observation(observation("endpoint-a", count=1))
+    # Force a clean fail -> queued state by stopping dispatch between watch and start.
+    queue.service.finish_job(queue.jobs()["flaky"]["job_id"], "failed", reason="boom", exit_code=1)
+    assert queue.jobs()["flaky"]["state"] == "queued"
+
+    replaced = queue.submit(
+        {"task": "flaky", "command": "python flaky.py --v2", "retries": 1},
+        replace=True,
+    )
+    assert replaced["replaced"] == ["flaky"]
+    queue.dispatch()
+    new_run_ids = set(queue.fake.jobs) - first_run_ids
+    assert len(new_run_ids) == 1
+    assert len(queue.fake.started("--v2")) == 1
+    # Replaced job still honors its requested retry count without colliding on run dirs.
+    queue.fake.exit("--v2", 1)
+    queue.dispatch()
+    assert len(queue.fake.started("--v2")) == 2
+
+
+def test_duplicate_command_is_refused_across_calls_but_allowed_on_other_server_or_stopping(queue) -> None:  # type: ignore[no-untyped-def]
+    queue.cards(1, "endpoint-a")
+    queue.cards(1, "endpoint-b")
+    queue.submit({"task": "run-1", "command": "python train.py --sha abc", "cwd": "/srv/work"})
+
+    dup = queue.submit({"task": "run-2", "command": "  python train.py --sha abc\n", "cwd": "/srv/work/"})
+    assert dup["error"]["code"] == "duplicate_command"
+    assert dup["error"]["details"]["duplicates"] == [
+        {"task": "run-2", "existing_task": "run-1", "existing_state": "queued"}
+    ]
+
+    # Updating run-1 in place with the same command (e.g. changing duration) is allowed.
+    updated = queue.submit(
+        {"task": "run-1", "command": "python train.py --sha abc", "cwd": "/srv/work", "duration_seconds": 7200},
+        replace=True,
+    )
+    assert updated["replaced"] == ["run-1"]
+
+    # Explicit different server pin is not treated as a duplicate of an unpinned job.
+    pinned = queue.submit(
+        {"task": "run-b", "command": "python train.py --sha abc", "cwd": "/srv/work", "server_id": "endpoint-b"}
+    )
+    assert pinned["jobs"][0]["task"] == "run-b"
+    assert [row["task"] for row in pinned["existing_queued"]] == ["run-1"]
+
+    # Once a running job enters stopping, queueing its replacement under a new name is allowed.
+    queue.dispatch()
+    assert queue.cancel("run-1")["job"]["state"] == "stopping"
+    requeued = queue.submit({"task": "run-1-retry", "command": "python train.py --sha abc", "cwd": "/srv/work"})
+    assert requeued["jobs"][0]["task"] == "run-1-retry"
+
+
+def test_queue_views_expose_command_summary_and_full_command(queue) -> None:  # type: ignore[no-untyped-def]
+    queue.cards(1)
+    long_cmd = "set -euo pipefail\nCHECKOUT=/srv/sha12345\n" + ("echo step && " * 30) + "python run.py"
+    queue.submit({"task": "long-job", "command": long_cmd, "cwd": "/srv/work", "duration_seconds": 1800})
+
+    mine = queue.rest.get("/api/v2/leases/mine", params={"project": "project-a"}, headers=HEADERS).json()
+    active = mine["jobs"]["active"][0]
+    assert "\n" not in active["command"]
+    assert active["command"].startswith("set -euo pipefail CHECKOUT=/srv/sha12345")
+    assert active["command"].endswith("…")
+    assert len(active["command"]) <= 240
+    assert active["cwd"] == "/srv/work"
+    assert active["duration_seconds"] == 1800
+
+    detail = queue.rest.post(
+        "/api/v2/leases/heartbeat", json={"task": "long-job", "project": "project-a"}, headers=HEADERS
+    ).json()
+    assert detail["job"]["command"] == long_cmd
+    assert detail["job"]["cwd"] == "/srv/work"
 
 
 @pytest.fixture

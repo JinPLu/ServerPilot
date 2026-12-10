@@ -8,6 +8,8 @@
 
 ## Project current state
 
+- **6.1.3（12 月 11 日）**：基于多轮科研实验队列复现的「一直往队尾叠、不更新/不取消旧作业」问题完成 5 项修复——`gpu_queue` 新增 `replace=True` 原地更新 `queued` 作业（保留队位与下游 `after` 链、不静默杀运行中作业）、跨调用同命令去重（`duplicate_command`）、`gpu_status()` / `gpu_status(task)` 透出命令摘要与完整命令、`gpu_queue` 返回 `existing_queued` 旧队提醒、`gpu_release` 接受 `outcome="cancelled"`，并更新 `agent_contract.py`（预算 4500 → 4800）及生成物。
+- **6.1.2（12 月 7 日）**：修复占卡节点被队列预留时误报 `keepalive` 并允许未固定节点排队作业无延迟让路；桌面端展示占卡释放冷却期并支持手动跳过冷却立即占卡；及时清理已删除节点上残留的运行中/停止中排队作业。
 - **6.1.1（12 月 4 日）**：基于 27 作业队列实盘反馈完成 5 项修正——排队弹性卡数暴露 `max_gpus` 与区间展示且未知开始时间不伪绑服务器、未声明时长作业甘特图改画短渐隐虚线尾、任务页顶部补齐「今日已完成」跳转与已结束耗时、新增 `$SERVERPILOT_PROGRESS_FILE` 抗日志噪声进度上报（迁移 `20261204_0049`）、侧栏服务器组改为 `空闲/总数` + 状态点。
 - **6.1.0（12 月 4 日）**：四个 MCP 工具全部支持显式 `project` 并按 `(MCP 进程, project)` 隔离多项目会话，修复 Antigravity 等无 workspace root 客户端的 `project_required` 死锁；`mcp install` / `config` / `policy` 原生支持 Antigravity 与 Gemini CLI（含 `~/.gemini/GEMINI.md` 规则同步与悬空符号链接/非 UTF-8 容错）；按批准范围精简 App（移除手动申请/改派 UI、测试夹具与 `UserNotifications` 链接）、CLI（移除冗余手动命令及 `import-servers`/`gpu-broker` 兼容）与 `prometheus-client` 依赖，并重写 6.0.0/6.1.0 更新日志。
 - **6.0.0（11 月 29 日，派发排查）**：用户反映 Agent“老是起不动任务”。查明主因是分组内 `server_id` 被忽略，数据只在某台机器上的任务反复拿到同组别的机器（一个任务空转 25 小时、80 次）；用户选“允许指定”，并要求记下 SSH 报错原文、长期失败的服务器降频探测，均已实现。证据与未验证项见[状态文档](../IMPLEMENTATION_STATUS_zh.md)同日条目。

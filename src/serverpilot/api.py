@@ -1753,7 +1753,9 @@ def create_app(
 
     @app.post("/api/v2/jobs")
     def submit_jobs(body: JobsBody, actor: ApiActor) -> dict[str, Any]:
-        return service.submit_jobs(actor, project_id=body.project, jobs=body.jobs)
+        return service.submit_jobs(
+            actor, project_id=body.project, jobs=body.jobs, replace=body.replace
+        )
 
     @app.get("/api/v2/jobs")
     def list_jobs(actor: ApiActor, project: str | None = None) -> dict[str, Any]:

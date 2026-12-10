@@ -178,7 +178,7 @@ def test_tool_parameter_names_match_the_contract() -> None:
         "take_over", "project",
     }
     assert set(listed["gpu_release"].inputSchema["properties"]) == {"task", "lease_id", "gpu_ids", "outcome", "project"}
-    assert set(listed["gpu_queue"].inputSchema["properties"]) == {"jobs", "project"}
+    assert set(listed["gpu_queue"].inputSchema["properties"]) == {"jobs", "replace", "project"}
 
 
 def test_async_broker_claim_waits_out_the_server_budget() -> None:

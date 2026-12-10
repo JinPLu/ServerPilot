@@ -71,9 +71,73 @@ def test_a_queue_is_one_call_and_each_job_is_read_and_cancelled_by_its_task(mcp_
     assert [job["state"] for job in queued["jobs"]] == ["queued"] * 3
     assert [job["task"] for job in tools.gpu_status()["jobs"]["active"]] == ["lr-0", "lr-1", "lr-2"]
     assert tools.gpu_status(task="lr-1")["job"]["position"] == 2
+    assert tools.gpu_status(task="lr-1")["job"]["command"] == "python train.py"
     assert tools.gpu_release(task="lr-2")["job"]["state"] == "cancelled"
     refused = tools.gpu_apply(task="lr-0")["error"]
     assert refused["code"] == "task_is_job" and refused["next"]["tool"] == "gpu_status"
+
+
+def test_queue_supports_in_place_replace_dedup_command_visibility_and_cancelled_outcome(mcp_agent) -> None:  # type: ignore[no-untyped-def]
+    fleet(mcp_agent, ("endpoint-a",), 2)
+    first = tools.gpu_queue(jobs=[
+        JobSpec(task="exp-1", command="python train.py --sha old", cwd="/srv/work", duration_seconds=3600),
+    ])
+    assert first["ok"] is True
+    assert "existing_queued" not in first
+
+    # Re-submitting the same task without replace guides replace=True or cancel, never renaming.
+    held = tools.gpu_queue(jobs=[
+        JobSpec(task="exp-1", command="python train.py --sha new", cwd="/srv/work", duration_seconds=3600),
+    ])["error"]
+    assert held["code"] == "task_already_held"
+    assert held["next"]["tool"] == "gpu_queue"
+    assert "replace=True" in held["next"]["args"]
+    assert "under task names" not in held["next"]["args"]
+
+    # Re-submitting the same command under a different name is blocked with guidance to inspect/update.
+    dup = tools.gpu_queue(jobs=[
+        JobSpec(task="exp-1-v2", command="python train.py --sha old", cwd="/srv/work", duration_seconds=3600),
+    ])["error"]
+    assert dup["code"] == "duplicate_command"
+    assert dup["next"]["tool"] == "gpu_status"
+    assert "exp-1" in dup["next"]["args"]
+
+    # Both gpu_status() and gpu_status(task) expose command/cwd so stale jobs are visible.
+    listed = tools.gpu_status()["jobs"]["active"][0]
+    assert listed["command"] == "python train.py --sha old"
+    assert listed["cwd"] == "/srv/work"
+    single = tools.gpu_status(task="exp-1")["job"]
+    assert single["command"] == "python train.py --sha old"
+    assert single["duration_seconds"] == 3600
+
+    # replace=True updates the queued job in place.
+    updated = tools.gpu_queue(
+        jobs=[JobSpec(task="exp-1", command="python train.py --sha new", cwd="/srv/work", duration_seconds=5400)],
+        replace=True,
+    )
+    assert updated["ok"] is True
+    assert updated["replaced"] == ["exp-1"]
+    assert tools.gpu_status(task="exp-1")["job"]["command"] == "python train.py --sha new"
+
+    # Queueing another job surfaces existing_queued so the agent remembers earlier waiting work.
+    added = tools.gpu_queue(jobs=[
+        JobSpec(task="exp-2", command="python eval.py --sha new", cwd="/srv/work", duration_seconds=1800),
+    ])
+    assert added["ok"] is True
+    assert [row["task"] for row in added["existing_queued"]] == ["exp-1"]
+    assert added["existing_queued"][0]["command"] == "python train.py --sha new"
+    assert "existing_queued" in added["next"]
+
+    # gpu_release accepts outcome="cancelled" for queued jobs and interactive leases alike.
+    cancelled = tools.gpu_release(task="exp-1", outcome="cancelled")
+    assert cancelled["ok"] is True
+    assert cancelled["job"]["state"] == "cancelled"
+
+    applied = tools.gpu_apply(task="interactive", duration_seconds=600)
+    assert applied["ok"] is True
+    released = tools.gpu_release(task="interactive", outcome="cancelled")
+    assert released["ok"] is True and released["ended"] is True
+    assert tools.gpu_status(task="interactive")["ended"]["reason"] == "workload_abandoned"
 
 
 def test_a_direct_lease_can_be_recovered_after_context_loss(mcp_agent) -> None:  # type: ignore[no-untyped-def]
