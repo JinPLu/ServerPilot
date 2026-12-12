@@ -4,6 +4,12 @@
 
 This changelog records user-visible changes; implementation details belong in Git history.
 
+## 6.1.4 - 2026-12-12
+
+**Upgrade notes:** Restart each MCP client and run `serverpilot mcp policy --install` after upgrading to refresh global rule files; the daemon applies the database migration automatically on startup.
+
+- **List direct-connect CPU nodes in MCP, surface host compute/storage specs, and support CPU/memory headroom filtering.** `gpu_status()` now returns `cpu_nodes` for direct CPU-only hosts (with `ssh`, `cwd`, status, CPU/memory totals and availability, container scope, CPU architecture, `/dev/shm`, and workspace/`/tmp` disk availability — no GPU lease required, failing closed when stale). `groups` reports single-host maximum CPU/memory/disk/`/dev/shm` capacity, per-card VRAM, interconnect (`nvlink`/`pcie`), keepalive notice, and delegated `cpu_cores_per_gpu` / `memory_mib_per_gpu`. `gpu_status(server_id)`, `gpu_apply` (`servers[]`), and `gpu_status(task, telemetry=True)` expose host compute/storage facts and GPU `compute_capability` / driver metadata. `gpu_apply` accepts optional `min_available_cpu_cores` and `min_available_memory_mib` filters, and the macOS app now distinguishes direct CPU-only nodes on registration.
+
 ## 6.1.3 - 2026-12-11
 
 **Upgrade notes:** Restart each MCP client and run `serverpilot mcp policy --install` after upgrading to refresh global rule files.

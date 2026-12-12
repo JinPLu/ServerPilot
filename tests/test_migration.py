@@ -64,6 +64,12 @@ def test_migration_upgrade_and_downgrade(tmp_path: Path) -> None:
         "cpu_period_usec",
         "memory_limit_mib",
         "memory_current_mib",
+        "cpu_arch",
+        "shm_total_mib",
+        "shm_available_mib",
+        "disks_json",
+        "gpu_driver_version",
+        "gpu_interconnect",
     }.issubset(endpoint_telemetry_columns)
     config = Config(str(root / "alembic.ini"))
     config.set_main_option("script_location", str(root / "src" / "serverpilot" / "migrations"))

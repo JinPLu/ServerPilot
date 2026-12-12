@@ -33,6 +33,7 @@ from serverpilot.client import (
 )
 from serverpilot.config import control_plane_url
 from serverpilot.daemon import ensure_broker_ready_for_mcp
+from serverpilot.plugins import is_plugin_profile
 from serverpilot.schemas import JobSpec
 
 ROUTINE_UNNAMED_TASK = "unnamed task"
@@ -504,6 +505,7 @@ def _server_resource_nodes(payload: dict[str, Any]) -> list[dict[str, Any]]:
                             "gpu_index",
                             "name",
                             "total_vram_mib",
+                            "compute_capability",
                             "telemetry",
                             "processes",
                         )
@@ -653,6 +655,11 @@ def _next_step(code: str, details: dict[str, Any]) -> dict[str, Any] | None:
                 "tool": "gpu_apply",
                 "args": "pass duration_seconds to fit before a queued job starts, or repeat after retry_after_seconds",
             }
+        if details.get("reason") == "insufficient_host_resources":
+            return {
+                "tool": "gpu_status",
+                "args": "check available CPU/memory per group or server, or retry once host load drops",
+            }
         return {"tool": "gpu_apply", "args": "repeat the same call after retry_after_seconds"}
     if code in {"lease_not_found", "endpoint_not_found", "server_group_not_found", "job_not_found"}:
         return {"tool": "gpu_status", "args": {}}
@@ -798,6 +805,21 @@ def _cards_by_server(lease: dict[str, Any]) -> list[dict[str, Any]]:
             server["ssh"] = ssh
         if endpoint.get("workspace_path"):
             server["cwd"] = endpoint["workspace_path"]
+        host_capacity = resource.get("host_capacity")
+        if isinstance(host_capacity, dict):
+            for key in (
+                "cpu_cores",
+                "cpu_available_cores",
+                "memory_total_mib",
+                "memory_available_mib",
+                "scope",
+                "arch",
+                "shm_available_mib",
+                "disk_available_mib",
+                "interconnect",
+            ):
+                if key in host_capacity:
+                    server[key] = host_capacity[key]
         entry = resource.get("entry")
         if isinstance(entry, dict) and entry.get("kind") == "allocation":
             server["entry"] = entry
@@ -815,9 +837,18 @@ def _cards_by_server(lease: dict[str, Any]) -> list[dict[str, Any]]:
                 "CUDA_VISIBLE_DEVICES": resource.get("cuda_visible_devices"),
             }
             server["cards"] = [
-                {"gpu_id": gpu.get("gpu_uuid"), "index": gpu.get("gpu_index"),
-                 "selector": gpu.get("cuda_ordinal"),
-                 "name": gpu.get("name"), "vram_mib": gpu.get("total_vram_mib")}
+                {
+                    "gpu_id": gpu.get("gpu_uuid"),
+                    "index": gpu.get("gpu_index"),
+                    "selector": gpu.get("cuda_ordinal"),
+                    "name": gpu.get("name"),
+                    "vram_mib": gpu.get("total_vram_mib"),
+                    **(
+                        {"compute_capability": gpu["compute_capability"]}
+                        if gpu.get("compute_capability")
+                        else {}
+                    ),
+                }
                 for gpu in resource.get("gpus", [])
             ]
         servers.append(server)
@@ -834,17 +865,149 @@ async def _post(client: Any, path: str, body: dict[str, Any]) -> dict[str, Any]:
     return await _client_call(client, "post", path, body)
 
 
+def _compact_cores(value: Any) -> int | float | None:
+    number = _routine_number(value)
+    if number is None:
+        return None
+    rounded = round(float(number), 2)
+    return int(rounded) if rounded.is_integer() else rounded
+
+
+def _is_direct_cpu_endpoint(endpoint: dict[str, Any], gpus: list[dict[str, Any]]) -> bool:
+    if is_plugin_profile(str(endpoint.get("observation_profile") or "")):
+        return False
+    if any(gpu.get("endpoint_id") == endpoint.get("id") and gpu.get("present") is not False for gpu in gpus):
+        return False
+    kind = endpoint.get("resource_kind")
+    if kind == "cpu_only":
+        return True
+    return bool(
+        kind == "unknown"
+        and endpoint.get("expected_gpu_count") is None
+        and (endpoint.get("monitor") or {}).get("status") == "ONLINE"
+        and isinstance(endpoint.get("host_telemetry"), dict)
+    )
+
+
+def _server_view(endpoint: dict[str, Any], data: dict[str, Any]) -> dict[str, Any]:
+    """Server-level metadata beside `nodes[]` on `gpu_status(server_id)`."""
+
+    monitor = endpoint.get("monitor") if isinstance(endpoint.get("monitor"), dict) else {}
+    status = str(monitor.get("status") or "PENDING").lower()
+    view: dict[str, Any] = {
+        "server_id": endpoint.get("id"),
+        "resource_kind": endpoint.get("resource_kind"),
+        "status": status,
+    }
+    if endpoint.get("workspace_path"):
+        view["cwd"] = endpoint["workspace_path"]
+    group_id = endpoint.get("server_group_id")
+    if group_id:
+        view["server_group_id"] = group_id
+        group = next(
+            (item for item in data.get("server_groups", []) if isinstance(item, dict) and item.get("id") == group_id),
+            None,
+        )
+        if group and group.get("environment_notes"):
+            view["notes"] = group["environment_notes"]
+    if is_plugin_profile(str(endpoint.get("observation_profile") or "")) or endpoint.get("scheduler_capacity"):
+        view["provider"] = True
+    elif _is_direct_cpu_endpoint(endpoint, data.get("gpus", [])):
+        ssh = _routine_ssh(endpoint)
+        if ssh is not None:
+            view["ssh"] = ssh
+    return view
+
+
+def _lease_host_telemetry(payload: dict[str, Any], detail: dict[str, Any]) -> list[dict[str, Any]]:
+    """Project host CPU and memory telemetry for the node(s) holding one lease."""
+
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return []
+    targets: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for row in detail.get("leased_gpus", []):
+        server_id = row.get("server_id")
+        if not isinstance(server_id, str) or not server_id:
+            continue
+        node_id = row.get("node") if isinstance(row.get("node"), str) and row.get("node") else "self"
+        key = (server_id, node_id)
+        if key not in seen:
+            seen.add(key)
+            targets.append(key)
+    if not targets:
+        return []
+    nodes_by_key = {
+        (endpoint["id"], node.get("node_id")): node
+        for endpoint in data.get("endpoints", [])
+        if isinstance(endpoint, dict) and isinstance(endpoint.get("id"), str)
+        for node in endpoint.get("resource_nodes", [])
+        if isinstance(node, dict)
+    }
+    hosts: list[dict[str, Any]] = []
+    for server_id, node_id in targets:
+        node = nodes_by_key.get((server_id, node_id))
+        if node is None:
+            continue
+        host_telemetry = node.get("host_telemetry") or {}
+        capacity = host_telemetry.get("capacity") or {}
+        if not capacity:
+            continue
+        fresh = bool(node.get("fresh"))
+        usage = node.get("usage") if isinstance(node.get("usage"), dict) else {}
+        host_row: dict[str, Any] = {
+            "server_id": server_id,
+            "fresh": fresh,
+            "cpu_cores": _compact_cores(capacity.get("cpu_cores")),
+            "cpu_available_cores": _compact_cores(capacity.get("cpu_available_cores")) if fresh else None,
+            "cpu_utilization_pct": _routine_number(usage.get("cpu_utilization_pct")) if fresh else None,
+            "memory_total_mib": _routine_integer(capacity.get("memory_total_mib")),
+            "memory_available_mib": _routine_integer(capacity.get("memory_available_mib")) if fresh else None,
+            "memory_used_pct": _routine_number(usage.get("memory_used_pct")) if fresh else None,
+        }
+        if host_telemetry.get("shm_total_mib") is not None:
+            host_row["shm_available_mib"] = (
+                _routine_integer(host_telemetry.get("shm_available_mib")) if fresh else None
+            )
+        ws_disk = host_telemetry.get("workspace_disk")
+        if isinstance(ws_disk, dict):
+            host_row["disk_available_mib"] = (
+                _routine_integer(ws_disk.get("available_mib")) if fresh else None
+            )
+        if node_id != "self":
+            host_row["node"] = node_id
+        hosts.append(host_row)
+    return hosts
+
+
+def _node_disk_view(disk: Any, *, fresh: bool) -> dict[str, Any] | None:
+    if not isinstance(disk, dict) or not isinstance(disk.get("mount"), str):
+        return None
+    total_mib = _routine_integer(disk.get("total_mib"))
+    if total_mib is None:
+        return None
+    return {
+        "mount": disk["mount"],
+        "total_mib": total_mib,
+        "available_mib": _routine_integer(disk.get("available_mib")) if fresh else None,
+    }
+
+
 def _node_view(node: dict[str, Any]) -> dict[str, Any]:
     """One node as facts to reason from, without every timestamp behind them."""
 
-    capacity = (node.get("host_telemetry") or {}).get("capacity") or {}
+    fresh = bool(node.get("fresh"))
+    host_telemetry = node.get("host_telemetry") or {}
+    capacity = host_telemetry.get("capacity") or {}
     cards = []
     for gpu in node.get("gpus", []):
         telemetry = gpu.get("telemetry") or {}
-        cards.append({
+        card: dict[str, Any] = {
             "gpu_id": gpu.get("gpu_uuid"),
             "index": gpu.get("gpu_index"),
             "name": gpu.get("name"),
+            "vram_mib": gpu.get("total_vram_mib"),
             "status": gpu.get("status"),
             "memory_used_mib": telemetry.get("memory_used_mib"),
             "memory_free_mib": telemetry.get("memory_free_mib"),
@@ -853,24 +1016,75 @@ def _node_view(node: dict[str, Any]) -> dict[str, Any]:
                 {"pid": item.get("pid"), "user": item.get("username"), "memory_mib": item.get("used_memory_mib")}
                 for item in gpu.get("processes") or []
             ],
-        })
-    return {
+        }
+        if gpu.get("compute_capability"):
+            card["compute_capability"] = gpu["compute_capability"]
+        cards.append(card)
+    view: dict[str, Any] = {
         "server_id": node.get("server_id"),
         "node": node.get("node_id"),
-        "fresh": node.get("fresh"),
+        "fresh": fresh,
         "observed_at": node.get("observed_at"),
         "error_code": node.get("error_code"),
         "usage": node.get("usage"),
-        "cpu_available_cores": capacity.get("cpu_available_cores"),
-        "memory_available_mib": capacity.get("memory_available_mib"),
+        "cpu_cores": _compact_cores(capacity.get("cpu_cores")),
+        "cpu_available_cores": _compact_cores(capacity.get("cpu_available_cores")) if fresh else None,
+        "memory_total_mib": _routine_integer(capacity.get("memory_total_mib")),
+        "memory_used_mib": _routine_integer(capacity.get("memory_used_mib")) if fresh else None,
+        "memory_available_mib": _routine_integer(capacity.get("memory_available_mib")) if fresh else None,
         "cards": cards,
     }
+    if capacity.get("cpu_scope") == "container":
+        view["cpu_scope"] = "container"
+    elif fresh and host_telemetry.get("load_1m") is not None:
+        view["load_1m"] = _routine_number(host_telemetry.get("load_1m"))
+    if capacity.get("memory_scope") == "container":
+        view["memory_scope"] = "container"
+    if host_telemetry.get("cpu_arch"):
+        view["arch"] = host_telemetry["cpu_arch"]
+    if host_telemetry.get("shm_total_mib") is not None:
+        view["shm_total_mib"] = _routine_integer(host_telemetry.get("shm_total_mib"))
+        view["shm_available_mib"] = (
+            _routine_integer(host_telemetry.get("shm_available_mib")) if fresh else None
+        )
+    ws_disk = _node_disk_view(host_telemetry.get("workspace_disk"), fresh=fresh)
+    if ws_disk is not None:
+        view["workspace_disk"] = ws_disk
+    tmp_disk = _node_disk_view(host_telemetry.get("tmp_disk"), fresh=fresh)
+    if tmp_disk is not None and (ws_disk is None or tmp_disk["mount"] != ws_disk["mount"]):
+        view["tmp_disk"] = tmp_disk
+    raw_disks = host_telemetry.get("disks")
+    if isinstance(raw_disks, list) and raw_disks:
+        projected_disks = [
+            projected
+            for item in raw_disks
+            if (projected := _node_disk_view(item, fresh=fresh)) is not None
+        ]
+        if projected_disks:
+            view["disks"] = projected_disks
+    if host_telemetry.get("gpu_driver_version"):
+        view["driver_version"] = host_telemetry["gpu_driver_version"]
+    if host_telemetry.get("gpu_interconnect"):
+        view["interconnect"] = host_telemetry["gpu_interconnect"]
+    return view
+
+
+_KEEP_ZERO_OR_NULL_CAPACITY_KEYS = frozenset({
+    "free",
+    "largest_block",
+    "cpu_available_cores",
+    "memory_available_mib",
+    "shm_available_mib",
+    "disk_available_mib",
+    "tmp_available_mib",
+})
 
 
 def _clean(groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    # largest_block=null means unknown, which is not the same as absent.
+    # largest_block=null means unknown, and cpu/memory_available 0 vs null
+    # distinguishes saturated from stale/unobservable.
     return [{key: value for key, value in group.items()
-             if value not in (None, 0) or key in {"free", "largest_block"}}
+             if value not in (None, 0) or key in _KEEP_ZERO_OR_NULL_CAPACITY_KEYS}
             for group in groups]
 
 
@@ -888,12 +1102,12 @@ async def _task_view(client: Any, project: str, task: str) -> dict[str, Any]:
 @mcp.tool(annotations=_HEARTBEAT)
 async def gpu_status(
     task: Annotated[str | None, Field(description="Your task: its state, card models, what changed, and cards at risk. Counts as your heartbeat")] = None,
-    server_id: Annotated[str | None, Field(description="One server's nodes, cards and processes")] = None,
-    telemetry: Annotated[bool, Field(description="With task: per-card use, for tuning batch size")] = False,
+    server_id: Annotated[str | None, Field(description="One server's nodes, CPU/memory, cards and processes")] = None,
+    telemetry: Annotated[bool, Field(description="With task: per-card and host CPU/memory use, for tuning batch size and workers")] = False,
     project: Annotated[str | None, Field(description=_PROJECT_DESCRIPTION)] = None,
     context: Context | None = None,
 ) -> dict[str, Any]:
-    """Where cards are free and what you hold, or one task, or one server."""
+    """Where cards, direct CPU nodes, and CPU/memory are free plus what you hold, or one task, or one server."""
 
     try:
         client, resolved = await _identity(context, project, tool="gpu_status")
@@ -906,26 +1120,43 @@ async def gpu_status(
             if telemetry and running and lease_id:
                 payload = await _client_call(client, "snapshot")
                 detail = _lease_telemetry(payload, lease_id=lease_id)
-                view["telemetry"] = {
+                telemetry_view: dict[str, Any] = {
                     "cards": [
                         {key: value for key, value in row.items() if key not in {"name", "server_id"}}
                         for row in detail.get("leased_gpus", [])
                     ],
                     "summary": {key: (detail.get("lease") or {}).get(key) for key in LEASE_SUMMARY_KEYS},
                 }
+                hosts = _lease_host_telemetry(payload, detail)
+                if hosts:
+                    telemetry_view["hosts"] = hosts
+                view["telemetry"] = telemetry_view
             return {"ok": True, **view}
         if server_id is not None:
             payload = await _client_call(client, "snapshot", endpoint_id=server_id)
-            if not any(item.get("id") == server_id for item in payload["data"].get("endpoints", [])):
+            endpoint = next(
+                (item for item in payload["data"].get("endpoints", []) if item.get("id") == server_id),
+                None,
+            )
+            if endpoint is None:
                 # The snapshot filter answers an unknown id with nothing, which
                 # reads as a server with no nodes rather than no such server.
                 raise BrokerClientError(
                     f"broker HTTP 404: endpoint_not_found: no server {server_id}",
                     code="endpoint_not_found", status_code=404,
                 )
-            return {"ok": True, "nodes": [_node_view(node) for node in _server_resource_nodes(payload)]}
-        groups = (await _client_call(client, "get", "/api/v2/capacity"))["groups"]
-        answer: dict[str, Any] = {"ok": True, "project": resolved, "groups": _clean(groups)}
+            return {
+                "ok": True,
+                "server": _server_view(endpoint, payload["data"]),
+                "nodes": [_node_view(node) for node in _server_resource_nodes(payload)],
+            }
+        capacity = await _client_call(client, "get", "/api/v2/capacity")
+        answer: dict[str, Any] = {
+            "ok": True,
+            "project": resolved,
+            "groups": _clean(capacity["groups"]),
+            "cpu_nodes": capacity.get("cpu_nodes") or [],
+        }
         answer.update(await _client_call(client, "get", "/api/v2/leases/mine", params={"project": resolved}))
         return answer
     except BrokerClientError as exc:
@@ -939,20 +1170,27 @@ async def gpu_apply(
     server_group_id: Annotated[str | None, Field(description="A group from gpu_status(); required when its servers are grouped")] = None,
     server_id: Annotated[str | None, Field(description="One server, only when the work must run there (its data or container lives there); narrows a group to it")] = None,
     duration_seconds: Annotated[int | None, Field(ge=60, le=2592000, description="Required on clusters, whose jobs end at this limit")] = None,
+    min_available_cpu_cores: Annotated[float | None, Field(ge=0, le=4096, description="Require at least this many free CPU cores on the chosen host")] = None,
+    min_available_memory_mib: Annotated[int | None, Field(ge=0, le=16 * 1024 * 1024, description="Require at least this much free host RAM (MiB) on the chosen host")] = None,
     change: Annotated[bool, Field(description="The count differs from what this task holds, on purpose")] = False,
     take_over: Annotated[bool, Field(description="Take this task from a session that is gone")] = False,
     project: Annotated[str | None, Field(description=_PROJECT_DESCRIPTION)] = None,
     context: Context | None = None,
 ) -> dict[str, Any]:
-    """Declare what a task needs, only once its GPU job is ready to start: cards that run nothing are kept from others. Returns its cards (model, VRAM) and how to enter them, or why not; nothing queues. Repeating is safe."""
+    """Declare what a task needs, only once its GPU job is ready to start: cards that run nothing are kept from others. Returns its cards (model, VRAM), host resources, and how to enter them, or why not; nothing queues. Repeating is safe."""
 
     try:
         client, resolved = await _identity(context, project, tool="gpu_apply")
-        payload = await _post(client, "/api/v2/leases", {
+        body: dict[str, Any] = {
             "project": resolved, "task": task, "duration_seconds": duration_seconds,
             "gpu_count": gpu_count, "server_group_id": server_group_id, "server_id": server_id,
             "change": change, "take_over": take_over,
-        })
+        }
+        if min_available_cpu_cores is not None:
+            body["min_available_cpu_cores"] = min_available_cpu_cores
+        if min_available_memory_mib is not None:
+            body["min_available_memory_mib"] = min_available_memory_mib
+        payload = await _post(client, "/api/v2/leases", body)
     except BrokerClientError as exc:
         return _refusal(exc)
     lease = payload["lease"]

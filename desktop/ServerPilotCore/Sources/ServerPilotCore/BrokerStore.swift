@@ -605,6 +605,12 @@ public final class BrokerStore: ObservableObject {
             )
         }
         if gpuCount == 0 {
+            if (observation["resource_kind"] as? String) == "cpu_only" {
+                return RegistrationOutcome(
+                    reachable: true,
+                    message: "已添加服务器 \(id)，已连上并识别为纯 CPU 节点。"
+                )
+            }
             return RegistrationOutcome(
                 reachable: true,
                 message: "已添加服务器 \(id)，已连上但没有发现 GPU，请确认观测方式是否选对。"

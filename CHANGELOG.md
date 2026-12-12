@@ -4,6 +4,12 @@
 
 这里只记录用户能感受到的变化；实现细节见 Git 提交。
 
+## 6.1.4 - 2026-12-12
+
+**升级须知：** 升级后请重启各 MCP 客户端并运行 `serverpilot mcp policy --install` 更新全局规则文件；守护进程启动时会自动迁移数据库。
+
+- **MCP 列出可直连的 CPU 节点，补齐宿主与硬件调度资源并支持按 CPU/内存余量选机。** `gpu_status()` 现新增 `cpu_nodes` 列出所有可直连纯 CPU 节点（含 `ssh`、`cwd`、状态、CPU/内存总量与余量、容器配额标记、架构、`/dev/shm` 与工作目录/`/tmp` 磁盘余量，无需申请 GPU 租约，过期时 fail closed）；`groups` 按单机最大容量口径展示 CPU/内存/磁盘/`/dev/shm`、单卡显存、互联形态、占卡标记及委托集群的每卡 CPU/内存配比；`gpu_status(server_id)`、`gpu_apply`（`servers[]`）与 `gpu_status(task, telemetry=True)` 同步透出宿主存储与算力规格（含 `compute_capability`、驱动版本、NVLink/PCIe 拓扑）。`gpu_apply` 新增可选参数 `min_available_cpu_cores` / `min_available_memory_mib` 按宿主余量筛选机器；macOS App 添加纯 CPU 节点时明确提示已识别为纯 CPU 节点。
+
 ## 6.1.3 - 2026-12-11
 
 **升级须知：** 升级后请重启各 MCP 客户端并运行 `serverpilot mcp policy --install` 更新全局规则文件。

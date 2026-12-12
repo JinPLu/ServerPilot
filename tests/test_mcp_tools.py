@@ -396,14 +396,14 @@ def test_replies_stay_within_budget_on_a_realistic_fleet(build_app, inventory, m
     applied = tools.gpu_apply(task="多卡训练", gpu_count=8)
     assert applied["ok"], applied
     tools.gpu_apply(task="第二个任务", gpu_count=2)
-    # The task view names its card models once (`gpus`), which put the
-    # telemetry view, the heartbeat plus eight cards of readings, past 2500.
+    # The task view names its card models once (`gpus`), and telemetry now also
+    # carries host CPU/memory alongside the eight cards of GPU readings.
     budgets = (
         ("apply", applied, 1500),
         ("summary", tools.gpu_status(), 1500),
         ("server", tools.gpu_status(server_id="endpoint-a"), 12000),
         ("heartbeat", tools.gpu_status(task="多卡训练"), 600),
-        ("telemetry", tools.gpu_status(task="多卡训练", telemetry=True), 2600),
+        ("telemetry", tools.gpu_status(task="多卡训练", telemetry=True), 2800),
         ("release", tools.gpu_release(task="多卡训练"), 200),
     )
     sizes = {name: size(reply) for name, reply, _limit in budgets}
@@ -804,3 +804,541 @@ def test_a_keepalive_apply_reports_its_hard_idle_reclaim_window(scripted) -> Non
     assert reply["idle_reclaim_seconds"] == 600
     assert "10 min" in reply["next"]
     assert "heartbeats do not hold idle cards" in reply["next"]
+
+
+def test_direct_cpu_nodes_and_host_cpu_memory_are_surfaced_across_mcp_calls(
+    build_app, inventory, monkeypatch
+) -> None:  # type: ignore[no-untyped-def]
+    from fastapi.testclient import TestClient
+
+    from serverpilot.client import parse_broker_response
+    from serverpilot.config import ServerGroupConfig
+
+    template = inventory.endpoints[0]
+    config = inventory.model_copy(
+        update={
+            "server_groups": [
+                ServerGroupConfig(
+                    id="lab-mix",
+                    display_name="Lab Mix",
+                    workspace_path="/data/lab",
+                    environment_notes="shared NFS",
+                ),
+                ServerGroupConfig(
+                    id="cpu-pool",
+                    display_name="CPU Pool",
+                    workspace_path="/data/cpu",
+                    environment_notes="cpu batch jobs",
+                ),
+            ],
+            "endpoints": [
+                template.model_copy(
+                    update={"id": "gpu-solo", "port": 2201, "workspace_path": "/srv/gpu-solo"}
+                ),
+                template.model_copy(
+                    update={"id": "cpu-solo", "port": 2202, "workspace_path": "/srv/cpu-solo"}
+                ),
+                template.model_copy(
+                    update={
+                        "id": "mix-gpu",
+                        "port": 2203,
+                        "server_group_id": "lab-mix",
+                        "workspace_path": None,
+                    }
+                ),
+                template.model_copy(
+                    update={
+                        "id": "mix-cpu",
+                        "port": 2204,
+                        "server_group_id": "lab-mix",
+                        "workspace_path": None,
+                    }
+                ),
+                template.model_copy(
+                    update={
+                        "id": "pool-cpu",
+                        "port": 2205,
+                        "server_group_id": "cpu-pool",
+                        "workspace_path": None,
+                    }
+                ),
+                template.model_copy(
+                    update={"id": "pending-host", "port": 2206, "workspace_path": "/srv/pending"}
+                ),
+            ],
+        }
+    )
+    app = build_app("cpu-nodes", inventory_config=config)
+    service = app.state.service
+    service.ingest_observation(
+        observation(
+            "gpu-solo",
+            count=2,
+            host={"cpu_count": 32, "load_1m": 32.0, "memory_total_mib": 131_072, "memory_available_mib": 0},
+        )
+    )
+    service.ingest_observation(
+        observation(
+            "cpu-solo",
+            count=0,
+            gpu_probe_status="cpu_only",
+            host={"cpu_count": 128, "load_1m": 8.0, "memory_total_mib": 524_288, "memory_available_mib": 400_000},
+        )
+    )
+    service.ingest_observation(
+        observation(
+            "mix-gpu",
+            count=4,
+            host={"cpu_count": 64, "load_1m": 4.0, "memory_total_mib": 262_144, "memory_available_mib": 196_608},
+        )
+    )
+    service.ingest_observation(
+        observation(
+            "mix-cpu",
+            count=0,
+            gpu_probe_status="cpu_only",
+            host={"cpu_count": 96, "load_1m": 6.0, "memory_total_mib": 393_216, "memory_available_mib": 300_000},
+        )
+    )
+    service.ingest_observation(
+        observation(
+            "pool-cpu",
+            count=0,
+            gpu_probe_status="cpu_only",
+            host={"cpu_count": 48, "load_1m": 2.0, "memory_total_mib": 196_608, "memory_available_mib": 150_000},
+        )
+    )
+    rest = TestClient(app)
+
+    class Client:
+        headers = {"X-ServerPilot-Actor": "claude-code", "X-ServerPilot-Session": "cpu-session"}
+
+        def snapshot(self, **params):  # type: ignore[no-untyped-def]
+            return parse_broker_response(rest.get("/api/v2/snapshot", params=params, headers=self.headers))
+
+        def get(self, path, *, params=None):  # type: ignore[no-untyped-def]
+            return parse_broker_response(rest.get(path, params=params, headers=self.headers))
+
+        def post(self, path, body=None, *, idempotency_key=None, timeout=None):  # type: ignore[no-untyped-def]
+            return parse_broker_response(rest.post(path, json=body, headers=self.headers))
+
+    monkeypatch.setattr(mcp_server, "_session_client", lambda actor: Client())
+
+    status = tools.gpu_status()
+    assert status["ok"] is True
+
+    # Direct CPU nodes (ungrouped, mixed-group, and pure-CPU group) appear in cpu_nodes with ssh/cwd & CPU/mem.
+    cpu_by_id = {row["server_id"]: row for row in status["cpu_nodes"]}
+    assert set(cpu_by_id) == {"cpu-solo", "mix-cpu", "pool-cpu"}
+    assert "pending-host" not in cpu_by_id
+    assert cpu_by_id["cpu-solo"] == {
+        "server_id": "cpu-solo",
+        "status": "online",
+        "ssh": {"host": "127.0.0.1", "port": 2202, "user": "gpu"},
+        "cwd": "/srv/cpu-solo",
+        "cpu_cores": 128,
+        "cpu_available_cores": 120,
+        "memory_total_mib": 524_288,
+        "memory_available_mib": 400_000,
+    }
+    assert cpu_by_id["mix-cpu"]["server_group_id"] == "lab-mix"
+    assert cpu_by_id["mix-cpu"]["cwd"] == "/data/lab"
+    assert cpu_by_id["mix-cpu"]["notes"] == "shared NFS"
+    assert cpu_by_id["pool-cpu"]["server_group_id"] == "cpu-pool"
+    assert cpu_by_id["pool-cpu"]["notes"] == "cpu batch jobs"
+
+    # Pure-CPU group is not duplicated as a 0-GPU entry; mixed-group CPU/mem reflects only its GPU server.
+    groups_by_key = {
+        row.get("server_group_id") or row.get("server_id"): row for row in status["groups"]
+    }
+    assert set(groups_by_key) == {"gpu-solo", "lab-mix"}
+    assert groups_by_key["lab-mix"]["cpu_cores"] == 64
+    assert groups_by_key["lab-mix"]["cpu_available_cores"] == 60
+    assert groups_by_key["lab-mix"]["memory_total_mib"] == 262_144
+    assert groups_by_key["lab-mix"]["memory_available_mib"] == 196_608
+    # Saturated 0-available readings must not be stripped by _clean.
+    assert groups_by_key["gpu-solo"]["cpu_cores"] == 32
+    assert groups_by_key["gpu-solo"]["cpu_available_cores"] == 0
+    assert groups_by_key["gpu-solo"]["memory_total_mib"] == 131_072
+    assert groups_by_key["gpu-solo"]["memory_available_mib"] == 0
+
+    # gpu_status(server_id) returns ssh for direct CPU nodes, omits ssh for GPU servers, and includes CPU/mem totals.
+    cpu_detail = tools.gpu_status(server_id="cpu-solo")
+    assert cpu_detail["server"] == {
+        "server_id": "cpu-solo",
+        "resource_kind": "cpu_only",
+        "status": "online",
+        "cwd": "/srv/cpu-solo",
+        "ssh": {"host": "127.0.0.1", "port": 2202, "user": "gpu"},
+    }
+    assert cpu_detail["nodes"][0]["cpu_cores"] == 128
+    assert cpu_detail["nodes"][0]["cpu_available_cores"] == 120
+    assert cpu_detail["nodes"][0]["memory_total_mib"] == 524_288
+    assert cpu_detail["nodes"][0]["memory_used_mib"] == 124_288
+    assert cpu_detail["nodes"][0]["memory_available_mib"] == 400_000
+    assert cpu_detail["nodes"][0]["cards"] == []
+
+    gpu_detail = tools.gpu_status(server_id="mix-gpu")
+    assert gpu_detail["server"]["resource_kind"] == "gpu"
+    assert "ssh" not in gpu_detail["server"]
+    assert gpu_detail["nodes"][0]["cpu_cores"] == 64
+    assert gpu_detail["nodes"][0]["memory_total_mib"] == 262_144
+
+    # gpu_apply carries host CPU/memory on servers[], and gpu_status(task, telemetry=True) carries telemetry.hosts.
+    applied = tools.gpu_apply(task="train-mix", gpu_count=2, server_group_id="lab-mix")
+    assert applied["ok"] is True
+    server_entry = applied["servers"][0]
+    assert server_entry["server_id"] == "mix-gpu"
+    assert server_entry["cpu_cores"] == 64
+    assert server_entry["cpu_available_cores"] == 60
+    assert server_entry["memory_total_mib"] == 262_144
+    assert server_entry["memory_available_mib"] == 196_608
+
+    telemetry = tools.gpu_status(task="train-mix", telemetry=True)["telemetry"]
+    assert telemetry["hosts"] == [
+        {
+            "server_id": "mix-gpu",
+            "fresh": True,
+            "cpu_cores": 64,
+            "cpu_available_cores": 60,
+            "cpu_utilization_pct": None,
+            "memory_total_mib": 262_144,
+            "memory_available_mib": 196_608,
+            "memory_used_pct": 25.0,
+        }
+    ]
+
+
+def test_cpu_nodes_and_host_capacity_respect_container_cgroup_and_fail_closed_when_stale(
+    mcp_agent, monkeypatch
+) -> None:  # type: ignore[no-untyped-def]
+    now = utcnow()
+    cgroup_host = {
+        "cpu_count": 64,
+        "load_1m": 4.0,
+        "cpu_quota_usec": 1_600_000,
+        "cpu_period_usec": 100_000,
+        "memory_total_mib": 1_048_576,
+        "memory_available_mib": 900_000,
+        "memory_limit_mib": 131_072,
+        "memory_current_mib": 32_768,
+    }
+    # Sample 1: container CPU share is not observable yet -> cpu_available_cores fails closed to None.
+    mcp_agent.ingest_observation(
+        observation(
+            "endpoint-a",
+            count=0,
+            observed_at=now - timedelta(seconds=10),
+            gpu_probe_status="cpu_only",
+            host={**cgroup_host, "cpu_usage_usec": 1_000_000_000},
+        )
+    )
+    first = tools.gpu_status()["cpu_nodes"][0]
+    assert first["cpu_cores"] == 16
+    assert first["cpu_available_cores"] is None
+    assert first["memory_total_mib"] == 131_072
+    assert first["memory_available_mib"] == 98_304
+
+    # Sample 2: 25% of the 16-core cgroup budget used -> 12 cores available.
+    mcp_agent.ingest_observation(
+        observation(
+            "endpoint-a",
+            count=0,
+            observed_at=now,
+            gpu_probe_status="cpu_only",
+            host={**cgroup_host, "cpu_usage_usec": 1_000_000_000 + 4_000_000 * 10},
+        )
+    )
+    second = tools.gpu_status()["cpu_nodes"][0]
+    assert second["status"] == "online"
+    assert second["cpu_cores"] == 16
+    assert second["cpu_available_cores"] == 12
+    assert second["memory_total_mib"] == 131_072
+    assert second["memory_available_mib"] == 98_304
+
+    detail = tools.gpu_status(server_id="endpoint-a")["nodes"][0]
+    assert detail["cpu_scope"] == "container"
+    assert detail["memory_scope"] == "container"
+    assert detail["cpu_cores"] == 16
+    assert detail["cpu_available_cores"] == 12
+
+    # Once the observation ages past stale_after_seconds, availability fails closed to None.
+    later = now + timedelta(seconds=mcp_agent.collector.stale_after_seconds + 5)
+    monkeypatch.setattr("serverpilot.service.utcnow", lambda: later)
+    stale = tools.gpu_status()["cpu_nodes"][0]
+    assert stale["status"] == "stale"
+    assert stale["cpu_cores"] == 16
+    assert stale["cpu_available_cores"] is None
+    assert stale["memory_total_mib"] == 131_072
+    assert stale["memory_available_mib"] is None
+
+    stale_node = tools.gpu_status(server_id="endpoint-a")["nodes"][0]
+    assert stale_node["fresh"] is False
+    assert stale_node["cpu_cores"] == 16
+    assert stale_node["cpu_available_cores"] is None
+    assert stale_node["memory_total_mib"] == 131_072
+    assert stale_node["memory_used_mib"] is None
+    assert stale_node["memory_available_mib"] is None
+
+
+def test_absent_gpu_server_is_not_classified_as_cpu_node_while_host_only_fallback_is(
+    mcp_agent,
+) -> None:  # type: ignore[no-untyped-def]
+    # endpoint-a had GPUs that later vanished -> resource_kind stays "gpu", must not appear in cpu_nodes.
+    mcp_agent.ingest_observation(observation("endpoint-a", count=1))
+    mcp_agent.ingest_observation(
+        observation("endpoint-a", count=0, observation_complete=True, gpu_probe_status="unknown")
+    )
+    # endpoint-b has no expected GPUs and returns host-only telemetry -> treated as online CPU node.
+    mcp_agent.ingest_observation(
+        observation("endpoint-b", count=0, observation_complete=False, gpu_probe_status="unknown")
+    )
+
+    status = tools.gpu_status()
+    assert [row["server_id"] for row in status["cpu_nodes"]] == ["endpoint-b"]
+    assert status["cpu_nodes"][0]["status"] == "online"
+    assert status["cpu_nodes"][0]["cpu_cores"] == 64
+
+
+def test_extended_host_resources_multi_host_group_max_and_headroom_filters(
+    build_app, inventory, monkeypatch
+) -> None:  # type: ignore[no-untyped-def]
+    from fastapi.testclient import TestClient
+
+    from serverpilot.client import parse_broker_response
+    from serverpilot.config import ServerGroupConfig
+
+    template = inventory.endpoints[0]
+    config = inventory.model_copy(
+        update={
+            "server_groups": [
+                ServerGroupConfig(
+                    id="cluster-a",
+                    display_name="Cluster A",
+                    workspace_path="/data/work",
+                    environment_notes="shared nvme",
+                ),
+            ],
+            "endpoints": [
+                template.model_copy(
+                    update={
+                        "id": "gpu-tight",
+                        "port": 2211,
+                        "server_group_id": "cluster-a",
+                        "workspace_path": None,
+                        "keepalive_adapter_id": "server-script-v1",
+                        "keepalive_policy": "idle_keepalive",
+                    }
+                ),
+                template.model_copy(
+                    update={
+                        "id": "gpu-roomy",
+                        "port": 2212,
+                        "server_group_id": "cluster-a",
+                        "workspace_path": None,
+                    }
+                ),
+                template.model_copy(
+                    update={
+                        "id": "cpu-prep",
+                        "port": 2213,
+                        "server_group_id": "cluster-a",
+                        "workspace_path": None,
+                    }
+                ),
+            ],
+        }
+    )
+    app = build_app("extended-resources", inventory_config=config)
+    service = app.state.service
+
+    now = utcnow()
+    tight_obs = observation(
+        "gpu-tight",
+        count=2,
+        observed_at=now,
+        host={
+            "cpu_count": 32,
+            "load_1m": 28.0,
+            "memory_total_mib": 131_072,
+            "memory_available_mib": 16_384,
+            "cpu_arch": "x86_64",
+            "shm_total_mib": 16_384,
+            "shm_available_mib": 12_000,
+            "disks": [
+                {"mount": "/", "total_mib": 50_000, "available_mib": 10_000},
+                {"mount": "/data", "total_mib": 2_000_000, "available_mib": 500_000},
+                {"mount": "/tmp", "total_mib": 32_768, "available_mib": 30_000},
+            ],
+            "gpu_driver_version": "550.54.15",
+            "gpu_interconnect": "nvlink",
+        },
+    )
+    for gpu in tight_obs.nodes[0].gpus:
+        gpu.compute_capability = "8.0"
+    service.ingest_observation(tight_obs)
+
+    roomy_obs = observation(
+        "gpu-roomy",
+        count=4,
+        observed_at=now,
+        host={
+            "cpu_count": 64,
+            "load_1m": 4.0,
+            "memory_total_mib": 524_288,
+            "memory_available_mib": 400_000,
+            "cpu_arch": "x86_64",
+            "shm_total_mib": 65_536,
+            "shm_available_mib": 64_000,
+            "disks": [
+                {"mount": "/", "total_mib": 50_000, "available_mib": 20_000},
+                {"mount": "/data", "total_mib": 2_000_000, "available_mib": 1_200_000},
+            ],
+            "gpu_driver_version": "550.54.15",
+            "gpu_interconnect": "nvlink",
+        },
+    )
+    for gpu in roomy_obs.nodes[0].gpus:
+        gpu.compute_capability = "8.0"
+    service.ingest_observation(roomy_obs)
+
+    service.ingest_observation(
+        observation(
+            "cpu-prep",
+            count=0,
+            observed_at=now,
+            gpu_probe_status="cpu_only",
+            host={
+                "cpu_count": 128,
+                "load_1m": 8.0,
+                "cpu_quota_usec": 3_200_000,
+                "cpu_period_usec": 100_000,
+                "cpu_usage_usec": 1_000_000,
+                "memory_total_mib": 1_048_576,
+                "memory_available_mib": 800_000,
+                "memory_limit_mib": 262_144,
+                "memory_current_mib": 62_144,
+                "cpu_arch": "aarch64",
+                "shm_total_mib": 32_768,
+                "shm_available_mib": 32_000,
+                "disks": [
+                    {"mount": "/", "total_mib": 100_000, "available_mib": 40_000},
+                    {"mount": "/data", "total_mib": 4_000_000, "available_mib": 3_000_000},
+                    {"mount": "/tmp", "total_mib": 16_384, "available_mib": 15_000},
+                ],
+            },
+        )
+    )
+    assert service.endpoint_reachability("cpu-prep")["resource_kind"] == "cpu_only"
+
+    rest = TestClient(app)
+
+    class Client:
+        headers = {"X-ServerPilot-Actor": "claude-code", "X-ServerPilot-Session": "ext-session"}
+
+        def snapshot(self, **params):  # type: ignore[no-untyped-def]
+            return parse_broker_response(rest.get("/api/v2/snapshot", params=params, headers=self.headers))
+
+        def get(self, path, *, params=None):  # type: ignore[no-untyped-def]
+            return parse_broker_response(rest.get(path, params=params, headers=self.headers))
+
+        def post(self, path, body=None, *, idempotency_key=None, timeout=None):  # type: ignore[no-untyped-def]
+            return parse_broker_response(rest.post(path, json=body, headers=self.headers))
+
+    monkeypatch.setattr(mcp_server, "_session_client", lambda actor: Client())
+
+    status = tools.gpu_status()
+    assert status["ok"] is True
+
+    # Multi-host direct group reports single-host maximums (not 32+64=96 sum), uniform VRAM,
+    # keepalive hint, interconnect, and workspace disk/shm headroom.
+    group = status["groups"][0]
+    assert group["server_group_id"] == "cluster-a"
+    assert group["vram_mib"] == 100_000
+    assert group["keepalive"] is True
+    assert group["interconnect"] == "nvlink"
+    assert group["arch"] == "x86_64"
+    assert group["cpu_cores"] == 64
+    assert group["cpu_available_cores"] == 60
+    assert group["memory_total_mib"] == 524_288
+    assert group["memory_available_mib"] == 400_000
+    assert group["shm_available_mib"] == 64_000
+    assert group["disk_available_mib"] == 1_200_000
+
+    # Direct CPU node exposes container scope, arch, shm, workspace disk (/data), and distinct /tmp.
+    cpu = status["cpu_nodes"][0]
+    assert cpu["server_id"] == "cpu-prep"
+    assert cpu["scope"] == "container"
+    assert cpu["arch"] == "aarch64"
+    assert cpu["shm_total_mib"] == 32_768
+    assert cpu["shm_available_mib"] == 32_000
+    assert cpu["disk_mount"] == "/data"
+    assert cpu["disk_total_mib"] == 4_000_000
+    assert cpu["disk_available_mib"] == 3_000_000
+    assert cpu["tmp_available_mib"] == 15_000
+
+    # Single-server inspection exposes card VRAM/compute_capability, driver, interconnect, load_1m, and disks.
+    gpu_detail = tools.gpu_status(server_id="gpu-tight")["nodes"][0]
+    assert gpu_detail["arch"] == "x86_64"
+    assert gpu_detail["driver_version"] == "550.54.15"
+    assert gpu_detail["interconnect"] == "nvlink"
+    assert gpu_detail["load_1m"] == 28.0
+    assert gpu_detail["shm_total_mib"] == 16_384
+    assert gpu_detail["shm_available_mib"] == 12_000
+    assert gpu_detail["workspace_disk"] == {"mount": "/data", "total_mib": 2_000_000, "available_mib": 500_000}
+    assert gpu_detail["tmp_disk"] == {"mount": "/tmp", "total_mib": 32_768, "available_mib": 30_000}
+    assert gpu_detail["cards"][0]["vram_mib"] == 100_000
+    assert gpu_detail["cards"][0]["compute_capability"] == "8.0"
+
+    # Container-scoped CPU node omits machine-wide load_1m.
+    cpu_detail = tools.gpu_status(server_id="cpu-prep")["nodes"][0]
+    assert "load_1m" not in cpu_detail
+    assert cpu_detail["cpu_scope"] == "container"
+    assert cpu_detail["workspace_disk"] == {"mount": "/data", "total_mib": 4_000_000, "available_mib": 3_000_000}
+
+    # Best-fit would normally choose 2-card gpu-tight for a 1-card job, but min_available_memory_mib
+    # routes to gpu-roomy and returns extended host/card specs on servers[].
+    applied = tools.gpu_apply(
+        task="big-ram-load",
+        gpu_count=1,
+        server_group_id="cluster-a",
+        min_available_cpu_cores=16,
+        min_available_memory_mib=200_000,
+    )
+    assert applied["ok"] is True
+    server = applied["servers"][0]
+    assert server["server_id"] == "gpu-roomy"
+    assert server["arch"] == "x86_64"
+    assert server["interconnect"] == "nvlink"
+    assert server["shm_available_mib"] == 64_000
+    assert server["disk_available_mib"] == 1_200_000
+    assert server["cards"][0]["compute_capability"] == "8.0"
+
+    # Telemetry includes shm and workspace disk headroom beside CPU/RAM.
+    telemetry = tools.gpu_status(task="big-ram-load", telemetry=True)["telemetry"]
+    assert telemetry["hosts"][0]["shm_available_mib"] == 64_000
+    assert telemetry["hosts"][0]["disk_available_mib"] == 1_200_000
+
+    # Asking for more host RAM than any GPU server has returns insufficient_host_resources.
+    refused = tools.gpu_apply(
+        task="too-much-ram",
+        gpu_count=1,
+        server_group_id="cluster-a",
+        min_available_memory_mib=500_000,
+    )
+    assert refused["ok"] is False
+    assert refused["error"]["code"] == "no_capacity"
+    assert refused["error"]["details"]["reason"] == "insufficient_host_resources"
+    assert refused["error"]["next"]["tool"] == "gpu_status"
+
+    # Stale observations fail closed on disk and shm availability too.
+    later = now + timedelta(seconds=service.collector.stale_after_seconds + 5)
+    monkeypatch.setattr("serverpilot.service.utcnow", lambda: later)
+    stale_cpu = tools.gpu_status()["cpu_nodes"][0]
+    assert stale_cpu["status"] == "stale"
+    assert stale_cpu["shm_available_mib"] is None
+    assert stale_cpu["disk_available_mib"] is None
+    stale_node = tools.gpu_status(server_id="gpu-tight")["nodes"][0]
+    assert stale_node["shm_available_mib"] is None
+    assert stale_node["workspace_disk"]["available_mib"] is None
+    assert "load_1m" not in stale_node

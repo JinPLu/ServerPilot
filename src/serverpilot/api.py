@@ -1609,7 +1609,7 @@ def create_app(
 
     @app.get("/api/v2/capacity")
     def capacity(actor: ApiActor) -> dict[str, Any]:
-        return {"groups": service.capacity_groups(actor)}
+        return service.capacity_overview(actor)
 
     async def change_cards(
         actor: ActorContext,
@@ -1722,6 +1722,10 @@ def create_app(
                 constraints["server_group_ids"] = [body.server_group_id]
             if body.server_id is not None:
                 constraints["endpoint_ids"] = [body.server_id]
+            if body.min_available_cpu_cores is not None:
+                constraints["min_available_cpu_cores"] = body.min_available_cpu_cores
+            if body.min_available_memory_mib is not None:
+                constraints["min_available_memory_mib"] = body.min_available_memory_mib
             request_data = RequestCreate(
                 project_id=body.project, task_ref=body.task, purpose=body.task,
                 duration_seconds=body.duration_seconds or UNDECLARED_DURATION_SECONDS,

@@ -490,11 +490,28 @@ def _parse_cgroup_cpu_line(raw: str) -> tuple[int, int | None, int]:
 
 
 _BYTES_PER_MIB = 1024 * 1024
+_KIB_PER_MIB = 1024
 HOST_MEMORY_CGROUP_MARKER = "mem"
+HOST_ARCH_MARKER = "arch"
+HOST_SHM_MARKER = "shm"
+HOST_DISK_MARKER = "disk"
+HOST_GPU_CAP_MARKER = "gcap"
+HOST_GPU_TOPO_MARKER = "topo"
+_ARCH_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
+_COMPUTE_CAP_PATTERN = re.compile(r"^[0-9]+\.[0-9]+$")
+_DRIVER_VERSION_PATTERN = re.compile(r"^[0-9][0-9A-Za-z._-]{0,39}$")
+_INTERCONNECT_VALUES = frozenset({"nvlink", "pcie"})
+_MAX_DISKS = 64
 
 
 def _bytes_to_mib(value: int) -> int:
     return value // _BYTES_PER_MIB
+
+
+def _kib_to_mib_pair(total_kib: int, available_kib: int) -> tuple[int, int]:
+    total_mib = max(1, total_kib // _KIB_PER_MIB)
+    available_mib = min(total_mib, max(0, available_kib // _KIB_PER_MIB))
+    return total_mib, available_mib
 
 
 def _parse_cgroup_memory_line(raw: str) -> tuple[int | None, int]:
@@ -513,8 +530,56 @@ def _parse_cgroup_memory_line(raw: str) -> tuple[int | None, int]:
     return _bytes_to_mib(limit_bytes), _bytes_to_mib(current_bytes)
 
 
+def _parse_shm_line(raw: str) -> tuple[int, int]:
+    parts = raw.split()
+    if len(parts) != 3 or parts[0] != HOST_SHM_MARKER:
+        raise CollectionError("host resource probe returned invalid shm line")
+    total_kib = _int(parts[1])
+    available_kib = _int(parts[2])
+    if total_kib is None or total_kib < 1 or available_kib is None or available_kib < 0:
+        raise CollectionError("host resource probe returned invalid shm values")
+    return _kib_to_mib_pair(total_kib, available_kib)
+
+
+def _parse_disk_line(raw: str) -> tuple[str, int, int]:
+    parts = raw.split(None, 3)
+    if len(parts) != 4 or parts[0] != HOST_DISK_MARKER:
+        raise CollectionError("host resource probe returned invalid disk line")
+    total_kib = _int(parts[1])
+    available_kib = _int(parts[2])
+    mount = parts[3].strip()
+    if (
+        total_kib is None
+        or total_kib < 1
+        or available_kib is None
+        or available_kib < 0
+        or not mount.startswith("/")
+        or len(mount) > 512
+        or any(ord(ch) < 32 for ch in mount)
+    ):
+        raise CollectionError("host resource probe returned invalid disk values")
+    total_mib, available_mib = _kib_to_mib_pair(total_kib, available_kib)
+    return mount, total_mib, available_mib
+
+
+def _parse_gpu_cap_line(raw: str) -> tuple[str, str | None, str | None]:
+    parts = raw.split()
+    if len(parts) != 4 or parts[0] != HOST_GPU_CAP_MARKER:
+        raise CollectionError("host resource probe returned invalid gpu capability line")
+    gpu_uuid, raw_cap, raw_driver = parts[1], parts[2], parts[3]
+    if not gpu_uuid or len(gpu_uuid) > 160:
+        raise CollectionError("host resource probe returned invalid gpu capability uuid")
+    compute_cap = None if raw_cap == "N/A" else raw_cap
+    if compute_cap is not None and not _COMPUTE_CAP_PATTERN.fullmatch(compute_cap):
+        raise CollectionError("host resource probe returned invalid compute capability")
+    driver = None if raw_driver == "N/A" else raw_driver
+    if driver is not None and not _DRIVER_VERSION_PATTERN.fullmatch(driver):
+        raise CollectionError("host resource probe returned invalid driver version")
+    return gpu_uuid, compute_cap, driver
+
+
 class HostResourceSnapshot(NamedTuple):
-    """CPU, host memory, and optional cgroup fields from one resource probe."""
+    """CPU, host memory, optional cgroup, storage, and static capability fields."""
 
     cpu_count: int
     load_1m: float
@@ -527,10 +592,17 @@ class HostResourceSnapshot(NamedTuple):
     cpu_period_usec: int | None
     memory_limit_mib: int | None
     memory_current_mib: int | None
+    cpu_arch: str | None = None
+    shm_total_mib: int | None = None
+    shm_available_mib: int | None = None
+    disks: tuple[tuple[str, int, int], ...] = ()
+    gpu_driver_version: str | None = None
+    gpu_interconnect: str | None = None
+    gpu_compute_caps: tuple[tuple[str, str], ...] = ()
 
 
 def parse_host_resource_snapshot(raw: str) -> HostResourceSnapshot:
-    """Parse CPU capacity/load, ticks, optional cgroup lines, and Linux MemAvailable."""
+    """Parse CPU capacity/load, ticks, optional cgroup/disk/shm/capability lines, and MemAvailable."""
 
     lines = [line.strip() for line in raw.splitlines() if line.strip()]
     if len(lines) < 3:
@@ -545,15 +617,63 @@ def parse_host_resource_snapshot(raw: str) -> HostResourceSnapshot:
     cpu_period_usec: int | None = None
     memory_limit_mib: int | None = None
     memory_current_mib: int | None = None
+    cpu_arch: str | None = None
+    shm_total_mib: int | None = None
+    shm_available_mib: int | None = None
+    disks: list[tuple[str, int, int]] = []
+    seen_disk_mounts: set[str] = set()
+    gpu_driver_version: str | None = None
+    gpu_interconnect: str | None = None
+    gpu_compute_caps: dict[str, str] = {}
     seen_ticks = False
     seen_cpu_cgroup = False
     seen_memory_cgroup = False
+    seen_arch = False
+    seen_shm = False
+    seen_topo = False
     for line in lines[3:]:
         if line.startswith(f"{HOST_MEMORY_CGROUP_MARKER} "):
             if seen_memory_cgroup:
                 raise CollectionError("host resource probe returned duplicate cgroup memory line")
             memory_limit_mib, memory_current_mib = _parse_cgroup_memory_line(line)
             seen_memory_cgroup = True
+            continue
+        if line.startswith(f"{HOST_ARCH_MARKER} "):
+            if seen_arch:
+                raise CollectionError("host resource probe returned duplicate arch line")
+            parts = line.split()
+            if len(parts) != 2 or not _ARCH_PATTERN.fullmatch(parts[1]):
+                raise CollectionError("host resource probe returned invalid arch line")
+            cpu_arch = parts[1]
+            seen_arch = True
+            continue
+        if line.startswith(f"{HOST_SHM_MARKER} "):
+            if seen_shm:
+                raise CollectionError("host resource probe returned duplicate shm line")
+            shm_total_mib, shm_available_mib = _parse_shm_line(line)
+            seen_shm = True
+            continue
+        if line.startswith(f"{HOST_DISK_MARKER} "):
+            mount, total_mib, available_mib = _parse_disk_line(line)
+            if mount not in seen_disk_mounts and len(disks) < _MAX_DISKS:
+                seen_disk_mounts.add(mount)
+                disks.append((mount, total_mib, available_mib))
+            continue
+        if line.startswith(f"{HOST_GPU_CAP_MARKER} "):
+            gpu_uuid, compute_cap, driver = _parse_gpu_cap_line(line)
+            if compute_cap is not None:
+                gpu_compute_caps[gpu_uuid] = compute_cap
+            if driver is not None and gpu_driver_version is None:
+                gpu_driver_version = driver
+            continue
+        if line.startswith(f"{HOST_GPU_TOPO_MARKER} "):
+            if seen_topo:
+                raise CollectionError("host resource probe returned duplicate topo line")
+            parts = line.split()
+            if len(parts) != 2 or parts[1] not in _INTERCONNECT_VALUES:
+                raise CollectionError("host resource probe returned invalid topo line")
+            gpu_interconnect = parts[1]
+            seen_topo = True
             continue
         tokens = line.split()
         if len(tokens) == 2:
@@ -607,6 +727,13 @@ def parse_host_resource_snapshot(raw: str) -> HostResourceSnapshot:
         cpu_period_usec=cpu_period_usec,
         memory_limit_mib=memory_limit_mib,
         memory_current_mib=memory_current_mib,
+        cpu_arch=cpu_arch,
+        shm_total_mib=shm_total_mib,
+        shm_available_mib=shm_available_mib,
+        disks=tuple(disks),
+        gpu_driver_version=gpu_driver_version,
+        gpu_interconnect=gpu_interconnect,
+        gpu_compute_caps=tuple(sorted(gpu_compute_caps.items())),
     )
 
 
@@ -703,6 +830,14 @@ def parse_raw_node_probe(raw: str, *, node_id: str, observed_at: datetime) -> No
     apps = parse_process_csv(process_raw) if gpu_probe_available else []
     _hostname, boot_id = parse_identity(identity_raw)
     host_snapshot = parse_host_resource_snapshot(host_raw)
+    if gpus and host_snapshot.gpu_compute_caps:
+        caps_by_uuid = dict(host_snapshot.gpu_compute_caps)
+        gpus = [
+            gpu.model_copy(update={"compute_capability": caps_by_uuid[gpu.gpu_uuid]})
+            if gpu.gpu_uuid in caps_by_uuid
+            else gpu
+            for gpu in gpus
+        ]
     details = parse_ps_output(process_details_raw)
     processes = []
     for app in apps:
@@ -735,6 +870,15 @@ def parse_raw_node_probe(raw: str, *, node_id: str, observed_at: datetime) -> No
             "memory_available_mib": host_snapshot.memory_available_mib,
             "memory_limit_mib": host_snapshot.memory_limit_mib,
             "memory_current_mib": host_snapshot.memory_current_mib,
+            "cpu_arch": host_snapshot.cpu_arch,
+            "shm_total_mib": host_snapshot.shm_total_mib,
+            "shm_available_mib": host_snapshot.shm_available_mib,
+            "disks": [
+                {"mount": mount, "total_mib": total_mib, "available_mib": available_mib}
+                for mount, total_mib, available_mib in host_snapshot.disks
+            ],
+            "gpu_driver_version": host_snapshot.gpu_driver_version,
+            "gpu_interconnect": host_snapshot.gpu_interconnect,
         },
         gpus=gpus,
         processes=processes,

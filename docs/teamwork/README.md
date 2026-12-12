@@ -8,6 +8,7 @@
 
 ## Project current state
 
+- **6.1.4（12 月 12 日）**：补齐直连 CPU 节点可见性与 Agent 调度所需的宿主/硬件计算资源——固定只读探针追加非致命可选行 `arch`、`shm`、`disk`（2 秒超时自动回退本地 `-l`，零端点参数插值）、`gcap`（`compute_cap`/驱动版本）与多卡 `topo`（`nvlink`/`pcie`），新增迁移 `20261212_0050`；`/api/v2/capacity` 与 `gpu_status()` 新增 `cpu_nodes`（严格排除集群登录节点，按 `workspace_path` 匹配工作盘，过期 fail closed），多机分组按单机最大容量口径汇报 CPU/内存/磁盘/`/dev/shm` 并透出 `vram_mib`/`interconnect`/`keepalive` 与委托集群每卡配比；`gpu_apply` 支持 `min_available_cpu_cores` / `min_available_memory_mib` 过滤；桌面端注册纯 CPU 节点明确区分提示；契约预算 4800 → 5050（现 4968 字符）并同步三份生成物。
 - **6.1.3（12 月 11 日）**：基于多轮科研实验队列复现的「一直往队尾叠、不更新/不取消旧作业」问题完成 5 项修复——`gpu_queue` 新增 `replace=True` 原地更新 `queued` 作业（保留队位与下游 `after` 链、不静默杀运行中作业）、跨调用同命令去重（`duplicate_command`）、`gpu_status()` / `gpu_status(task)` 透出命令摘要与完整命令、`gpu_queue` 返回 `existing_queued` 旧队提醒、`gpu_release` 接受 `outcome="cancelled"`，并更新 `agent_contract.py`（预算 4500 → 4800）及生成物。
 - **6.1.2（12 月 7 日）**：修复占卡节点被队列预留时误报 `keepalive` 并允许未固定节点排队作业无延迟让路；桌面端展示占卡释放冷却期并支持手动跳过冷却立即占卡；及时清理已删除节点上残留的运行中/停止中排队作业。
 - **6.1.1（12 月 4 日）**：基于 27 作业队列实盘反馈完成 5 项修正——排队弹性卡数暴露 `max_gpus` 与区间展示且未知开始时间不伪绑服务器、未声明时长作业甘特图改画短渐隐虚线尾、任务页顶部补齐「今日已完成」跳转与已结束耗时、新增 `$SERVERPILOT_PROGRESS_FILE` 抗日志噪声进度上报（迁移 `20261204_0049`）、侧栏服务器组改为 `空闲/总数` + 状态点。

@@ -222,11 +222,15 @@ def test_delegated_group_snapshot_uses_scheduler_block_not_cluster_sum(
     assert group["limits"]["memory_mib_per_gpu"] == 16384
     assert group["limits"]["apply_max_seconds"] == 40
     assert group["limits"]["queues"] is False
+    overview = service.capacity_overview(admin)
+    assert overview["cpu_nodes"] == []
     cap_group = next(
-        item for item in service.capacity_groups(admin) if item["server_group_id"] == "hanhai22"
+        item for item in overview["groups"] if item["server_group_id"] == "hanhai22"
     )
     assert cap_group["free"] == 27
     assert cap_group["largest_block"] == 3
+    assert cap_group["cpu_cores_per_gpu"] == 8
+    assert cap_group["memory_mib_per_gpu"] == 16384
 
     later = utcnow() + timedelta(seconds=service.collector.stale_after_seconds + 1)
     monkeypatch.setattr("serverpilot.service.utcnow", lambda: later)

@@ -654,3 +654,60 @@ def test_inventory_allows_no_projects_or_endpoint_project_scope() -> None:
     )
     assert inventory.projects == []
     assert inventory.endpoints[0].project_ids == []
+
+
+def test_host_resource_probe_parses_arch_shm_disks_and_gpu_metadata() -> None:
+    raw = (
+        "__SERVERPILOT_GPU__\n"
+        "0, GPU-0, NVIDIA H100 80GB HBM3, 81559, 0, 81559, 0, 0, 32, 70.0, P0, 00000000:01:00.0\n"
+        "1, GPU-1, NVIDIA H100 80GB HBM3, 81559, 0, 81559, 0, 0, 33, 72.0, P0, 00000000:02:00.0\n"
+        "__SERVERPILOT_PROCESSES__\n"
+        "__SERVERPILOT_PROCESS_DETAILS__\n"
+        "__SERVERPILOT_IDENTITY__\n"
+        "gpu-node-01\nboot-h100\n"
+        "__SERVERPILOT_HOST_RESOURCES__\n"
+        "128\n1048576 900000\n3.5\n10000 8000\n"
+        "arch x86_64\n"
+        "shm 67108864 66060288\n"
+        "disk 104857600 52428800 /\n"
+        "disk 2147483648 1610612736 /mnt/shared data\n"
+        "disk 10485760 8388608 /tmp\n"
+        "gcap GPU-0 9.0 550.54.15\n"
+        "gcap GPU-1 9.0 550.54.15\n"
+        "topo nvlink\n"
+    )
+    node = parse_raw_node_probe(raw, node_id="self", observed_at=datetime(2026, 12, 12, tzinfo=UTC))
+    assert node.host.cpu_arch == "x86_64"
+    assert node.host.shm_total_mib == 65_536
+    assert node.host.shm_available_mib == 64_512
+    assert [(d.mount, d.total_mib, d.available_mib) for d in node.host.disks] == [
+        ("/", 102_400, 51_200),
+        ("/mnt/shared data", 2_097_152, 1_572_864),
+        ("/tmp", 10_240, 8_192),
+    ]
+    assert node.host.gpu_driver_version == "550.54.15"
+    assert node.host.gpu_interconnect == "nvlink"
+    assert [gpu.compute_capability for gpu in node.gpus] == ["9.0", "9.0"]
+
+    # Older drivers without compute_cap still supply driver_version via N/A placeholder.
+    fallback = parse_host_resource_snapshot(
+        "32\n65536 32768\n1.0\n1000 500\ngcap GPU-0 N/A 470.182.03\ntopo pcie\n"
+    )
+    assert fallback.gpu_compute_caps == ()
+    assert fallback.gpu_driver_version == "470.182.03"
+    assert fallback.gpu_interconnect == "pcie"
+
+
+@pytest.mark.parametrize(
+    "bad_line",
+    [
+        "arch x86_64 extra",
+        "shm 0 0",
+        "disk 1024 512 relative/path",
+        "gcap GPU-0 invalid 550.54",
+        "topo infiniband",
+    ],
+)
+def test_host_resource_probe_rejects_malformed_extended_lines(bad_line: str) -> None:
+    with pytest.raises(CollectionError):
+        parse_host_resource_snapshot(f"16\n32768 16384\n1.0\n100 50\n{bad_line}\n")

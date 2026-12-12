@@ -174,8 +174,9 @@ def test_tool_parameter_names_match_the_contract() -> None:
     assert set(listed) == {"gpu_status", "gpu_apply", "gpu_queue", "gpu_release"}
     assert set(listed["gpu_status"].inputSchema["properties"]) == {"task", "server_id", "telemetry", "project"}
     assert set(listed["gpu_apply"].inputSchema["properties"]) == {
-        "task", "gpu_count", "server_group_id", "server_id", "duration_seconds", "change",
-        "take_over", "project",
+        "task", "gpu_count", "server_group_id", "server_id", "duration_seconds",
+        "min_available_cpu_cores", "min_available_memory_mib",
+        "change", "take_over", "project",
     }
     assert set(listed["gpu_release"].inputSchema["properties"]) == {"task", "lease_id", "gpu_ids", "outcome", "project"}
     assert set(listed["gpu_queue"].inputSchema["properties"]) == {"jobs", "replace", "project"}

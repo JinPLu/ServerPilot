@@ -1,9 +1,20 @@
 # ServerPilot 当前实现与验证状态
 
-更新时间：2026-12-11（Asia/Taipei）
+更新时间：2026-12-12（Asia/Taipei）
 
-当前包装版本为 `6.1.3`。下方最新条目是当前交付状态，
+当前包装版本为 `6.1.4`。下方最新条目是当前交付状态，
 更早日期的验证条目保留为实施证据，不能替代本轮现场结论。
+
+## 直连 CPU 节点可见性、宿主/硬件调度资源与按 CPU/内存余量选机（2026-12-12，6.1.4）
+
+起因：此前 `/api/v2/capacity`（`capacity_groups`）会过滤掉无 GPU 的直连 CPU 节点，Agent 无法发现可直连 CPU 节点及其连接与资源余量；同时 `gpu_status()` / `gpu_status(server_id)` / `gpu_apply` 缺少主机 CPU/内存总量与容器配额边界、`/dev/shm`、工作目录与 `/tmp` 磁盘余量、CPU 架构、GPU `compute_capability`/驱动版本及多卡互联形态，也不支持在 `gpu_apply` 上按宿主 CPU/内存余量过滤。
+
+改动：
+- 探针与持久化（`observation_probe.py`、`bundled_plugins/slurm-immediate`、`collector.py`、`schemas.py`、`models.py`、迁移 `20261212_0050_host_compute_resources.py`）：保持 12 列 `GPU_QUERY` 与 5 个段标记不变，在 `HOST_RESOURCES_SECTION` 以非致命可选行追加 `arch`（`uname -m`）、`shm`（`/dev/shm`）、`disk`（`timeout 2 df -P -k` 优先含远程工作盘、超时回退本地 `-l`，并补检 `tmpfs` `/tmp`，零端点参数插值）以及有卡时的 `gcap`（`compute_cap` + `driver_version`，老驱动自动降级）与多卡 `topo`（仅解析 `^GPU[0-9]` 矩阵输出 `nvlink`/`pcie`）；新增 `endpoint_telemetry_current` 六列并回填既有 `gpu_devices.compute_capability`。
+- 控制面与 REST（`service.py`、`api.py`）：`GET /api/v2/capacity` 改由 `capacity_overview` 返回 `groups` 与 `cpu_nodes`（列出所有可直连纯 CPU 节点并严格排除插件集群登录节点，按 `workspace_path` 最长前缀匹配工作盘，过期时全部可用量 fail closed）；多机直连分组改按单机最大口径汇总 CPU/内存/磁盘/`/dev/shm`（与 `largest_block` 对齐）并补出单卡 `vram_mib`、`interconnect`、`arch`、`keepalive` 标记与委托集群 `cpu_cores_per_gpu` / `memory_mib_per_gpu`；`POST /api/v2/leases` 透传 `min_available_cpu_cores` / `min_available_memory_mib` 到 `_eligible_gpus()`，拒绝原因区分 `insufficient_host_resources`；`endpoint_reachability` 补充 `resource_kind`。
+- MCP、契约与桌面端（`mcp_server.py`、`agent_contract.py` 及三份生成物、`BrokerStore.swift`、`docs/OBSERVATION_zh.md`）：`gpu_status()` / `gpu_status(server_id)` / `gpu_apply` / `gpu_status(task, telemetry=True)` 全面透出上述宿主与硬件规格（保留仅对直连 CPU 节点在 `gpu_status` 中返回 `ssh` 的边界）；`gpu_apply` 暴露 `min_available_cpu_cores` / `min_available_memory_mib`；契约预算 4800 → 5050（现 4968 字符）并同步重生成规则与 Swift 词表；桌面端添加服务器若识别为 `cpu_only` 明确提示已识别为纯 CPU 节点。
+
+验证：探针 `sh`/`bash`/`zsh -n` 语法检查、全量 Python 测试、Ruff、`serverpilot mcp policy --check`、`scripts/release_metadata.py` 校验、Swift `ServerPilotCore` 100 项测试、本机 `desktop/update-macos-app.sh` / `desktop/verify-macos-app.sh` 与 `mcp policy --install` 闭环验证均通过。
 
 ## 防止队列重复堆积：原地更新、同命令去重、命令可见与取消参数修补（2026-12-11，6.1.3）
 

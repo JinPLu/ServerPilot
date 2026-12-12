@@ -59,7 +59,13 @@ def test_nodes_with_same_gpu_index_and_pid_are_isolated(service, admin):
     assert nodes["n2"]["usage"]["memory_used_pct"] is None
     # Only a person reads the last reading, greyed; agents get the empty one.
     assert nodes["n2"]["last_usage"]["memory_used_pct"] is not None
-    assert "last_usage" not in _node_view(nodes["n2"])
+    stale_view = _node_view(nodes["n2"])
+    assert "last_usage" not in stale_view
+    assert stale_view["cpu_cores"] == 64
+    assert stale_view["cpu_available_cores"] is None
+    assert stale_view["memory_total_mib"] == 262_144
+    assert stale_view["memory_used_mib"] is None
+    assert stale_view["memory_available_mib"] is None
 
 
 def test_shared_summary_and_cpu_reset(service, admin):

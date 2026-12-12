@@ -1901,6 +1901,16 @@ private final class StateRouteURLProtocol: URLProtocol, @unchecked Sendable {
         #expect(outcome.message.contains("观测方式"))
     }
 
+    @Test func testConnectedCPUOnlyHostReportsCPUNode() {
+        let outcome = BrokerStore.registrationOutcome(
+            id: "cpu-node-1",
+            payload: ["observation": ["observed": true, "gpu_count": 0, "resource_kind": "cpu_only"]]
+        )
+
+        #expect(outcome.reachable)
+        #expect(outcome.message.contains("纯 CPU 节点"))
+    }
+
     @Test func testRegistrationOutlastsTheCollectionItWaitsFor() {
         // Registration observes the host before answering; a plain mutation is
         // a local write. The app used to give every mutation ten seconds, so

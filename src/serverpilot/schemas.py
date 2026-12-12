@@ -385,6 +385,7 @@ class TelemetryInput(StrictModel):
     temperature_c: int | None = Field(default=None, ge=-100, le=300)
     power_watts: float | None = Field(default=None, ge=0)
     pstate: str | None = Field(default=None, max_length=32)
+    compute_capability: str | None = Field(default=None, max_length=40)
     health: str = Field(default="OK", min_length=1, max_length=32)
 
 
@@ -404,6 +405,22 @@ class ProcessInput(StrictModel):
         return value
 
 
+class DiskTelemetryInput(StrictModel):
+    """Observed filesystem capacity for one mount point."""
+
+    mount: str = Field(min_length=1, max_length=512)
+    total_mib: int = Field(ge=1)
+    available_mib: int = Field(ge=0)
+
+    @model_validator(mode="after")
+    def valid_mount_and_bounds(self) -> DiskTelemetryInput:
+        if not self.mount.startswith("/"):
+            raise ValueError("disk mount must be an absolute path")
+        if self.available_mib > self.total_mib:
+            raise ValueError("disk available_mib must not exceed total_mib")
+        return self
+
+
 class HostTelemetryInput(StrictModel):
     """Host-wide telemetry captured with the GPU sample for one endpoint."""
 
@@ -418,11 +435,23 @@ class HostTelemetryInput(StrictModel):
     memory_available_mib: int = Field(ge=0)
     memory_limit_mib: int | None = Field(default=None, ge=1)
     memory_current_mib: int | None = Field(default=None, ge=0)
+    cpu_arch: str | None = Field(default=None, max_length=32)
+    shm_total_mib: int | None = Field(default=None, ge=1)
+    shm_available_mib: int | None = Field(default=None, ge=0)
+    disks: list[DiskTelemetryInput] = Field(default_factory=list, max_length=64)
+    gpu_driver_version: str | None = Field(default=None, max_length=40)
+    gpu_interconnect: Literal["nvlink", "pcie"] | None = None
 
     @model_validator(mode="after")
     def available_memory_is_bounded(self) -> HostTelemetryInput:
         if self.memory_available_mib > self.memory_total_mib:
             raise ValueError("memory_available_mib must not exceed memory_total_mib")
+        if (
+            self.shm_total_mib is not None
+            and self.shm_available_mib is not None
+            and self.shm_available_mib > self.shm_total_mib
+        ):
+            raise ValueError("shm_available_mib must not exceed shm_total_mib")
         if (
             self.cpu_total_ticks is not None
             and self.cpu_idle_ticks is not None
@@ -527,6 +556,8 @@ class ApplyBody(StrictModel):
     gpu_count: int = Field(default=1, ge=1, le=1024)
     server_group_id: str | None = None
     server_id: str | None = None
+    min_available_cpu_cores: float | None = Field(default=None, ge=0, le=4096)
+    min_available_memory_mib: int | None = Field(default=None, ge=0, le=16 * 1024 * 1024)
     #: Saying the count is meant to differ, so a retry with a typo cannot grow a lease.
     change: bool = False
     #: Saying this session is taking the task from one that is gone.
