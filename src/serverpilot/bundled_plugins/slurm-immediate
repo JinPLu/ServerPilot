@@ -512,7 +512,7 @@ def entry(job_id):
             "workspace_path": CONFIG["workspace_path"] or str(Path.home()),
             "argv": ["srun", "--jobid=" + job_id, "--overlap", "--pty", "bash"],
             "exec_prefix": ["srun", "--jobid=" + job_id, "--overlap"],
-            "instructions": "先连接登录入口，再用上述命令进入已有分配；在该环境中使用 CUDA 设备编号。",
+            "instructions": "Connect to the login entry first, then enter the existing allocation with the command above; use CUDA device indices inside it.",
             "verified": CONFIG["entry_verified"]}
 
 
@@ -690,7 +690,7 @@ def cmd_observe():
     print(json.dumps({"nodes": samples, "allocations": allocations,
                       "scheduler": {**capacity, "observed_at": timestamp(), "gpu_name": GPU_NAME, "vram_mib": VRAM_MIB,
                                     "max_gpus_per_lease": GPUS_PER_NODE, "cpu_cores_per_gpu": CPUS_PER_GPU,
-                                    "memory_mib_per_gpu": MEM_GIB_PER_GPU * 1024, "note": "按需申请，不排队"}},
+                                    "memory_mib_per_gpu": MEM_GIB_PER_GPU * 1024, "note": "allocated on demand; requests never queue"}},
                      separators=(",", ":")))
 
 

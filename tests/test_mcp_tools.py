@@ -474,7 +474,7 @@ def test_no_capacity_after_an_unsent_retry_is_still_an_answer(scripted) -> None:
     assert client.posts == ["/api/v2/leases", "/api/v2/leases"]
 
 
-def test_no_capacity_reserved_for_queue_guides_duration_backfill(scripted) -> None:  # type: ignore[no-untyped-def]
+def test_no_capacity_reserved_for_queue_says_to_wait_or_queue(scripted) -> None:  # type: ignore[no-untyped-def]
     scripted(
         BrokerClientError(
             "broker HTTP 409: no_capacity: reserved",
@@ -485,7 +485,8 @@ def test_no_capacity_reserved_for_queue_guides_duration_backfill(scripted) -> No
     )
     reply = tools.gpu_apply(task="t")
     assert reply["ok"] is False
-    assert "duration_seconds" in reply["error"]["next"]["args"]
+    assert "duration_seconds" not in reply["error"]["next"]["args"]
+    assert "queue this run" in reply["error"]["next"]["args"]
 
 
 def test_a_read_timeout_is_not_replayed(scripted) -> None:  # type: ignore[no-untyped-def]

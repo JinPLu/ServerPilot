@@ -426,18 +426,18 @@ def _print_doctor_report(payload: Any) -> None:
     collectors = versions.get("collectors") if isinstance(versions.get("collectors"), list) else []
     rows: list[tuple[str, str, str]] = [
         (
-            "控制面 daemon",
+            "control-plane daemon",
             _doctor_version_text(control_plane),
             _doctor_compare_status(control_plane, cli_version, present=True),
         ),
-        ("本机 CLI", _doctor_version_text(cli_version), "当前安装"),
+        ("local CLI", _doctor_version_text(cli_version), "installed"),
         (
-            "MCP 入口",
+            "MCP entry",
             _doctor_version_text(mcp.get("version") if mcp.get("available") else None),
             (
                 _doctor_compare_status(mcp.get("version"), cli_version, present=bool(mcp.get("available")))
                 if mcp.get("available")
-                else "未找到"
+                else "not found"
             ),
         ),
     ]
@@ -450,24 +450,24 @@ def _print_doctor_report(payload: Any) -> None:
         if applies:
             status = _doctor_compare_status(reported, cli_version, present=bool(item.get("reported")))
         else:
-            status = "不适用（内置探针）"
+            status = "n/a (built-in probe)"
         rows.append((f"collector {endpoint_id}", _doctor_version_text(reported), status))
-    typer.echo("组件版本")
+    typer.echo("Component versions")
     component_width = max(8, *(len(row[0]) for row in rows))
     version_width = max(4, *(len(row[1]) for row in rows))
     typer.echo(
-        f"{'组件'.ljust(component_width)}  {'版本'.ljust(version_width)}  状态"
+        f"{'Component'.ljust(component_width)}  {'Version'.ljust(version_width)}  Status"
     )
     typer.echo(
-        f"{'-' * component_width}  {'-' * version_width}  ----"
+        f"{'-' * component_width}  {'-' * version_width}  ------"
     )
     for component, version, status in rows:
         typer.echo(f"{component.ljust(component_width)}  {version.ljust(version_width)}  {status}")
     failures = data.get("plugin_discovery_failures")
     typer.echo("")
-    typer.echo("插件发现失败")
+    typer.echo("Plugin discovery failures")
     if not failures:
-        typer.echo("无")
+        typer.echo("none")
     else:
         for failure in failures:
             if not isinstance(failure, dict):
@@ -478,11 +478,11 @@ def _print_doctor_report(payload: Any) -> None:
             typer.echo(f"- {label} ({source}): {error}")
     next_steps = list(data.get("next_steps") or [])
     if control_plane and control_plane != cli_version:
-        next_steps.insert(0, "本机 CLI 与控制面版本不一致，请重启控制面后再运行 doctor")
+        next_steps.insert(0, "the local CLI and the control plane differ in version; restart the control plane, then run doctor again")
     typer.echo("")
-    typer.echo("下一步")
+    typer.echo("Next steps")
     if not next_steps:
-        typer.echo("- 各组件版本一致，无需操作")
+        typer.echo("- all component versions match; nothing to do")
         return
     for step in next_steps:
         typer.echo(f"- {step}")
@@ -490,16 +490,16 @@ def _print_doctor_report(payload: Any) -> None:
 
 def _doctor_version_text(value: Any) -> str:
     if value is None or value == "":
-        return "未报告"
+        return "not reported"
     return str(value)
 
 
 def _doctor_compare_status(actual: Any, expected: Any, *, present: bool) -> str:
     if not present or actual is None or actual == "":
-        return "未报告"
+        return "not reported"
     if actual == expected:
-        return "一致"
-    return "不一致"
+        return "match"
+    return "mismatch"
 
 
 @collect_app.command("once")

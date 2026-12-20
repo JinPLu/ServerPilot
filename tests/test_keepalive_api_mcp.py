@@ -1126,7 +1126,7 @@ def test_incompatible_helper_on_stop_is_not_collapsed_to_partial_stop(
     ]
 
 
-def test_keepalive_api_reports_known_cuda_worker_failure_in_chinese_without_remote_stderr(
+def test_keepalive_api_reports_known_cuda_worker_failure_without_remote_stderr(
     build_app, inventory: InventoryConfig
 ) -> None:
     class CudaStartFailingAdapter(FakeKeepaliveAdapter):
@@ -1157,8 +1157,8 @@ def test_keepalive_api_reports_known_cuda_worker_failure_in_chinese_without_remo
     assert response.json()["error"] == {
         "code": "keepalive_cuda_target_unavailable",
         "message": (
-            "远端占卡程序已启动，但 PyTorch/CUDA 没有识别出唯一目标 GPU；"
-            "请检查这台服务器的 CUDA 运行环境。"
+            "the keepalive worker started, but PyTorch/CUDA did not find exactly one target GPU; "
+            "check this server's CUDA runtime"
         ),
         "details": {
             "failed_gpu_ids": [
@@ -1211,14 +1211,14 @@ def test_keepalive_adapter_failure_preserves_known_cuda_category(
     )
 
 
-def test_keepalive_unknown_uuid_has_specific_public_chinese_message() -> None:
+def test_keepalive_unknown_uuid_has_specific_public_message() -> None:
     failure = BrokerError(
         "keepalive_cuda_uuid_not_found",
         "remote detail is not public",
         status_code=503,
     )
 
-    assert _public_error_message(failure) == "远端当前 PCI GPU 清单中找不到目标 GPU UUID。"
+    assert _public_error_message(failure) == "the target GPU UUID is not in the server's current PCI GPU list"
 
 
 def test_keepalive_helper_incompatibility_has_specific_public_message() -> None:
@@ -1228,9 +1228,7 @@ def test_keepalive_helper_incompatibility_has_specific_public_message() -> None:
         status_code=503,
     )
 
-    assert _public_error_message(failure) == (
-        "远端占卡 helper 版本或能力不匹配；请先完成该服务器的 helper 升级。"
-    )
+    assert _public_error_message(failure) == "the server's keepalive helper is out of date; upgrade it first"
 
 
 @pytest.mark.parametrize(
@@ -1245,7 +1243,7 @@ def test_keepalive_public_protocol_rejects_unknown_values(field: str, value: str
     }
     keepalive[field] = value
 
-    with pytest.raises(BrokerError, match="无法识别") as failure:
+    with pytest.raises(BrokerError, match="unknown keepalive") as failure:
         _public_keepalive_result("endpoint-a", keepalive)
 
     assert failure.value.code == "invalid_keepalive_protocol"
@@ -1410,7 +1408,7 @@ def test_partial_batch_start_cleans_all_eight_gpus_with_no_keepalive_lease(
         actor, "endpoint-a", "idle_keepalive", idempotency_key="partial-batch-policy"
     )
 
-    with pytest.raises(BrokerError, match="空闲占卡未能启动"):
+    with pytest.raises(BrokerError, match="keepalive did not start"):
         asyncio.run(
             app.state.reconcile_endpoint_keepalive(
                 actor,
@@ -2388,7 +2386,7 @@ def test_a_target_out_of_range_is_refused(
     assert adapter.calls == []
 
 
-def test_keepalive_reclaim_reports_reserved_for_queue_and_allows_timed_backfill(
+def test_keepalive_reclaim_reports_reserved_for_queue_even_for_a_timed_claim(
     build_app, inventory: InventoryConfig
 ) -> None:
     adapter = FakeKeepaliveAdapter()
@@ -2444,10 +2442,10 @@ def test_keepalive_reclaim_reports_reserved_for_queue_and_allows_timed_backfill(
     assert error["details"]["reason"] == "reserved_for_queue"
     assert error["details"]["excluded"].get("reserved_for_queue") == 1
     assert "keepalive" not in error["details"]["excluded"]
-    assert "duration_seconds" in error["message"]
+    assert "queued jobs" in error["message"]
 
-    # A short timed claim that finishes before the queued job starts reclaims
-    # the keepalive card automatically and succeeds.
+    # A server's queue starts its jobs by itself, even while this Mac is away,
+    # so a claim that says it ends in time gets no card the queue waits for.
     short = client.post(
         "/api/v2/leases",
         json={
@@ -2458,7 +2456,8 @@ def test_keepalive_reclaim_reports_reserved_for_queue_and_allows_timed_backfill(
         },
         headers=_headers("short-backfill"),
     )
-    assert short.status_code == 200, short.text
+    assert short.status_code == 409, short.text
+    assert short.json()["error"]["details"]["reason"] == "reserved_for_queue"
     assert service.snapshot(service.local_actor("agent-a"))["data"]["gpus"]
 
 

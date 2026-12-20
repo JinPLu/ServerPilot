@@ -24,7 +24,7 @@ ENGLISH_CHANGELOG = ROOT / "CHANGELOG.en.md"
 VERSION_LITERAL = re.compile(r'^__version__ = "([^"]+)"$', re.MULTILINE)
 SEALED_VERSION = re.compile(r"^(\d+\.\d+\.\d+)\b")
 UNRELEASED = "Unreleased"
-UNPUBLISHED_SEAL = "版本已封条目但未发布"
+UNPUBLISHED_SEAL = "version sealed but not published"
 
 
 def read_package_version(source: str) -> str:
@@ -109,10 +109,10 @@ def unpublished_seal_message(
     if tag in remote_tags:
         return None
     return (
-        f"{UNPUBLISHED_SEAL}。CHANGELOG.md 顶部标题已是正式版本 {version}，"
-        f"且与 __version__ 一致，但远程不存在 tag {tag}。"
-        f"下一步：git tag {tag} && git push origin {tag}；"
-        "推送 tag 后 release.yml 会创建 GitHub Release。"
+        f"{UNPUBLISHED_SEAL}: CHANGELOG.md already heads with release {version}, "
+        f"matching __version__, but the remote has no tag {tag}. "
+        f"Next: git tag {tag} && git push origin {tag}; "
+        "release.yml creates the GitHub Release once the tag is pushed."
     )
 
 

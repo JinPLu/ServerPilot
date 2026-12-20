@@ -1,23 +1,28 @@
-"""The job queue end to end: submit, start on free cards, watch, return the cards.
+"""The job queue end to end: submit, hand to a server's own queue, replay what it did.
 
-The server is a fake that answers the dispatcher's three fixed commands the way
-a Linux host would; nothing here reaches SSH or a GPU.
+Each fake server runs the real ``queue_runner`` in this process, on a temporary
+directory, behind the same commands the daemon sends over SSH; nothing here
+reaches SSH or a GPU. ``tick`` is one step of the loop a server runs by itself,
+which is how a test shows the queue going on while this Mac is away.
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
-import re
-from datetime import timedelta
+import json
+import shlex
+import time
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from serverpilot import job_runner
+from serverpilot import job_runner, queue_runner
 from serverpilot.adapters import RawSSHResult
-from serverpilot.models import Lease, LeaseResource
+from serverpilot.models import Job, Lease, LeaseResource, ServerQueue
 from serverpilot.timeutil import utcnow
 from tests.helpers import observation
 
@@ -25,78 +30,128 @@ HEADERS = {"X-ServerPilot-Actor": "claude-code"}
 HOUR = 3600
 
 
-class FakeServer:
-    """A Linux host as the three job commands see it."""
+class FakeHost(queue_runner.Host):
+    """One Linux server as its queue sees it, with processes that only pretend to run."""
 
-    def __init__(self) -> None:
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.clock: float | None = None
         self.boot = "boot-1"
-        self.jobs: dict[str, dict] = {}
+        self.alive: dict[int, int] = {}
+        self.spawned: list[dict] = []
         self.signals: list[tuple[int, str]] = []
         self.refuse_launch = False
+        self.installed = False
         self._pid = 1000
 
-    def started(self, task_fragment: str = "") -> list[dict]:
-        return [job for job in self.jobs.values() if task_fragment in job["command"]]
+    def now(self) -> float:
+        return time.time() if self.clock is None else self.clock
 
-    def exit(self, command_fragment: str, code: int) -> None:
-        for job in self.jobs.values():
-            if command_fragment in job["command"]:
-                job["exit"] = code
+    def home(self) -> str:
+        return str(self.root / "home")
+
+    def boot_id(self) -> str:
+        return self.boot
+
+    def start_ticks(self, pid):  # type: ignore[no-untyped-def]
+        return self.alive.get(int(pid))
+
+    def spawn(self, argv, cwd, env, log_path):  # type: ignore[no-untyped-def]
+        if self.refuse_launch:
+            raise OSError("cd: /missing: No such file or directory")
+        self._pid += 1
+        self.alive[self._pid] = 5000
+        run_dir = Path(argv[-1])
+        self.spawned.append({
+            "pid": self._pid, "run_dir": run_dir, "command": (run_dir / "run.sh").read_text(),
+            "devices": env["CUDA_VISIBLE_DEVICES"], "count": int(env["SERVERPILOT_GPU_COUNT"]),
+            "cwd": cwd, "log": log_path,
+        })
+        return self._pid
+
+    def signal_group(self, pid, name):  # type: ignore[no-untyped-def]
+        self.signals.append((int(pid), name))
+        # The fake command exits on the first signal, as a well-behaved one does.
+        self.alive.pop(int(pid), None)
+
+    def reap(self) -> None:
+        return None
+
+    def start_runner(self, root):  # type: ignore[no-untyped-def]
+        return None
+
+
+class FakeServers:
+    """The servers the daemon's queue commands reach."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.tmp = tmp_path
+        self.hosts: dict[str, FakeHost] = {}
+        self.away: set[str] = set()
+        self.installs = 0
+
+    def host(self, server: str = "endpoint-a") -> FakeHost:
+        if server not in self.hosts:
+            self.hosts[server] = FakeHost(self.tmp / "servers" / server)
+        return self.hosts[server]
+
+    def root(self, server: str) -> str:
+        path = self.host(server).root / "queue"
+        path.mkdir(parents=True, exist_ok=True)
+        return str(path)
+
+    def started(self, fragment: str = "", server: str | None = None) -> list[dict]:
+        return [
+            {**item, "server": name}
+            for name, host in self.hosts.items() if server in (None, name)
+            for item in host.spawned if fragment in item["command"]
+        ]
+
+    def exit(self, fragment: str, code: int, *, at: float | None = None) -> None:
+        for host in self.hosts.values():
+            for item in host.spawned:
+                if fragment in item["command"] and item["pid"] in host.alive:
+                    (item["run_dir"] / "exit").write_text(f"{code} {at if at is not None else time.time()}\n")
+                    host.alive.pop(item["pid"])
+
+    def tick(self, server: str = "endpoint-a") -> None:
+        """One step of the loop the server runs by itself."""
+
+        queue = queue_runner.Queue(self.root(server), self.host(server))
+        with queue.lock():
+            queue.tick()
 
     async def run(self, endpoint, command: str) -> RawSSHResult:  # type: ignore[no-untyped-def]
-        if command.startswith("set -e"):
-            if self.refuse_launch:
-                return RawSSHResult(1, "", "cd: /missing: No such file or directory")
-            job_id = re.search(r'jobs/([0-9a-f-]+)"', command).group(1)
-            self._pid += 1
-            self.jobs[job_id] = {
-                "pid": self._pid, "server": endpoint.id, "exit": None, "gone": False,
-                "progress": None,
-                "devices": re.search(r"CUDA_VISIBLE_DEVICES=(\S+)", command).group(1),
-                "count": int(re.search(r"SERVERPILOT_GPU_COUNT=(\d+)", command).group(1)),
-                "command": base64.b64decode(re.search(r"printf '%s' (\S+) \| base64", command).group(1)).decode(),
-            }
-            return RawSSHResult(0, f"pid {self._pid}\nboot {self.boot}\nstart 5000\nlog /srv/logs/{job_id}.log\n", "")
-        if '/pid ]; then' in command:
-            run_id = re.search(r'jobs/([0-9a-f-]+)"', command).group(1)
-            job = self.jobs.get(run_id)
-            if job is None:
-                return RawSSHResult(0, f"boot {self.boot}\n", "")
-            return RawSSHResult(0, f"boot {self.boot}\npid {job['pid']}\nstart 5000\nlog /srv/logs/{run_id}.log\n", "")
-        if "kill -" in command:
-            signal, pid = re.search(r"kill -(\w+) -- -(\d+)", command).groups()
-            target = next(job for job in self.jobs.values() if job["pid"] == int(pid))
-            if target["gone"] or target["exit"] is not None:
-                return RawSSHResult(0, "gone\n", "")
-            self.signals.append((int(pid), signal))
-            target["gone"] = True
-            return RawSSHResult(0, "sent\n", "")
-        lines = [f"boot {self.boot}"]
-        for job_id in re.findall(r'jobs/([0-9a-f-]+)"/exit \]', command):
-            job = self.jobs[job_id]
-            if job["exit"] is not None:
-                lines.append(f"exit {job_id} {job['exit']}")
-            elif job["gone"]:
-                lines.append(f"gone {job_id}")
-            else:
-                lines.append(f"alive {job_id} 5000")
-                if job.get("progress") is not None:
-                    lines.append(f"progress {job_id} {job['progress']}")
-        return RawSSHResult(0, "\n".join(lines) + "\n", "")
+        if endpoint.id in self.away:
+            return RawSSHResult(255, "", "ssh: connect to host port 22: Operation timed out")
+        host = self.host(endpoint.id)
+        if "runner.py.tmp" in command:
+            assert job_runner.RUNNER_VERSION in command
+            self.installs += 1
+            host.installed = True
+            return RawSSHResult(0, "installed\n", "")
+        if not host.installed:
+            return RawSSHResult(0, '{"error": "needs_install"}', "")
+        encoded = shlex.split(command.strip().splitlines()[-1])[-1]
+        payload = json.loads(base64.b64decode(encoded))
+        for spec in payload.get("put", []):
+            # The server's own paths, kept under this test's directory.
+            spec["cwd"] = str(host.root / "fs" / (spec.get("cwd") or "home").lstrip("/"))
+        reply = queue_runner.sync(self.root(endpoint.id), payload, host)
+        return RawSSHResult(0, json.dumps(reply) + "\n", "")
 
 
 @pytest.fixture
-def queue(build_app, monkeypatch):  # type: ignore[no-untyped-def]
+def queue(build_app, tmp_path):  # type: ignore[no-untyped-def]
     app = build_app("jobs")
-    server = FakeServer()
-    app.state.job_command_runner = server.run
-    monkeypatch.setattr(job_runner, "TERM_GRACE_SECONDS", 0)
+    servers = FakeServers(tmp_path)
+    app.state.job_command_runner = servers.run
     loop = asyncio.new_event_loop()
 
     class Queue:
         service = app.state.service
         rest = TestClient(app)
-        fake = server
+        fake = servers
 
         def cards(self, count: int, endpoint: str = "endpoint-a") -> None:
             self.service.ingest_observation(observation(endpoint, count=count))
@@ -107,8 +162,9 @@ def queue(build_app, monkeypatch):  # type: ignore[no-untyped-def]
                 body["replace"] = True
             return self.rest.post("/api/v2/jobs", json=body, headers=HEADERS).json()
 
-        def dispatch(self) -> None:
-            loop.run_until_complete(app.state.dispatch_jobs())
+        def dispatch(self, times: int = 1) -> None:
+            for _ in range(times):
+                loop.run_until_complete(app.state.dispatch_jobs())
 
         def jobs(self) -> dict[str, dict]:
             listed = self.rest.get("/api/v2/jobs", headers=HEADERS).json()["jobs"]
@@ -117,6 +173,24 @@ def queue(build_app, monkeypatch):  # type: ignore[no-untyped-def]
         def cancel(self, task: str) -> dict:
             return self.rest.post("/api/v2/jobs/cancel", json={"project": "project-a", "task": task}, headers=HEADERS).json()
 
+        def leases(self) -> list[Lease]:
+            return self.service._read(lambda session: list(session.scalars(select(Lease).where(
+                Lease.released_at.is_(None), Lease.kind == "workload",
+            )).all()))
+
+        def queue_holds(self) -> dict[str, int]:
+            def read(session):  # type: ignore[no-untyped-def]
+                return {
+                    lease.owner_session_id: len(session.scalars(select(LeaseResource).where(
+                        LeaseResource.lease_id == lease.id, LeaseResource.active.is_(True),
+                    )).all())
+                    for lease in session.scalars(select(Lease).where(
+                        Lease.released_at.is_(None), Lease.owner_session_id.like("queue:%"),
+                    )).all()
+                }
+
+            return self.service._read(read)
+
     yield Queue()
     loop.close()
 
@@ -124,6 +198,10 @@ def queue(build_app, monkeypatch):  # type: ignore[no-untyped-def]
 def sweep(count: int, **extra) -> list[dict]:  # type: ignore[no-untyped-def]
     return [{"task": f"lr-{index}", "command": f"python train.py --run {index}", "duration_seconds": HOUR, **extra}
             for index in range(count)]
+
+
+def at(value: str) -> datetime:
+    return datetime.fromisoformat(value)
 
 
 def test_single_card_jobs_run_side_by_side_and_the_next_takes_a_freed_card(queue) -> None:  # type: ignore[no-untyped-def]
@@ -135,16 +213,19 @@ def test_single_card_jobs_run_side_by_side_and_the_next_takes_a_freed_card(queue
     jobs = queue.jobs()
     assert [jobs[f"lr-{index}"]["state"] for index in range(3)] == ["running", "running", "queued"]
     assert sorted(job["devices"] for job in queue.fake.started()) == ["0", "1"]
-    assert jobs["lr-2"]["position"] == 1
+    assert jobs["lr-2"]["position"] == 1 and jobs["lr-2"]["server_id"] == "endpoint-a"
     assert jobs["lr-2"]["expected_start"] is not None
+    assert queue.fake.installs == 1
 
     queue.fake.exit("--run 0", 0)
     queue.dispatch()
     jobs = queue.jobs()
     assert jobs["lr-0"]["state"] == "succeeded" and jobs["lr-0"]["progress"] == 1.0
     assert jobs["lr-2"]["state"] == "running"
+    assert queue.fake.started("--run 2")[0]["devices"] == queue.fake.started("--run 0")[0]["devices"]
     released = queue.service._read(lambda session: session.get(Lease, jobs["lr-0"]["lease_id"]).state)
     assert released == "RELEASED"
+    assert queue.fake.installs == 1
 
 
 def test_a_range_takes_every_free_card_and_tells_the_command_how_many(queue) -> None:  # type: ignore[no-untyped-def]
@@ -168,66 +249,82 @@ def test_a_failed_command_is_failed_and_the_queue_moves_on(queue) -> None:  # ty
     assert jobs["lr-1"]["state"] == "running"
 
 
-def test_cancelling_a_queued_job_drops_it_and_a_running_one_is_stopped(queue) -> None:  # type: ignore[no-untyped-def]
+def test_cancelling_drops_a_waiting_job_and_stops_a_running_one(queue) -> None:  # type: ignore[no-untyped-def]
     queue.cards(1)
-    queue.submit(*sweep(2))
+    queue.submit(*sweep(3))
+    # No server has it yet, so it is simply dropped.
+    assert queue.cancel("lr-2")["job"]["state"] == "cancelled"
     queue.dispatch()
-    assert queue.cancel("lr-1")["job"]["state"] == "cancelled"
+    # The server's queue has it now: it says whether it ever started.
+    assert queue.cancel("lr-1")["job"]["state"] == "stopping"
     assert queue.cancel("lr-0")["job"]["state"] == "stopping"
     queue.dispatch()
     jobs = queue.jobs()
+    assert jobs["lr-1"]["state"] == "cancelled" and jobs["lr-1"]["end_reason"] == "cancelled before it started"
     assert jobs["lr-0"]["state"] == "cancelled"
-    assert queue.fake.signals == [(queue.fake.started("--run 0")[0]["pid"], "TERM")]
+    assert queue.fake.host().signals == [(queue.fake.started("--run 0")[0]["pid"], "TERM")]
+    assert queue.fake.started("--run 1") == []
 
 
-def test_a_job_that_cannot_start_fails_and_gives_its_cards_back(queue) -> None:  # type: ignore[no-untyped-def]
+def test_a_job_that_cannot_start_fails_and_its_cards_go_back(queue) -> None:  # type: ignore[no-untyped-def]
     queue.cards(1)
-    queue.fake.refuse_launch = True
+    queue.fake.host().refuse_launch = True
     queue.submit(*sweep(1))
     queue.dispatch()
     job = queue.jobs()["lr-0"]
     assert job["state"] == "failed" and "could not be started" in job["end_reason"]
-    assert queue.service._read(lambda session: session.get(Lease, job["lease_id"]).state) == "RELEASED"
+    queue.dispatch()
+    assert queue.leases() == []
 
 
 def test_a_reboot_loses_the_job(queue) -> None:  # type: ignore[no-untyped-def]
     queue.cards(1)
     queue.submit(*sweep(1))
     queue.dispatch()
-    queue.fake.boot = "boot-2"
+    queue.fake.host().boot = "boot-2"
     queue.dispatch()
     assert queue.jobs()["lr-0"]["state"] == "lost"
 
 
 def test_a_job_still_loading_is_never_reclaimed_as_idle(queue) -> None:  # type: ignore[no-untyped-def]
-    queue.cards(1)
-    queue.submit(*sweep(1))
+    queue.cards(2)
+    queue.submit(*sweep(1), {"task": "pair", "command": "python pair.py", "gpu_count": 2})
     queue.dispatch()
     lease_id = queue.jobs()["lr-0"]["lease_id"]
     long_ago = utcnow() - timedelta(hours=3)
 
     def age(session):  # type: ignore[no-untyped-def]
-        session.get(Lease, lease_id).last_heartbeat_at = long_ago
-        for card in session.scalars(select(LeaseResource).where(LeaseResource.lease_id == lease_id)).all():
-            card.idle_since = long_ago
+        for lease in session.scalars(select(Lease).where(Lease.released_at.is_(None))).all():
+            lease.last_heartbeat_at = long_ago
+            for card in session.scalars(select(LeaseResource).where(LeaseResource.lease_id == lease.id)).all():
+                card.idle_since = long_ago
 
     queue.service._write(age)
-    queue.cards(1)
+    queue.cards(2)
     assert queue.service._read(lambda session: session.get(Lease, lease_id).state) in {"HELD", "ACTIVE"}
+    # The card the queue keeps for the pair, idle meanwhile, stays its own too.
+    assert queue.queue_holds() == {"queue:endpoint-a": 1}
 
 
-def test_an_agent_sees_the_queue_not_the_jobs_leases(queue) -> None:  # type: ignore[no-untyped-def]
+def test_an_agent_sees_the_queue_not_its_leases_and_cannot_pull_its_cards(queue) -> None:  # type: ignore[no-untyped-def]
     queue.cards(1)
     queue.submit(*sweep(2))
     queue.dispatch()
     mine = queue.rest.get("/api/v2/leases/mine", params={"project": "project-a"}, headers=HEADERS).json()
-    assert mine["mine"] == [] and mine["recoverable"] == []
+    assert mine["mine"] == [] and mine["recoverable"] == [] and mine.get("abandoned", []) == []
     assert [job["state"] for job in mine["jobs"]["active"]] == ["running", "queued"]
     view = queue.rest.post("/api/v2/leases/heartbeat", json={"task": "lr-1", "project": "project-a"},
                            headers=HEADERS).json()
     assert view["job"]["state"] == "queued"
     refused = queue.rest.post("/api/v2/leases", json={"project": "project-a", "task": "lr-0"}, headers=HEADERS).json()
     assert refused["error"]["code"] == "task_is_job"
+    lease_id = queue.jobs()["lr-0"]["lease_id"]
+    pulled = queue.rest.post(f"/api/v2/leases/{lease_id}/release", json={"outcome": "completed"},
+                             headers=HEADERS).json()
+    assert pulled["error"]["code"] == "held_by_queue"
+    reserved = queue.rest.post("/api/v2/leases", json={"project": "serverpilot-queue", "task": "x"},
+                               headers=HEADERS).json()
+    assert reserved["error"]["code"] == "reserved_project_id"
 
 
 def test_a_name_in_use_or_a_job_no_server_can_hold_is_refused(queue) -> None:  # type: ignore[no-untyped-def]
@@ -251,6 +348,8 @@ def test_a_job_waits_for_the_jobs_it_names_and_is_skipped_if_one_fails(queue) ->
     jobs = queue.jobs()
     assert (jobs["prep"]["state"], jobs["train"]["state"]) == ("running", "queued")
     assert jobs["train"]["waiting_for"] == ["prep"]
+    # Train takes the card prep gives back, so the queue keeps no other idle.
+    assert queue.queue_holds() == {}
     queue.fake.exit("prep.py", 0)
     queue.dispatch()
     assert queue.jobs()["train"]["state"] == "running"
@@ -277,9 +376,9 @@ def test_a_failed_run_is_queued_again_as_many_times_as_asked(queue) -> None:  # 
     queue.dispatch()
     job = queue.jobs()["flaky"]
     assert job["state"] == "running" and job["attempt"] == 2
-    assert len(queue.fake.started("flaky.py")) == 2
-    for run in queue.fake.started("flaky.py"):
-        run["exit"] = 0
+    runs = queue.fake.started("flaky.py")
+    assert len(runs) == 2 and runs[0]["run_dir"] != runs[1]["run_dir"]
+    queue.fake.exit("flaky.py", 0)
     queue.dispatch()
     assert queue.jobs()["flaky"]["state"] == "succeeded"
 
@@ -292,67 +391,137 @@ def test_projects_take_turns_in_the_queue(queue) -> None:  # type: ignore[no-unt
     assert positions == {"lr-0": 1, "b-0": 2, "lr-1": 3, "lr-2": 4}
 
 
-def test_a_claim_outside_the_queue_leaves_a_waiting_job_its_cards(queue) -> None:  # type: ignore[no-untyped-def]
+def test_cards_a_server_queue_waits_for_are_kept_for_it(queue) -> None:  # type: ignore[no-untyped-def]
     queue.cards(2)
     held = queue.rest.post("/api/v2/leases", json={"project": "project-b", "task": "hour", "duration_seconds": HOUR},
                            headers=HEADERS).json()
     assert held["lease"]["state"] in {"HELD", "ACTIVE"}
     queue.submit({"task": "pair", "command": "python pair.py", "gpu_count": 2, "duration_seconds": HOUR})
-    open_ended = queue.rest.post("/api/v2/leases", json={"project": "project-b", "task": "open"}, headers=HEADERS).json()
-    assert open_ended["error"]["code"] == "no_capacity"
-    assert open_ended["error"]["details"]["reason"] == "reserved_for_queue"
-    short = queue.rest.post("/api/v2/leases", json={"project": "project-b", "task": "short", "duration_seconds": 1800},
-                            headers=HEADERS).json()
-    assert short["lease"]["state"] in {"HELD", "ACTIVE"}
+    for body in ({"project": "project-b", "task": "open"},
+                 {"project": "project-b", "task": "short", "duration_seconds": 60}):
+        refused = queue.rest.post("/api/v2/leases", json=body, headers=HEADERS).json()
+        assert refused["error"]["code"] == "no_capacity"
+        assert refused["error"]["details"]["reason"] == "reserved_for_queue"
+    queue.dispatch()
+    assert queue.queue_holds() == {"queue:endpoint-a": 1}
+    assert queue.jobs()["pair"]["state"] == "queued"
+
+    queue.rest.post(f"/api/v2/leases/{held['lease']['id']}/release", json={"outcome": "completed"}, headers=HEADERS)
+    queue.dispatch()
+    assert queue.jobs()["pair"]["state"] == "running"
+    assert queue.fake.started("pair.py")[0]["devices"] == "0,1"
 
 
-def test_a_job_caught_mid_start_is_taken_back_or_put_back_in_line(queue, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+def test_the_server_carries_on_while_this_mac_is_away(queue) -> None:  # type: ignore[no-untyped-def]
     queue.cards(2)
-    queue.submit(*sweep(2))
-    real_launch = job_runner.launch
+    queue.submit(*sweep(4))
+    host = queue.fake.host()
+    began = time.time() - 3600
+    host.clock = began
+    queue.dispatch()
+    assert queue.fake.installs == 1
+    queue.fake.away.add("endpoint-a")
 
-    async def stopped_mid_start(run, endpoint, **job):  # type: ignore[no-untyped-def]
-        if "--run 0" in job["command"]:
-            await real_launch(run, endpoint, **job)
-        raise asyncio.CancelledError
+    # Away: the server starts the next jobs on the cards the last ones gave back.
+    queue.fake.exit("--run 0", 0, at=began + 600)
+    host.clock = began + 605
+    queue.fake.tick()
+    queue.fake.exit("--run 1", 1, at=began + 900)
+    host.clock = began + 905
+    queue.fake.tick()
+    host.clock = None
+    assert len(queue.fake.started()) == 4
 
-    monkeypatch.setattr(job_runner, "launch", stopped_mid_start)
-    with pytest.raises(asyncio.CancelledError):
-        queue.dispatch()
-    monkeypatch.setattr(job_runner, "launch", real_launch)
-    assert queue.jobs()["lr-0"]["state"] == "starting"
     queue.dispatch()
     jobs = queue.jobs()
-    # lr-0 reached the server and is taken back; lr-1 never did and starts now.
+    # This Mac has not heard yet; it says when it last did and why not since.
+    assert [jobs[f"lr-{index}"]["state"] for index in range(4)] == ["running", "running", "queued", "queued"]
+    assert jobs["lr-2"]["synced_at"] is not None
+    error = queue.service._read(lambda session: session.get(ServerQueue, "endpoint-a").sync_error)
+    assert "timed out" in error
+
+    queue.fake.away.clear()
+    queue.dispatch()
+    jobs = queue.jobs()
+    assert [jobs[f"lr-{index}"]["state"] for index in range(4)] == ["succeeded", "failed", "running", "running"]
+    # When things happened is the server's account, not when this Mac heard.
+    assert abs(at(jobs["lr-0"]["started_at"]).timestamp() - began) < 1
+    assert abs(at(jobs["lr-0"]["ended_at"]).timestamp() - (began + 600)) < 1
+    assert abs(at(jobs["lr-2"]["started_at"]).timestamp() - (began + 605)) < 1
+    assert abs(at(jobs["lr-3"]["started_at"]).timestamp() - (began + 905)) < 1
+    assert queue.service._read(lambda session: session.get(ServerQueue, "endpoint-a").sync_error) is None
+    assert {lease.task_ref for lease in queue.leases()} == {"lr-2", "lr-3"}
+    assert queue.fake.installs == 1
+
+
+def test_an_idle_server_takes_a_job_that_waits_elsewhere(queue) -> None:  # type: ignore[no-untyped-def]
+    queue.cards(1, "endpoint-a")
+    queue.cards(1, "endpoint-b")
+    queue.submit(*sweep(3))
+    queue.dispatch()
+    jobs = queue.jobs()
+    assert {jobs["lr-0"]["server_id"], jobs["lr-1"]["server_id"]} == {"endpoint-a", "endpoint-b"}
+    waiting_on = jobs["lr-2"]["server_id"]
+    other = "endpoint-b" if waiting_on == "endpoint-a" else "endpoint-a"
+    finished_there = "--run 0" if jobs["lr-0"]["server_id"] == other else "--run 1"
+
+    queue.fake.exit(finished_there, 0)
+    queue.dispatch(3)
+    jobs = queue.jobs()
+    assert jobs["lr-2"]["state"] == "running" and jobs["lr-2"]["server_id"] == other
+    assert queue.fake.started("--run 2", server=waiting_on) == []
+    assert len(queue.fake.started("--run 2", server=other)) == 1
+
+
+def test_a_job_changed_in_place_reaches_the_server_that_has_it(queue) -> None:  # type: ignore[no-untyped-def]
+    queue.cards(1)
+    queue.submit(*sweep(2))
+    queue.dispatch()
+    replaced = queue.submit({"task": "lr-1", "command": "python train.py --run 1 --fixed", "duration_seconds": HOUR},
+                            replace=True)
+    assert replaced["replaced"] == ["lr-1"]
+    queue.dispatch()
+    queue.fake.exit("--run 0", 0)
+    queue.dispatch()
+    assert queue.jobs()["lr-1"]["state"] == "running"
+    (started,) = queue.fake.started("--run 1")
+    assert "--fixed" in started["command"]
+
+
+def test_jobs_the_old_daemon_started_are_watched_by_the_server(queue) -> None:  # type: ignore[no-untyped-def]
+    queue.cards(2)
+    queue.submit(*sweep(1), {"task": "half", "command": "python half.py", "retries": 0})
+    queue.dispatch()
+    job_id = queue.jobs()["lr-0"]["job_id"]
+
+    # As the daemon before this left things: its own launch, nothing in a server queue.
+    def as_before(session):  # type: ignore[no-untyped-def]
+        session.get(Job, job_id).delivered_hash = None
+        half = session.scalar(select(Job).where(Job.task_ref == "half"))
+        lease = session.get(Lease, half.lease_id)
+        lease.state, lease.released_at = "RELEASED", utcnow()
+        for card in session.scalars(select(LeaseResource).where(LeaseResource.lease_id == lease.id)).all():
+            card.active = False
+        half.state, half.pid, half.lease_id, half.delivered_hash, half.started_at = "starting", None, None, None, None
+
+    queue.service._write(as_before)
+    root = Path(queue.fake.root("endpoint-a"))
+    for folder in ("pending", "running", "done"):
+        for item in (root / folder).iterdir():
+            item.unlink()
+    (run,) = queue.fake.started("--run 0")
+    queue.fake.host().alive[run["pid"]] = 5000
+
+    queue.dispatch()
+    jobs = queue.jobs()
     assert jobs["lr-0"]["state"] == "running"
-    assert jobs["lr-1"]["state"] == "running"
-    assert len(queue.fake.started("--run 0")) == 1
+    assert jobs["half"]["state"] == "lost" and "stopped while starting" in jobs["half"]["end_reason"]
 
-
-def test_the_mac_stays_awake_only_while_jobs_are_in_play() -> None:
-    from serverpilot.sleep_guard import SleepGuard
-
-    spawned: list[list[str]] = []
-
-    class Process:
-        def __init__(self, argv, **_kwargs):  # type: ignore[no-untyped-def]
-            spawned.append(argv)
-            self.ended = False
-
-        def poll(self):  # type: ignore[no-untyped-def]
-            return 0 if self.ended else None
-
-        def terminate(self) -> None:
-            self.ended = True
-
-    guard = SleepGuard(spawn=Process, platform="darwin")
-    guard.hold(True)
-    guard.hold(True)
-    assert len(spawned) == 1 and spawned[0][:2] == ["/usr/bin/caffeinate", "-i"]
-    guard.hold(False)
-    assert not guard.holding
-    SleepGuard(spawn=Process, platform="linux").hold(True)
-    assert len(spawned) == 1
+    # The old launch wrote only the exit code.
+    (run["run_dir"] / "exit").write_text("0\n")
+    queue.fake.host().alive.pop(run["pid"])
+    queue.dispatch()
+    assert queue.jobs()["lr-0"]["state"] == "succeeded"
 
 
 def test_a_job_whose_server_is_gone_fails_instead_of_waiting_forever(queue, admin_actor) -> None:  # type: ignore[no-untyped-def]
@@ -365,7 +534,7 @@ def test_a_job_whose_server_is_gone_fails_instead_of_waiting_forever(queue, admi
     assert job["state"] == "failed" and "no longer exists" in job["end_reason"]
 
 
-def test_unscheduled_flexible_queued_job_exposes_range_and_no_speculative_server(queue) -> None:  # type: ignore[no-untyped-def]
+def test_a_waiting_job_says_its_server_its_range_and_no_guessed_start(queue) -> None:  # type: ignore[no-untyped-def]
     queue.cards(8, "endpoint-a")
     queue.cards(4, "endpoint-b")
     queue.submit(
@@ -376,8 +545,10 @@ def test_unscheduled_flexible_queued_job_exposes_range_and_no_speculative_server
     )
     queue.dispatch()
     jobs = queue.jobs()
+    assert jobs["wait-flex"]["state"] == "queued"
+    # Nothing ahead of it said when it ends, so there is no honest start time.
     assert jobs["wait-flex"]["expected_start"] is None
-    assert jobs["wait-flex"]["server_id"] is None
+    assert jobs["wait-flex"]["server_id"] in {"endpoint-a", "endpoint-b"}
     assert jobs["wait-flex"]["max_gpus"] == 8
     assert jobs["wait-pinned"]["server_id"] == "endpoint-b"
     assert "max_gpus" not in jobs["wait-pinned"]
@@ -385,7 +556,6 @@ def test_unscheduled_flexible_queued_job_exposes_range_and_no_speculative_server
     mine = queue.rest.get("/api/v2/leases/mine", params={"project": "project-a"}, headers=HEADERS).json()
     by_task = {item["task"]: item for item in mine["jobs"]["active"]}
     assert by_task["wait-flex"]["max_gpus"] == 8
-    assert "server_id" not in by_task["wait-flex"]
     assert by_task["wait-pinned"]["server_id"] == "endpoint-b"
 
 
@@ -396,15 +566,11 @@ def test_job_progress_file_is_parsed_reported_and_cleared_on_retry(queue) -> Non
     assert job_runner.parse_progress("0.5 half") == (0.5, "half")
     assert job_runner.parse_progress("garbage line") is None
 
-    cmd = job_runner.launch_command(
-        job_id="run-1", task="eval", command="echo hi", cwd="/tmp", visible_devices="0", gpu_count=1,
-    )
-    assert 'SERVERPILOT_PROGRESS_FILE="$d/progress"' in cmd
-
     queue.cards(1)
     queue.submit({"task": "eval", "command": "python eval.py", "retries": 1})
     queue.dispatch()
-    queue.fake.started("eval.py")[0]["progress"] = "1893/2000"
+    (run,) = queue.fake.started("eval.py")
+    (run["run_dir"] / "progress").write_text("12/2000\n1893/2000\n")
     queue.dispatch()
 
     job = queue.jobs()["eval"]
@@ -424,67 +590,8 @@ def test_job_progress_file_is_parsed_reported_and_cleared_on_retry(queue) -> Non
     assert retried["progress_label"] is None
 
 
-def test_unpinned_queued_job_does_not_block_explicit_server_when_another_host_fits(queue) -> None:  # type: ignore[no-untyped-def]
-    from serverpilot.models import Endpoint
-
-    queue.cards(4, "endpoint-a")
-    queue.cards(4, "endpoint-b")
-    # Register a third host so the predecessor runs there while both endpoint-a
-    # and endpoint-b stay equally free when the dependent 4-GPU job is planned.
-    # Tie-breaking places the unpinned dependent job on endpoint-a even though
-    # endpoint-b is equally free.
-    def add_third_endpoint(session):  # type: ignore[no-untyped-def]
-        base = session.get(Endpoint, "endpoint-a")
-        assert base is not None
-        now = utcnow()
-        session.add(
-            Endpoint(
-                id="endpoint-c",
-                host="10.0.0.3",
-                port=22,
-                ssh_user=base.ssh_user,
-                workspace_path=base.workspace_path,
-                observation_profile=base.observation_profile,
-                labels_json="[]",
-                created_at=now,
-                updated_at=now,
-            )
-        )
-
-    queue.service._write(add_third_endpoint)
-    queue.cards(1, "endpoint-c")
-    queue.submit(
-        {"task": "prep", "command": "python prep.py", "gpu_count": 1, "server_id": "endpoint-c",
-         "duration_seconds": HOUR},
-        {"task": "after-prep", "command": "python train.py", "gpu_count": 4,
-         "duration_seconds": HOUR, "after": ["prep"]},
-    )
-    queue.dispatch()
-    assert queue.jobs()["after-prep"]["server_id"] == "endpoint-a"
-
-    # An open-ended claim pinned to endpoint-a succeeds because after-prep moves
-    # cleanly to endpoint-b at the exact same expected_start.
-    first = queue.rest.post(
-        "/api/v2/leases",
-        json={"project": "project-b", "task": "claim-a", "gpu_count": 4, "server_id": "endpoint-a"},
-        headers=HEADERS,
-    ).json()
-    assert first["lease"]["state"] in {"HELD", "ACTIVE"}
-    assert queue.jobs()["after-prep"]["server_id"] == "endpoint-b"
-
-    # A second open-ended claim on endpoint-b would truly delay after-prep, so
-    # it is still held back for the queue.
-    second = queue.rest.post(
-        "/api/v2/leases",
-        json={"project": "project-b", "task": "claim-b", "gpu_count": 4, "server_id": "endpoint-b"},
-        headers=HEADERS,
-    ).json()
-    assert second["error"]["code"] == "no_capacity"
-    assert second["error"]["details"]["reason"] == "reserved_for_queue"
-
-
 def test_stopping_job_on_deleted_server_settles_instead_of_looping(queue, admin_actor) -> None:  # type: ignore[no-untyped-def]
-    from serverpilot.models import Endpoint, Job
+    from serverpilot.models import Endpoint
 
     queue.cards(1, "endpoint-b")
     queue.submit({"task": "doomed", "command": "python doomed.py", "server_id": "endpoint-b"})
@@ -493,10 +600,7 @@ def test_stopping_job_on_deleted_server_settles_instead_of_looping(queue, admin_
 
     # Simulate an endpoint row already gone while a stopping job still points at it.
     def drop_endpoint(session):  # type: ignore[no-untyped-def]
-        job = session.scalar(select(Job).where(Job.task_ref == "doomed"))
-        assert job is not None
-        lease = session.get(Lease, job.lease_id)
-        if lease is not None:
+        for lease in session.scalars(select(Lease).where(Lease.released_at.is_(None))).all():
             lease.state = "RELEASED"
             lease.released_at = utcnow()
         queue.service._purge_endpoint_restrict_history(session, "endpoint-b", now=utcnow())
@@ -545,7 +649,7 @@ def test_replace_updates_queued_job_in_place_preserving_position_and_dependents(
     queue.fake.exit("--sha new", 0)
     queue.dispatch()
     assert queue.jobs()["prep"]["state"] == "succeeded"
-    assert queue.jobs()["eval"]["state"] == "queued" or queue.jobs()["eval"]["state"] == "running"
+    assert queue.jobs()["eval"]["state"] in {"queued", "running"}
     assert queue.jobs()["eval"]["waiting_for"] == []
 
 
@@ -581,32 +685,24 @@ def test_replace_refuses_running_job_and_invalid_dependency_order(queue) -> None
     assert later_dep["error"]["code"] == "unknown_dependency"
 
 
-def test_replace_on_retrying_queued_job_keeps_run_id_monotonic(queue) -> None:  # type: ignore[no-untyped-def]
+def test_replace_after_a_failed_attempt_starts_a_new_run_directory(queue) -> None:  # type: ignore[no-untyped-def]
     queue.cards(1)
     queue.submit({"task": "flaky", "command": "python flaky.py --v1", "retries": 1})
-    queue.dispatch()
-    first_run_ids = set(queue.fake.jobs)
-    queue.fake.exit("--v1", 1)
-    # After failure with retries=1, it re-queues and immediately restarts in the same
-    # dispatch pass unless cards are busy; occupy the card first so it stays queued.
-    queue.service.ingest_observation(observation("endpoint-a", count=1))
-    # Force a clean fail -> queued state by stopping dispatch between watch and start.
-    queue.service.finish_job(queue.jobs()["flaky"]["job_id"], "failed", reason="boom", exit_code=1)
-    assert queue.jobs()["flaky"]["state"] == "queued"
 
-    replaced = queue.submit(
-        {"task": "flaky", "command": "python flaky.py --v2", "retries": 1},
-        replace=True,
-    )
+    def one_attempt_behind(session):  # type: ignore[no-untyped-def]
+        session.scalar(select(Job).where(Job.task_ref == "flaky")).attempts = 1
+
+    queue.service._write(one_attempt_behind)
+    replaced = queue.submit({"task": "flaky", "command": "python flaky.py --v2", "retries": 1}, replace=True)
     assert replaced["replaced"] == ["flaky"]
     queue.dispatch()
-    new_run_ids = set(queue.fake.jobs) - first_run_ids
-    assert len(new_run_ids) == 1
-    assert len(queue.fake.started("--v2")) == 1
-    # Replaced job still honors its requested retry count without colliding on run dirs.
+    (first,) = queue.fake.started("--v2")
+    assert first["run_dir"].name.endswith("-2")
     queue.fake.exit("--v2", 1)
     queue.dispatch()
-    assert len(queue.fake.started("--v2")) == 2
+    runs = queue.fake.started("--v2")
+    assert [run["run_dir"].name[-2:] for run in runs] == ["-2", "-3"]
+    assert queue.jobs()["flaky"]["state"] == "running"
 
 
 def test_duplicate_command_is_refused_across_calls_but_allowed_on_other_server_or_stopping(queue) -> None:  # type: ignore[no-untyped-def]
@@ -636,6 +732,7 @@ def test_duplicate_command_is_refused_across_calls_but_allowed_on_other_server_o
 
     # Once a running job enters stopping, queueing its replacement under a new name is allowed.
     queue.dispatch()
+    assert queue.jobs()["run-1"]["state"] == "running"
     assert queue.cancel("run-1")["job"]["state"] == "stopping"
     requeued = queue.submit({"task": "run-1-retry", "command": "python train.py --sha abc", "cwd": "/srv/work"})
     assert requeued["jobs"][0]["task"] == "run-1-retry"
@@ -660,6 +757,12 @@ def test_queue_views_expose_command_summary_and_full_command(queue) -> None:  # 
     ).json()
     assert detail["job"]["command"] == long_cmd
     assert detail["job"]["cwd"] == "/srv/work"
+
+
+def test_an_unknown_time_from_the_server_is_never_in_the_future(queue) -> None:  # type: ignore[no-untyped-def]
+    now = datetime.now(UTC)
+    assert queue.service._remote_time(now.timestamp() + 3600, now) == now
+    assert queue.service._remote_time("garbage", now) == now
 
 
 @pytest.fixture

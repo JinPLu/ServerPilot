@@ -43,6 +43,25 @@ struct JobQueueTests {
         return LeaseRecord(raw: raw)!
     }
 
+    @Test func aQueuesIdleHoldIsWhereItsWaitingJobsAreDrawn() {
+        let hold = LeaseRecord(raw: [
+            "id": "q", "actor_id": "serverpilot-system", "project_id": "serverpilot-queue",
+            "task_ref": "queue:a", "queue_server_id": "a", "gpu_ids": ["a:0", "a:1"], "issued_at": iso(-5),
+        ])!
+        #expect(hold.queueServerID == "a")
+        let held = GPURecord(raw: [
+            "id": "a:0", "endpoint_id": "a", "gpu_index": 0, "name": "Test GPU", "total_vram_mib": 81_920,
+            "state": "AVAILABLE", "lease": ["id": "q", "task_ref": "queue:a", "queue_server_id": "a"],
+        ])!
+        #expect(held.taskReference == "排队作业预留")
+
+        let waiting = job("next", state: "queued", count: 2, expected: 0)
+        let lanes = TaskLane.lanes(gpus: gpus(2), leases: [hold], jobs: [waiting], now: now, horizon: 3_600)
+        #expect(lanes.first?.blocks.map(\.id) == ["job-next"])
+        #expect(lanes.first?.blocks.first?.rows == [0, 1])
+        #expect(JobRecord(raw: ["job_id": "s", "task": "t", "project_id": "p", "synced_at": iso(-3)])?.syncedAt != nil)
+    }
+
     @Test func aRunningJobsProgressIsItsShareOfTheTimeItDeclared() {
         #expect(job("half", state: "running", started: -30).progress(at: now) == 0.5)
         #expect(job("open", state: "running", started: -30, duration: nil).progress(at: now) == nil)

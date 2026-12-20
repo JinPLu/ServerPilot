@@ -1,29 +1,23 @@
-"""Where and when each queued job runs: one plan, from the queue's own order.
+"""When each queued job is expected to start: one estimate per server, in its queue's order.
 
-Every job, in queue order, takes the earliest window on one server where its
-cards are free for as long as it says it runs, without cutting into a window
-an earlier job already holds. A later job therefore fills a gap only when it
-ends before the earlier one needs those cards, and a job that names no
-duration holds its cards with no end, so it never jumps ahead. The jobs whose
-window opens now are the ones to start; the rest carry an expected start the
-App draws on each server's lane.
+A server's queue starts its jobs strictly in order: the first waiting job starts
+once enough of the cards the queue can have are free, and nothing behind it
+goes first. This module only draws that for the App and the agents; the queue
+on the server decides by itself and reads no estimate.
 
-A job that must wait for others (``after``) cannot open before they are
-expected to end, and while one of them has no known end, it has no start.
+A server's cards come free at the end their holder declared. A job, or any
+other hold, that declared no duration keeps its cards with no end, so nothing
+after it on that server has a start. A job that waits for another (``after``)
+starts no sooner than that one is expected to end, and while one of them has no
+known end, neither it nor anything behind it has a start.
 
-Cards are counted, not named: which cards a job gets is still the claim path's
-choice when it starts. A server's cards come free only when something declared
-an end for them; cards held by work with no end, by another program, or in a
-fault never come back in this plan.
-
-The finished plan also answers the claim path's question: how many cards on a
-server a claim outside the queue may take for a while without delaying any job
-the plan has already placed.
+Cards are counted, not named: which cards a job gets is the server's choice
+when it starts.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
@@ -36,8 +30,6 @@ class QueuedJob:
     job_id: str
     gpu_min: int
     gpu_max: int
-    servers: tuple[str, ...]
-    """The servers this job may run on, in no particular order."""
     duration_seconds: int | None
     after: tuple[str, ...] = ()
     """Jobs that must succeed first and have not yet."""
@@ -48,20 +40,18 @@ class Server:
     server_id: str
     total: int
     free_now: int
+    """Cards the queue holds idle, or could take now."""
     releases: tuple[tuple[datetime, int], ...] = ()
     """Cards that come free later, at the end their holder declared."""
 
 
 @dataclass(frozen=True)
-class Placement:
+class Estimate:
     job_id: str
-    server_id: str | None
     gpu_count: int
     start: datetime | None
-    """None when no server can say when it would have the cards."""
+    """None when nothing can say when it would have its cards."""
     end: datetime | None = None
-    never: bool = False
-    """No server in this job's reach could ever hold it."""
 
 
 @dataclass
@@ -87,102 +77,50 @@ class _Lane:
         return sorted(times)
 
 
-@dataclass
-class Plan:
-    placements: list[Placement]
-    _lanes: dict[str, _Lane]
-    _waited_on: set[str]
-
-    def free_through(self, server_id: str, start: datetime, end: datetime) -> int | None:
-        """Cards a claim outside the queue may hold on a server over [start, end).
-
-        None when the plan does not know the server. A server a waiting job is
-        holding for itself gives nothing.
-        """
-
-        lane = self._lanes.get(server_id)
-        if lane is None:
-            return None
-        if server_id in self._waited_on:
-            return 0
-        return max(0, lane.free_through(start, end))
-
-
 def _end(start: datetime, duration_seconds: int | None) -> datetime:
     return FOREVER if duration_seconds is None else start + timedelta(seconds=duration_seconds)
 
 
-def plan(
+def estimate(
+    server: Server,
     jobs: Sequence[QueuedJob],
-    servers: Iterable[Server],
     now: datetime,
     *,
     known_ends: Mapping[str, datetime | None] | None = None,
-) -> Plan:
-    """Place every queued job, in order; the ones starting at ``now`` run now.
+) -> list[Estimate]:
+    """Each job's expected start and card count on this server, in queue order.
 
     ``known_ends`` says when jobs already running are expected to end (None
-    when they named no duration or ran past it), for the jobs that wait on
-    them. Among servers that open at the same moment, a job asking for a range
-    of cards goes where it gets the most, and a job asking for a fixed number
-    goes where the fewest cards are left over, so a whole server stays whole
-    for the job that needs all of it.
+    when they named no duration or ran past it), for the jobs that wait on them.
     """
 
-    lanes = {server.server_id: _Lane(server) for server in servers}
+    lane = _Lane(server)
     ends: dict[str, datetime | None] = dict(known_ends or {})
-    waited_on: set[str] = set()
-    placements: list[Placement] = []
+    previous = now
+    blocked = False
+    estimates: list[Estimate] = []
     for job in jobs:
-        if not job.servers:
-            # Its server was deleted or its group emptied: no wait can help.
-            placements.append(Placement(job.job_id, None, job.gpu_min, None, never=True))
-            ends[job.job_id] = None
-            continue
-        reachable = [
-            server_id for server_id in sorted(job.servers)
-            if server_id in lanes and lanes[server_id].server.total >= job.gpu_min
-        ]
         before = [ends.get(other) for other in job.after]
-        if any(end is None or end >= FOREVER for end in before):
-            # Something it waits for has no known end: it has no start yet,
-            # and it holds no server, since it may not be next when it can go.
-            placements.append(Placement(job.job_id, None, job.gpu_min, None))
+        if blocked or job.gpu_min > server.total or any(end is None or end >= FOREVER for end in before):
+            # It has no start, and in a queue that keeps its order, nothing behind it does.
+            blocked = True
             ends[job.job_id] = None
+            estimates.append(Estimate(job.job_id, job.gpu_min, None))
             continue
-        not_before = max([now, *[end for end in before if end is not None]])
-        usable = [server_id for server_id in reachable if server_id not in waited_on]
-        best: tuple[datetime, int, int, str] | None = None
-        for server_id in usable:
-            lane = lanes[server_id]
-            for start in lane.openings(not_before):
-                free = lane.free_through(start, _end(start, job.duration_seconds))
-                if free >= job.gpu_min:
-                    count = min(job.gpu_max, free)
-                    key = (start, -count, free - count, server_id)
-                    if best is None or key < best:
-                        best = key
-                    break
-        if best is None:
-            # Its cards are held by work that named no end, so no moment can
-            # be promised. It waits on the server closest to holding it, and
-            # nothing later is placed there: a gap filled now could be the
-            # cards it needs when that work ends.
-            server_id = max(
-                usable,
-                key=lambda item: lanes[item].server.free_now
-                + sum(count for _at, count in lanes[item].server.releases),
-                default=None,
-            )
-            if server_id is not None and not job.after:
-                waited_on.add(server_id)
-            placements.append(Placement(job.job_id, server_id, job.gpu_min, None))
+        not_before = max([previous, *[end for end in before if end is not None]])
+        start = next((
+            moment for moment in lane.openings(not_before)
+            if lane.free_through(moment, _end(moment, job.duration_seconds)) >= job.gpu_min
+        ), None)
+        if start is None:
+            blocked = True
             ends[job.job_id] = None
+            estimates.append(Estimate(job.job_id, job.gpu_min, None))
             continue
-        start, negative_count, _left, server_id = best
-        count = -negative_count
         end = _end(start, job.duration_seconds)
-        lanes[server_id].holds.append((start, end, count))
+        count = min(job.gpu_max, lane.free_through(start, end))
+        lane.holds.append((start, end, count))
         ends[job.job_id] = end
-        placements.append(Placement(job.job_id, server_id, count, start, None if end >= FOREVER else end))
-    return Plan(placements, lanes, waited_on)
+        previous = start
+        estimates.append(Estimate(job.job_id, count, start, None if end >= FOREVER else end))
+    return estimates

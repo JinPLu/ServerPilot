@@ -23,7 +23,7 @@ def test_doctor_reports_control_plane_and_unreported_collector(service, admin) -
     assert collectors["endpoint-a"]["reported"] is False
     assert collectors["endpoint-a"]["status"] == "unreported"
     assert collectors["endpoint-b"]["status"] == "not_applicable"
-    assert any("endpoint-a" in step and "重装" in step for step in report["next_steps"])
+    assert any("endpoint-a" in step and "reinstall" in step for step in report["next_steps"])
     assert isinstance(report["plugin_discovery_failures"], list)
 
 
@@ -79,7 +79,7 @@ def test_cli_doctor_prints_version_table(monkeypatch) -> None:
                     "plugin_id": "legacy-plug",
                 }
             ],
-            "next_steps": ["在 server-lab-01-p2201 上重装与控制面同版本的 collector"],
+            "next_steps": ["reinstall the collector on server-lab-01-p2201 at the control plane's version"],
         },
     }
 
@@ -91,13 +91,13 @@ def test_cli_doctor_prints_version_table(monkeypatch) -> None:
     monkeypatch.setattr(cli_module, "_client", lambda url, actor: FakeClient())
     result = CliRunner().invoke(cli_app, ["doctor"])
     assert result.exit_code == 0
-    assert "组件版本" in result.stdout
-    assert "控制面 daemon" in result.stdout
-    assert "本机 CLI" in result.stdout
-    assert "MCP 入口" in result.stdout
+    assert "Component versions" in result.stdout
+    assert "control-plane daemon" in result.stdout
+    assert "local CLI" in result.stdout
+    assert "MCP entry" in result.stdout
     assert "collector server-lab-01-p2201" in result.stdout
-    assert "未报告" in result.stdout
+    assert "not reported" in result.stdout
     assert "legacy-plug" in result.stdout
     assert "plugin info schema_version must be 3" in result.stdout
-    assert "重启控制面" in result.stdout
-    assert "重装" in result.stdout
+    assert "restart the control plane" in result.stdout
+    assert "reinstall" in result.stdout

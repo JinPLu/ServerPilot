@@ -4,6 +4,15 @@
 
 This changelog records user-visible changes; implementation details belong in Git history.
 
+## 6.2.0 - 2026-12-20
+
+**Upgrade notes:** Restart each MCP client and run `serverpilot mcp policy --install` after upgrading; the daemon applies the database migration automatically on startup. Servers need `python3` (3.6 or later); jobs the previous version started and that are still running are handed to the server's queue automatically.
+
+- **Servers start their own queued jobs, so the queue keeps going while the Mac sleeps or is off the network.** Each server with queued work runs a small loop that exists only while there is work, starts jobs in order and starts the next when one exits. The Mac syncs progress when it can reach the server, and job start and end times come from the server rather than from when the Mac reconnected. The Tasks page shows when the Mac last heard from a queue.
+- **Simpler queue rules.** No more gap filling by declared duration: each server starts its jobs strictly in order, and free cards a server's queued jobs wait for are not given to `gpu_apply`, even with `duration_seconds`, which now only estimates start times. Jobs are placed on a server when submitted; while the Mac is online, a server that runs out of work takes a job still waiting on another server it may run.
+- **No more keeping the Mac awake.** The queue no longer depends on the Mac, so `caffeinate` is gone.
+- **Agents see why a request failed.** REST and MCP errors now carry their English message instead of a generic "operation not completed"; the App still shows Chinese. `serverpilot doctor` prints in English.
+
 ## 6.1.4 - 2026-12-12
 
 **Upgrade notes:** Restart each MCP client and run `serverpilot mcp policy --install` after upgrading to refresh global rule files; the daemon applies the database migration automatically on startup.

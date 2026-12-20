@@ -8,7 +8,6 @@ import hashlib
 import logging
 import os
 import random
-import re
 import threading
 import time
 from collections import defaultdict, deque
@@ -59,7 +58,6 @@ from serverpilot.service import (
     BrokerError,
     BrokerService,
 )
-from serverpilot.sleep_guard import SleepGuard
 from serverpilot.timeutil import utcnow
 
 logger = logging.getLogger(__name__)
@@ -87,8 +85,8 @@ def probe_delay(interval: float, failing_for: float | None) -> float:
         return max(interval, LONG_FAILURE_PROBE_SECONDS)
     return interval * random.uniform(0.9, 1.1)
 
-#: Claims that may succeed on a later pass; anything else fails the job.
-RETRYABLE_JOB_CLAIM_CODES = frozenset({"no_capacity", "keepalive_helper_unreachable", "allocation_unconfirmed"})
+#: Why a queue could not take free cards this pass, and may on a later one.
+RETRYABLE_QUEUE_CLAIM_CODES = frozenset({"no_capacity", "keepalive_helper_unreachable", "allocation_unconfirmed"})
 
 
 class RateLimiter:
@@ -166,7 +164,7 @@ class RequestBodyLimitMiddleware:
             status_code=413,
             content={
                 "schema_version": SCHEMA_VERSION,
-                "error": {"code": "body_too_large", "message": "请求内容过大。"},
+                "error": {"code": "body_too_large", "message": "request body is too large"},
             },
         )
         await response(scope, receive, send)
@@ -182,64 +180,81 @@ def _idempotency_key(value: str | None) -> str:
     return value
 
 
+# Keepalive failures are raised with the adapter's raw output, which is no
+# caller's business; these say what happened instead.
+KEEPALIVE_FAILURES = {
+    "keepalive_cuda_target_unavailable": (
+        "the keepalive worker started, but PyTorch/CUDA did not find exactly one target GPU; "
+        "check this server's CUDA runtime"
+    ),
+    "keepalive_cuda_runtime_unavailable": (
+        "PyTorch has CUDA support but cannot initialize the target GPU; "
+        "check this server's driver and CUDA runtime"
+    ),
+    "keepalive_cuda_architecture_unsupported": (
+        "PyTorch's CUDA kernels do not support this server's GPU architecture"
+    ),
+    "keepalive_pytorch_cuda_required": "the keepalive worker's Python lacks a CUDA-enabled PyTorch",
+    "keepalive_cuda_index_mapping_failed": (
+        "the keepalive worker cannot map the target GPU UUID to a CUDA device index"
+    ),
+    "keepalive_cuda_uuid_not_found": "the target GPU UUID is not in the server's current PCI GPU list",
+    "keepalive_helper_incompatible": "the server's keepalive helper is out of date; upgrade it first",
+    "keepalive_helper_unreachable": (
+        "the server's keepalive helper is unreachable; no keepalive changed, retry later"
+    ),
+    "keepalive_attestation_invalid": (
+        "the keepalive worker failed its identity check; this GPU cannot be claimed for now"
+    ),
+    "keepalive_outcome_uncertain": "the keepalive outcome is uncertain, so nothing was allocated",
+    "keepalive_adapter_failed": "keepalive failed to start or stop; the next collection retries",
+    "keepalive_cleanup_failed": "keepalive failed and could not clean up; check this GPU in the App",
+    "keepalive_observation_stale": (
+        "no complete new state after the keepalive operation; the next collection retries"
+    ),
+    "keepalive_observation_incomplete": (
+        "no complete new state after the keepalive operation; the next collection retries"
+    ),
+    "keepalive_process_missing": (
+        "no keepalive worker found; the card still shows free and the next collection retries"
+    ),
+    "keepalive_process_still_running": "the keepalive worker is still running, so nothing was allocated",
+    "keepalive_partial_stop": "some GPUs were not confirmed free, so nothing was allocated",
+}
+
+# The App shows a card's keepalive failure inside its Chinese status label.
+KEEPALIVE_FAILURE_LABELS = {
+    "keepalive_cuda_target_unavailable": (
+        "远端占卡程序已启动，但 PyTorch/CUDA 没有识别出唯一目标 GPU；"
+        "请检查这台服务器的 CUDA 运行环境。"
+    ),
+    "keepalive_cuda_runtime_unavailable": (
+        "远端 PyTorch 已安装 CUDA 支持，但无法初始化目标 GPU；"
+        "请检查这台服务器的驱动与 CUDA 运行环境。"
+    ),
+    "keepalive_cuda_architecture_unsupported": "远端 PyTorch 的 CUDA 内核不支持这台服务器的 GPU 架构。",
+    "keepalive_pytorch_cuda_required": "远端占卡程序使用的 Python 缺少支持 CUDA 的 PyTorch。",
+    "keepalive_cuda_index_mapping_failed": "远端占卡程序无法把目标 GPU UUID 映射到当前 CUDA 设备编号。",
+    "keepalive_cuda_uuid_not_found": "远端当前 PCI GPU 清单中找不到目标 GPU UUID。",
+    "keepalive_helper_incompatible": "远端占卡 helper 版本或能力不匹配；请先完成该服务器的 helper 升级。",
+    "keepalive_helper_unreachable": "暂时连不上这台服务器的占卡 helper，没有改动任何占卡；稍后重试。",
+    "keepalive_attestation_invalid": "远端占卡程序的身份校验未通过；该 GPU 暂不可申请。",
+    "keepalive_adapter_failed": "占卡程序启动或停止失败；下一采集周期会继续尝试。",
+    "keepalive_cleanup_failed": "占卡异常且未能完成清理；请在 APP 中确认该 GPU 的实际状态。",
+    "keepalive_observation_failed": "占卡操作后没有取得完整的新状态；下一采集周期会继续尝试。",
+}
+
+
 def _public_error_message(exc: BrokerError) -> str:
+    """The message a caller sees: the raised one, unless it carries raw remote output."""
+
     if exc.code == "no_capacity" and (exc.details or {}).get("reason") == "reserved_for_queue":
-        return "空闲 GPU 已为排队任务预留；声明 duration_seconds 可在排队任务开始前插空使用，或稍后重试。"
-    messages = {
-        "no_capacity": "当前没有满足本次申请的可用 GPU；本次申请未排队。",
-        "keepalive_cuda_target_unavailable": (
-            "远端占卡程序已启动，但 PyTorch/CUDA 没有识别出唯一目标 GPU；"
-            "请检查这台服务器的 CUDA 运行环境。"
-        ),
-        "keepalive_cuda_runtime_unavailable": (
-            "远端 PyTorch 已安装 CUDA 支持，但无法初始化目标 GPU；"
-            "请检查这台服务器的驱动与 CUDA 运行环境。"
-        ),
-        "keepalive_cuda_architecture_unsupported": (
-            "远端 PyTorch 的 CUDA 内核不支持这台服务器的 GPU 架构。"
-        ),
-        "keepalive_pytorch_cuda_required": ("远端占卡程序使用的 Python 缺少支持 CUDA 的 PyTorch。"),
-        "keepalive_cuda_index_mapping_failed": (
-            "远端占卡程序无法把目标 GPU UUID 映射到当前 CUDA 设备编号。"
-        ),
-        "keepalive_cuda_uuid_not_found": ("远端当前 PCI GPU 清单中找不到目标 GPU UUID。"),
-        "keepalive_helper_incompatible": (
-            "远端占卡 helper 版本或能力不匹配；请先完成该服务器的 helper 升级。"
-        ),
-        "keepalive_helper_unreachable": (
-            "暂时连不上这台服务器的占卡 helper，没有改动任何占卡；稍后重试。"
-        ),
-        "keepalive_attestation_invalid": "远端占卡程序的身份校验未通过；该 GPU 暂不可申请。",
-        "keepalive_outcome_uncertain": "占卡程序返回结果不确定，本次没有分配任务。",
-        "keepalive_adapter_failed": "占卡程序启动或停止失败；下一采集周期会继续尝试。",
-        "keepalive_cleanup_failed": "占卡异常且未能完成清理；请在 APP 中确认该 GPU 的实际状态。",
-        "keepalive_observation_stale": "占卡操作后没有取得完整的新状态；下一采集周期会继续尝试。",
-        "keepalive_observation_incomplete": "占卡操作后没有取得完整的新状态；下一采集周期会继续尝试。",
-        "keepalive_process_missing": "未检测到占卡程序；该卡仍按可用显示，下一采集周期会继续尝试。",
-        "keepalive_process_still_running": "占卡程序仍在运行，本次没有分配任务。",
-        "keepalive_partial_stop": "部分 GPU 未能确认让位；本次没有分配任务。",
-        "gpu_already_assigned": "选中的 GPU 已分给其他任务。",
-        "lease_not_found": "找不到这个 GPU 租约。",
-        "lease_forbidden": "不能操作其他 Agent 的 GPU 租约。",
-        "lease_already_released": "这个 GPU 租约已经结束。",
-        "workload_process_not_observed": "每张已分配 GPU 都检测到新的任务进程后才能完成绑定。",
-        "idempotency_key_required": "本次写操作缺少 idempotency_key。",
-        "endpoint_not_found": "这台服务器已经不在本机资源池中。",
-        "endpoint_has_active_leases": "这台服务器上还有进行中的任务，请先在“任务”页归还后再删除。",
-        "endpoint_keepalive_active": "这台服务器正在占卡，请先结束占卡后再删除。",
-        "endpoint_has_active_allocations": "这台服务器上还有进行中的资源分配，请先结束后再删除。",
-        "group_selection_required": "请先选择服务器分组后再申请 GPU。",
-        "ungrouped_endpoint_required": "未分组申请请选择一台未分组服务器。",
-        "server_group_not_found": "找不到这个服务器分组。",
-        "server_group_exists": "这个服务器分组编号已经存在。",
-        "server_group_has_members": "这个分组下还有服务器，请先解绑后再删除。",
-        "endpoint_workspace_required": "服务器需要工作目录，或加入带默认工作目录的分组。",
-    }
-    if exc.code in messages:
-        return messages[exc.code]
-    if re.search(r"[\u4e00-\u9fff]", exc.message):
-        return exc.message
-    return f"操作未完成（{exc.code}）。"
+        return "Free cards here are kept for this server's queued jobs; retry once they start or are cancelled."
+    return KEEPALIVE_FAILURES.get(exc.code, exc.message)
+
+
+def _keepalive_failure_label(code: str) -> str:
+    return KEEPALIVE_FAILURE_LABELS.get(code, f"操作未完成（{code}）。")
 
 
 def _keepalive_failure_details(code: str | None, details: dict[str, Any]) -> dict[str, Any]:
@@ -289,7 +304,7 @@ def _public_keepalive_result(
     if not isinstance(policy, str) or policy not in {"disabled", "idle_keepalive"}:
         raise BrokerError(
             "invalid_keepalive_protocol",
-            "服务返回了无法识别的空闲占卡策略。",
+            "the service returned an unknown keepalive policy",
             status_code=500,
         )
     desired = keepalive.get("desired")
@@ -297,7 +312,7 @@ def _public_keepalive_result(
     if desired not in {"ON", "OFF"} or actual not in {"ON", "OFF", "ERROR"}:
         raise BrokerError(
             "invalid_keepalive_protocol",
-            "服务返回了无法识别的空闲占卡状态。",
+            "the service returned an unknown keepalive state",
             status_code=500,
         )
     public = {
@@ -647,14 +662,12 @@ def create_app(
                         service.set_keepalive_error,
                         endpoint_id,
                         [gpu_id for gpu_id, _gpu_uuid in start_targets],
-                        _public_error_message(
-                            BrokerError(code, "keepalive start failed", status_code=503)
-                        ),
+                        _keepalive_failure_label(code),
                         cleanup_pending=cleanup_unfinished,
                     )
                     raise BrokerError(
                         code,
-                        "空闲占卡未能启动，将在下一次采集后重试。",
+                        "keepalive did not start; it retries after the next collection",
                         status_code=503,
                         details={"failed_gpu_ids": [gpu_id for gpu_id, _gpu_uuid in start_targets]},
                     )
@@ -737,7 +750,7 @@ def create_app(
                 except AdapterCommandError as exc:
                     raise BrokerError(
                         _keepalive_adapter_failure_code(exc),
-                        "空闲占卡身份校验失败，将在下一次采集后重试。",
+                        "the keepalive identity check failed; it retries after the next collection",
                         status_code=503,
                     ) from None
                 except BrokerError:
@@ -745,7 +758,7 @@ def create_app(
                 except Exception:
                     raise BrokerError(
                         "keepalive_attestation_invalid",
-                        "空闲占卡身份校验失败，将在下一次采集后重试。",
+                        "the keepalive identity check failed; it retries after the next collection",
                         status_code=503,
                     ) from None
             if stops:
@@ -834,7 +847,7 @@ def create_app(
                     if failure_codes == {"keepalive_helper_unreachable"}:
                         raise BrokerError(
                             "keepalive_helper_unreachable",
-                            "暂时连不上这台服务器的占卡 helper，没有改动任何占卡，稍后重试。",
+                            "the server's keepalive helper is unreachable; no keepalive changed, retry later",
                             status_code=503,
                             details=_keepalive_failure_details(
                                 "keepalive_helper_unreachable", {"failed_gpu_ids": failed_gpu_ids}
@@ -843,13 +856,13 @@ def create_app(
                     if failure_codes == {"keepalive_helper_incompatible"}:
                         raise BrokerError(
                             "keepalive_helper_incompatible",
-                            "占卡 helper 版本或能力不匹配，请先完成该服务器的 helper 升级。",
+                            "the server's keepalive helper is out of date; upgrade it first",
                             status_code=503,
                             details={"failed_gpu_ids": failed_gpu_ids},
                         )
                     raise BrokerError(
                         "keepalive_partial_stop",
-                        "已逐卡结束占卡；仍有 GPU 未能确认释放，请确认这些 GPU 上没有运行中的进程后再清理。",
+                        "keepalive stopped card by card, but some GPUs are not confirmed free; check they run nothing before clearing them",
                         status_code=409,
                         details={"failed_gpu_ids": [item["gpu_id"] for item in stop_failures]},
                     )
@@ -971,7 +984,7 @@ def create_app(
                 except BrokerError as exc:
                     raise BrokerError(
                         adapter_code or exc.code,
-                        "占卡 GPU 未能确认释放，本次没有分配任务。",
+                        "keepalive cards were not confirmed free, so nothing was allocated",
                         status_code=503,
                         details=_keepalive_failure_details(
                             adapter_code, {"failed_gpu_ids": targeted_gpu_ids}
@@ -994,7 +1007,7 @@ def create_app(
                     except BrokerError as exc:
                         raise BrokerError(
                             adapter_code or exc.code,
-                            "占卡 GPU 未能确认释放，本次没有分配任务。",
+                            "keepalive cards were not confirmed free, so nothing was allocated",
                             status_code=503,
                             details=_keepalive_failure_details(
                                 adapter_code, {"gpu_id": target["gpu_id"]}
@@ -1003,7 +1016,7 @@ def create_app(
                 if adapter_code is not None:
                     raise BrokerError(
                         adapter_code,
-                        "占卡程序停止失败，本次没有分配任务。",
+                        "keepalive failed to stop, so nothing was allocated",
                         status_code=503,
                         details=_keepalive_failure_details(
                             adapter_code, {"failed_gpu_ids": targeted_gpu_ids}
@@ -1213,164 +1226,53 @@ def create_app(
 
     # ---- the job queue ---------------------------------------------------------
     #
-    # The only place ServerPilot starts and stops a workload: a command handed
-    # to its queue. Each pass first reads back the jobs already started, so
-    # the cards of one that ended are free for the next, then starts the jobs
-    # whose turn has come through the same claim an agent makes.
+    # Each server with queued work runs its own small queue, which starts its
+    # jobs in order whether or not this Mac is awake or in reach. A pass here
+    # gives waiting jobs a server, takes the free cards each queue waits for
+    # through the same claim an agent makes, and syncs every queue: what to
+    # run, stop or give back goes out, and what happened there comes back.
 
-    sleep_guard = SleepGuard()
-
-    async def finish_job(job_id: str, state: str, *, reason: str, exit_code: int | None = None) -> None:
-        await service.in_domain(service.finish_job, job_id, state, reason=reason, exit_code=exit_code)
-
-    async def settle_job(endpoint: Any, flight: dict[str, Any], seen: job_runner.Observed) -> None:
-        job_id = flight["job_id"]
-        stopping = flight["state"] == "stopping"
-        ended_by_itself = "cancelled" if stopping else "lost"
-        if seen.boot_id != flight["boot_id"]:
-            await finish_job(job_id, ended_by_itself, reason="the server restarted while it ran")
+    async def grow_queue(server_id: str) -> None:
+        count = await service.in_domain(service.queue_growth, server_id)
+        if count <= 0:
             return
-        sighting = seen.jobs.get(flight["run_id"])
-        if sighting is None:
-            return
-        if sighting.kind == "exit":
-            code = sighting.value
-            state = "cancelled" if stopping else "succeeded" if code == 0 else "failed"
-            await finish_job(job_id, state, reason=f"exited with code {code}", exit_code=code)
-            return
-        same = sighting.kind == "alive" and flight["start_ticks"] in (None, sighting.value)
-        if not same:
-            await finish_job(job_id, ended_by_itself, reason="its process ended without leaving an exit code")
-            return
-        reported = seen.progress.get(flight["run_id"])
-        if reported is not None:
-            await service.in_domain(service.record_job_progress, job_id, reported[0], reported[1])
-        if stopping:
-            await job_runner.stop(
-                app.state.job_command_runner, endpoint, pid=flight["pid"],
-                boot_id=flight["boot_id"], start_ticks=flight["start_ticks"],
-            )
-            await finish_job(job_id, "cancelled", reason="stopped on request")
-
-    async def adopt_job(flight: dict[str, Any]) -> None:
-        """A job whose cards were claimed but whose start was never heard back.
-
-        Only a pass of this loop launches, so the daemon stopped mid-start.
-        What the launch left on the server says which: a PID means it runs
-        and is taken back; nothing means it never started and goes back in line.
-        """
-
+        lease_id, request, actor = await service.in_domain(service.queue_claim, server_id, count)
         try:
-            endpoint = await service.in_domain(service.collector_endpoint, flight["server_id"])
+            if lease_id is None:
+                await claim_request_now(actor, request, idempotency_key=None, persistent_lease=True)
+            else:
+                await change_cards(actor, lease_id, add_count=count, server_id=server_id)
         except BrokerError as exc:
-            if exc.code in {"endpoint_not_found", "endpoint_not_collectable"}:
-                state = "cancelled" if flight["state"] == "stopping" else "lost"
-                await finish_job(flight["job_id"], state, reason="its server no longer exists")
-                return
-            logger.warning("could not check a starting job on %s", flight["server_id"], exc_info=True)
-            return
+            if exc.code not in RETRYABLE_QUEUE_CLAIM_CODES:
+                logger.warning("the queue on %s could not take cards: %s", server_id, exc)
+
+    async def sync_queue(server_id: str) -> None:
         try:
-            launched = await job_runner.recover(app.state.job_command_runner, endpoint, flight["run_id"])
-        except Exception:
-            logger.warning("could not check a starting job on %s", flight["server_id"], exc_info=True)
+            await grow_queue(server_id)
+            endpoint = await service.in_domain(service.collector_endpoint, server_id)
+            sent = await service.in_domain(service.queue_payload, server_id)
+            reply = await job_runner.sync(app.state.job_command_runner, endpoint, server_id, sent["payload"])
+        except Exception as exc:
+            # The server's queue runs on; this Mac hears what it did next time.
+            logger.warning("could not sync the job queue on %s: %s", server_id, exc)
+            with contextlib.suppress(Exception):
+                await service.in_domain(service.queue_unreachable, server_id, str(exc) or type(exc).__name__)
             return
-        if launched is None:
-            await service.in_domain(service.requeue_unstarted, flight["job_id"])
-            return
-        await service.in_domain(
-            service.job_launched, flight["job_id"], pid=launched.pid, boot_id=launched.boot_id,
-            start_ticks=launched.start_ticks, log_path=launched.log_path,
-        )
-
-    async def watch_jobs() -> None:
-        by_server: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for flight in await service.in_domain(service.jobs_in_flight):
-            if flight["pid"] is None:
-                await adopt_job(flight)
-                continue
-            by_server[flight["server_id"]].append(flight)
-        for server_id, flights in by_server.items():
-            try:
-                endpoint = await service.in_domain(service.collector_endpoint, server_id)
-            except BrokerError as exc:
-                if exc.code in {"endpoint_not_found", "endpoint_not_collectable"}:
-                    for flight in flights:
-                        state = "cancelled" if flight["state"] == "stopping" else "lost"
-                        await finish_job(flight["job_id"], state, reason="its server no longer exists")
-                    continue
-                logger.warning("could not check queued jobs on %s", server_id, exc_info=True)
-                continue
-            try:
-                seen = await job_runner.observe(
-                    app.state.job_command_runner, endpoint,
-                    [(flight["run_id"], flight["pid"]) for flight in flights],
-                )
-            except Exception:
-                # An unreachable server says nothing about its jobs; ask again next pass.
-                logger.warning("could not check queued jobs on %s", server_id, exc_info=True)
-                continue
-            for flight in flights:
-                await settle_job(endpoint, flight, seen)
-
-    async def start_jobs() -> None:
-        for start in await service.in_domain(service.jobs_to_start):
-            job_id = start["job_id"]
-            constraints: dict[str, Any] = {
-                "gpu_count": start["gpu_count"], "same_host": True, "endpoint_ids": [start["server_id"]],
-            }
-            if start["server_group_id"] is not None:
-                constraints["server_group_ids"] = [start["server_group_id"]]
-            request = RequestCreate(
-                project_id=start["project_id"], task_ref=start["task"],
-                purpose=f"queued job {start['task']}"[:1000],
-                duration_seconds=start["duration_seconds"] or UNDECLARED_DURATION_SECONDS,
-                constraints=constraints,
-            )
-            try:
-                claimed = await claim_request_now(
-                    start["actor"], request, idempotency_key=None, persistent_lease=True,
-                )
-            except BrokerError as exc:
-                if exc.code in RETRYABLE_JOB_CLAIM_CODES:
-                    continue
-                await finish_job(job_id, "failed", reason=f"its cards could not be claimed: {exc}")
-                continue
-            launch = await service.in_domain(service.begin_job, job_id, claimed["lease"]["id"])
-            if launch is None:
-                # Cancelled between the plan and the claim.
-                await service.in_domain(
-                    service.release_lease, start["actor"], claimed["lease"]["id"],
-                    reason="workload_abandoned", idempotency_key=None,
-                )
-                continue
-            try:
-                endpoint = await service.in_domain(service.collector_endpoint, launch["endpoint_id"])
-                launched = await job_runner.launch(app.state.job_command_runner, endpoint, **launch["launch"])
-            except Exception as exc:
-                logger.warning("could not start queued job %s", job_id, exc_info=True)
-                await finish_job(job_id, "failed", reason=f"it could not be started: {exc}")
-                continue
-            await service.in_domain(
-                service.job_launched, job_id, pid=launched.pid, boot_id=launched.boot_id,
-                start_ticks=launched.start_ticks, log_path=launched.log_path,
-            )
+        await service.in_domain(service.apply_queue_reply, server_id, sent, reply)
 
     async def dispatch_jobs() -> None:
-        await watch_jobs()
         await service.in_domain(service.settle_queue)
-        await start_jobs()
+        await service.in_domain(service.assign_queued_jobs)
+        servers = await service.in_domain(service.queue_servers)
+        await asyncio.gather(*(sync_queue(server_id) for server_id in servers))
 
     async def job_supervisor() -> None:
-        try:
-            while True:
-                try:
-                    await dispatch_jobs()
-                    sleep_guard.hold(await service.in_domain(service.queue_is_active))
-                except Exception:
-                    logger.exception("job queue pass failed")
-                await asyncio.sleep(JOB_DISPATCH_INTERVAL_SECONDS)
-        finally:
-            sleep_guard.hold(False)
+        while True:
+            try:
+                await dispatch_jobs()
+            except Exception:
+                logger.exception("job queue pass failed")
+            await asyncio.sleep(JOB_DISPATCH_INTERVAL_SECONDS)
 
     @contextlib.asynccontextmanager
     async def lifespan(application: FastAPI):
@@ -1451,7 +1353,7 @@ def create_app(
                 "schema_version": SCHEMA_VERSION,
                 "error": {
                     "code": "validation_error",
-                    "message": "请求内容不完整或格式不正确。",
+                    "message": "the request is incomplete or malformed",
                     "details": jsonable_encoder(exc.errors()),
                 },
             },
@@ -1465,7 +1367,7 @@ def create_app(
             # The startup check cannot reach a client that outlived an upgrade.
             raise BrokerError(
                 "restart_client",
-                "MCP 客户端版本与控制面不一致，请重启客户端",
+                "the MCP client's version differs from the control plane; restart the client",
                 status_code=426,
                 details={"client_version": client_version, "server_version": __version__},
             )
@@ -1663,7 +1565,7 @@ def create_app(
         if not holding["mine"]:
             if not body.take_over:
                 raise BrokerError(
-                    "task_already_held", "这个任务已有租约", status_code=409,
+                    "task_already_held", "this task already holds cards", status_code=409,
                     details={"gpu_count": holding["gpu_count"], "held_by_you": False},
                 )
             await service.in_domain(
@@ -1681,7 +1583,7 @@ def create_app(
             return {"lease": view["lease"], "existing": True}
         if not body.change:
             raise BrokerError(
-                "task_already_held", "这个任务已有租约，卡数不同", status_code=409,
+                "task_already_held", "this task already holds a different number of cards", status_code=409,
                 details={"gpu_count": holding["gpu_count"], "held_by_you": True},
             )
         if wanted > 0:
@@ -1692,7 +1594,7 @@ def create_app(
         idle = await service.in_domain(service.idle_card_ids, lease_id)
         if len(idle) < -wanted:
             raise BrokerError(
-                "card_in_use", "空闲的卡不够归还", status_code=409,
+                "card_in_use", "not enough idle cards to return", status_code=409,
                 details={"idle_cards": len(idle), "to_return": -wanted},
             )
         return await change_cards(actor, lease_id, remove_gpu_ids=idle[:-wanted])
@@ -1714,7 +1616,7 @@ def create_app(
                 )
                 if elsewhere is not None:
                     raise BrokerError(
-                        "takeover_project_mismatch", "这个任务属于其他项目，不能接管",
+                        "takeover_project_mismatch", "this task belongs to another project and cannot be taken over",
                         status_code=409, details=elsewhere,
                     )
             constraints: dict[str, Any] = {"gpu_count": body.gpu_count, "same_host": True}

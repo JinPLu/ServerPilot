@@ -1040,7 +1040,8 @@ public struct GPURecord: Identifiable, Equatable, Sendable {
         let lease = raw["lease"] as? [String: Any] ?? [:]
         self.leaseID = lease.string("id")
         self.owner = lease.string("actor_id")
-        self.taskReference = lease.string("task_ref")
+        // A queue's hold names no task of anyone's; say what it is for.
+        self.taskReference = lease.string("queue_server_id") == nil ? lease.string("task_ref") : "排队作业预留"
         let suppliedPublicStatus = raw.string("public_status")?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         self.publicStatus = suppliedPublicStatus?.isEmpty == false ? suppliedPublicStatus : nil
@@ -1538,6 +1539,9 @@ public struct LeaseRecord: Identifiable, Equatable, Sendable {
     public let purpose: String?
     /// What the holder said it would take; nil when it said nothing.
     public let declaredDurationSeconds: Int?
+    /// The server whose job queue holds these cards to start its next jobs
+    /// on; such a hold is drawn with the queue, never as somebody's task.
+    public let queueServerID: String?
 
     public init?(raw: [String: Any]) {
         guard let id = raw.string("id"), let actorID = raw.string("actor_id"), let projectID = raw.string("project_id") else {
@@ -1565,6 +1569,7 @@ public struct LeaseRecord: Identifiable, Equatable, Sendable {
         self.taskReference = raw.string("task_ref")
         self.purpose = raw.string("purpose")
         self.declaredDurationSeconds = raw["duration_declared"] as? Bool == true ? raw.optionalInt("duration_seconds") : nil
+        self.queueServerID = raw.string("queue_server_id")
     }
 
     public var gpuCount: Int {

@@ -174,7 +174,7 @@ private struct AppSidebar: View {
 
     private var activeTaskCount: Int {
         let jobLeaseIDs = Set(store.snapshot.jobs.compactMap(\.leaseID))
-        let nonJobLeases = store.snapshot.leases.filter { !jobLeaseIDs.contains($0.id) }.count
+        let nonJobLeases = store.snapshot.leases.filter { !jobLeaseIDs.contains($0.id) && $0.queueServerID == nil }.count
         let activeJobs = store.snapshot.jobs.filter { $0.isRunning || $0.isQueued }.count
         return nonJobLeases + activeJobs
     }

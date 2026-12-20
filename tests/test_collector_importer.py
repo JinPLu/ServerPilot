@@ -521,7 +521,7 @@ def test_server_script_parser_accepts_optional_scheduler_block_fields() -> None:
         "max_gpus_per_lease": 8,
         "cpu_cores_per_gpu": 8,
         "memory_mib_per_gpu": 16384,
-        "note": "按需申请，不排队",
+        "note": "allocated on demand; requests never queue",
     }
     observation = parse_server_script_snapshot(
         json.dumps(probe_bundle(snapshot)),

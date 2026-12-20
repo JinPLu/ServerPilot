@@ -682,10 +682,12 @@ ACTIVE_JOB_STATES = ("queued", "starting", "running", "stopping")
 class Job(Base):
     """A command handed to ServerPilot to run, unattended, when its cards are free.
 
-    While it runs it holds an ordinary workload lease whose owner is the job
-    (``job:<id>``), so admission, keepalive yielding and the audit trail are
-    the lease's; only starting the command, watching it and returning the
-    cards when it exits are the job's.
+    Each job goes to one server's queue, which starts it there in its turn,
+    whether or not this Mac is reachable. While it runs it holds an ordinary
+    workload lease whose owner is the job (``job:<id>``), made from cards of
+    that server's queue lease (``queue:<server>``) and handed back to it when
+    the job ends, so admission, keepalive yielding and the audit trail stay
+    the lease's.
     """
 
     __tablename__ = "jobs"
@@ -747,3 +749,23 @@ class Job(Base):
     reported_progress_text: Mapped[str | None] = mapped_column(String(120))
     #: Why it ended, in the words the App shows.
     end_reason: Mapped[str | None] = mapped_column(String(500))
+    #: What its server's queue was last handed, as a hash; null until then.
+    delivered_hash: Mapped[str | None] = mapped_column(String(64))
+    #: A server it is being moved to, once its own server confirms it never started.
+    moving_to: Mapped[str | None] = mapped_column(String(128))
+
+
+class ServerQueue(Base):
+    """What this Mac last heard from one server's job queue.
+
+    The queue runs on the server and keeps a record of what happened there;
+    ``journal_seq`` is how far into that record this Mac has read, so each
+    event is applied once however often the server says it again.
+    """
+
+    __tablename__ = "server_queues"
+
+    endpoint_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    journal_seq: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    sync_error: Mapped[str | None] = mapped_column(String(500))

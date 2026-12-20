@@ -135,7 +135,7 @@ def test_a_sealed_version_without_its_tag_is_an_unpublished_seal() -> None:
 
     assert heading == "2.0.0 - 2026-08-28"
     assert message is not None
-    assert "版本已封条目但未发布" in message
+    assert "version sealed but not published" in message
     assert "v2.0.0" in message
     assert "git tag v2.0.0" in message
 

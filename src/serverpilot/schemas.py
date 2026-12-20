@@ -578,7 +578,7 @@ class JobSpec(StrictModel):
     )
     duration_seconds: int | None = Field(
         default=None, ge=60, le=60 * 60 * 24 * 30,
-        description="How long it runs; without it the job never fills a gap ahead of others",
+        description="How long it runs; only estimates when the jobs behind it start",
     )
     server_group_id: str | None = Field(default=None, description="A group from gpu_status(); required when servers are grouped")
     server_id: str | None = Field(default=None, description="One server, only when it must run there (its data or container lives there)")

@@ -653,7 +653,7 @@ def _next_step(code: str, details: dict[str, Any]) -> dict[str, Any] | None:
         if details.get("reason") == "reserved_for_queue":
             return {
                 "tool": "gpu_apply",
-                "args": "pass duration_seconds to fit before a queued job starts, or repeat after retry_after_seconds",
+                "args": "a server's queued jobs wait for these cards; repeat after retry_after_seconds, or queue this run",
             }
         if details.get("reason") == "insufficient_host_resources":
             return {

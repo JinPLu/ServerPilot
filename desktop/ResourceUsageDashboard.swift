@@ -11,7 +11,7 @@ struct ResourceUsageDashboard: View {
 
     private var ordered: [LeaseRecord] {
         store.snapshot.leases
-            .filter { !jobLeaseIDs.contains($0.id) }
+            .filter { !jobLeaseIDs.contains($0.id) && $0.queueServerID == nil }
             .sorted { ($0.issuedAt ?? "") > ($1.issuedAt ?? "") }
     }
 
@@ -28,6 +28,15 @@ struct ResourceUsageDashboard: View {
     }
     private var succeededTodayCount: Int { endedJobs.filter { $0.state == "succeeded" }.count }
     private var failedTodayCount: Int { endedJobs.filter { ["failed", "lost"].contains($0.state) }.count }
+
+    /// Since when this Mac has not heard from the queue it heard from longest ago.
+    private var queueNotice: String {
+        let base = "排队作业由各服务器自己按顺序启动，这台 Mac 合盖或离开内网时照常运行"
+        let active = queuedJobs + runningJobs
+        guard let oldest = active.compactMap(\.syncedAt).min(),
+              Date().timeIntervalSince(oldest) >= 120 else { return base + "。" }
+        return base + "；最近一次同步在 " + oldest.formatted(date: .omitted, time: .shortened) + "，回来后补上进度。"
+    }
 
     private var heldCards: Int { store.snapshot.leases.reduce(0) { $0 + $1.gpuCount } }
 
@@ -63,8 +72,8 @@ struct ResourceUsageDashboard: View {
                                 }
                             }
                             if !queuedJobs.isEmpty || !runningJobs.isEmpty {
-                                // The queue runs in this Mac's ServerPilot, not on the servers.
-                                Label("有作业在排队或运行时，ServerPilot 会让这台 Mac 保持唤醒；合盖或关机时队列暂停，醒来后继续。", systemImage: "moon.zzz")
+                                // Each server starts its own queued jobs; this Mac only hears back.
+                                Label(queueNotice, systemImage: "server.rack")
                                     .font(Typography.annotation)
                                     .foregroundStyle(DesignTokens.mutedInk)
                             }

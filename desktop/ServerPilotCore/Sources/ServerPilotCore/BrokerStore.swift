@@ -1815,6 +1815,58 @@ public final class BrokerStore: ObservableObject {
             return "部分 GPU 未能确认让位；本次没有分配任务。"
         case "gpu_already_assigned":
             return "选中的 GPU 已分给其他任务。"
+        case "held_by_queue":
+            return "这些卡属于排队作业：在任务页取消作业即可归还。"
+        case "lease_not_found":
+            return "找不到这个任务的租约。"
+        case "lease_forbidden":
+            return "不能操作其他 Agent 的任务。"
+        case "lease_already_released", "lease_ended":
+            return "这个任务已经结束。"
+        case "release_reason_required":
+            return "归还时需要说明原因。"
+        case "plugin_release_failed":
+            return "归还结果待确认，分配仍保留。"
+        case "operator_client_required", "operator_role_required":
+            return "这个操作只能在本机 App 中由人完成。"
+        case "lease_endpoint_mismatch":
+            return "这个任务在这台服务器上没有占用 GPU。"
+        case "conflict_observation_stale":
+            return "需要一次完整且最新的服务器采集后才能释放空闲占用。"
+        case "conflict_observation_incomplete":
+            return "最新采集没有完整覆盖这张 GPU，暂不释放占用。"
+        case "empty_workload_lease_required", "lease_has_no_resources":
+            return "这个任务已经没有可以清理的 GPU。"
+        case "allocation_not_confirmed_idle":
+            return "尚未确认整个分配持续空闲。"
+        case "lease_recently_live", "lease_holder_recently_alive":
+            return "这个任务的持有者最近还在运行或发过心跳；分阶段任务两批之间本来就没有进程，请稍后再试，或让持有者自己归还。"
+        case "conflict_process_present":
+            return "仍观察到运行中的进程，不能释放这张 GPU 的占用。"
+        case "connection_management_unavailable":
+            return "这个提供方不管理连接。"
+        case "job_not_found":
+            return "找不到这个排队作业，可能已经结束。"
+        case "job_forbidden":
+            return "这个排队作业属于其他项目。"
+        case "server_group_exists":
+            return "这个服务器分组编号已经存在。"
+        case "endpoint_workspace_required":
+            return "服务器需要工作目录，或加入带默认工作目录的分组。"
+        case "keepalive_helper_incompatible":
+            return "远端占卡 helper 版本或能力不匹配；请先完成该服务器的 helper 升级。"
+        case "keepalive_helper_unreachable":
+            return "暂时连不上这台服务器的占卡 helper，没有改动任何占卡；稍后重试。"
+        case "keepalive_attestation_invalid":
+            return "远端占卡程序的身份校验未通过；该 GPU 暂不可申请。"
+        case "keepalive_observation_failed":
+            return "占卡操作后没有取得完整的新状态；下一采集周期会继续尝试。"
+        case "invalid_keepalive_protocol":
+            return "服务返回了无法识别的占卡状态；请更新 ServerPilot。"
+        case "body_too_large":
+            return "请求内容过大。"
+        case "rate_limited":
+            return "操作太频繁，请一分钟后再试。"
         default:
             return fallback.range(of: "[\\u{4e00}-\\u{9fff}]", options: .regularExpression) != nil
                 ? fallback

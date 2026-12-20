@@ -1,0 +1,298 @@
+"""The queue a server runs by itself: order, cards, retries, stops and the event record."""
+
+from __future__ import annotations
+
+import base64
+import json
+from pathlib import Path
+
+import pytest
+
+from serverpilot import job_runner, queue_runner
+
+
+class FakeHost(queue_runner.Host):
+    def __init__(self, home: Path) -> None:
+        self._home = home
+        self.clock = 1_000.0
+        self.boot = "boot-1"
+        self.alive: dict[int, int] = {}
+        self.next_pid = 100
+        self.spawned: list[dict] = []
+        self.signals: list[tuple[int, str]] = []
+        self.runner_starts = 0
+
+    def now(self) -> float:
+        return self.clock
+
+    def home(self) -> str:
+        return str(self._home)
+
+    def boot_id(self) -> str:
+        return self.boot
+
+    def start_ticks(self, pid):
+        return self.alive.get(int(pid))
+
+    def spawn(self, argv, cwd, env, log_path):
+        self.next_pid += 1
+        self.alive[self.next_pid] = 5_000 + self.next_pid
+        self.spawned.append({"pid": self.next_pid, "argv": argv, "cwd": cwd, "env": env, "log": log_path})
+        return self.next_pid
+
+    def signal_group(self, pid, name):
+        self.signals.append((int(pid), name))
+
+    def reap(self):
+        return None
+
+    def start_runner(self, root):
+        self.runner_starts += 1
+
+    def finish(self, job: str, attempt: int, code: int, at: float | None = None) -> None:
+        run_dir = self._home / ".serverpilot" / "jobs" / f"{job}-{attempt}"
+        (run_dir / "exit").write_text(f"{code} {at if at is not None else self.clock}\n")
+        pid = next(item["pid"] for item in self.spawned if item["argv"][-1] == str(run_dir))
+        self.alive.pop(pid, None)
+
+    def die(self, job: str, attempt: int) -> None:
+        run_dir = self._home / ".serverpilot" / "jobs" / f"{job}-{attempt}"
+        pid = next(item["pid"] for item in self.spawned if item["argv"][-1] == str(run_dir))
+        self.alive.pop(pid, None)
+
+
+@pytest.fixture
+def queue(tmp_path: Path):
+    home = tmp_path / "home"
+    (home / "work").mkdir(parents=True)
+    root = home / ".serverpilot" / "queue" / "gpu-a"
+    root.mkdir(parents=True)
+    host = FakeHost(home)
+
+    def sync(**payload):
+        return queue_runner.sync(str(root), payload, host)
+
+    return host, root, sync
+
+
+def cards(*ordinals: int) -> list[dict]:
+    return [{"uuid": f"GPU-{index}", "ordinal": index} for index in ordinals]
+
+
+def spec(job: str, order: int, gpu_min: int = 1, gpu_max: int | None = None, **extra) -> dict:
+    value = {
+        "job": job, "task": f"task-{job}", "command": f"python train.py --run {job}", "cwd": None,
+        "log": f"task-{job}-{job[:8]}.log", "gpu_min": gpu_min, "gpu_max": gpu_max or gpu_min,
+        "attempt": 1, "retries": 0, "after": [], "order": order,
+    }
+    value.update(extra)
+    return value
+
+
+def kinds(reply: dict) -> list[tuple[str, str]]:
+    return [(event["kind"], event["job"]) for event in reply["events"]]
+
+
+def test_jobs_start_strictly_in_order_on_the_queue_cards(queue) -> None:
+    host, _root, sync = queue
+    reply = sync(cards=cards(0, 1), put=[spec("a", 1), spec("b", 2, gpu_min=2), spec("c", 3)])
+
+    # b needs both cards and a holds one: c, behind it, does not go first.
+    assert kinds(reply) == [("started", "a")]
+    assert reply["pending"] == ["b", "c"]
+    assert reply["runner"] == "started" and host.runner_starts == 1
+    assert reply["events"][0]["cards"] == ["GPU-0"]
+
+    host.clock += 60
+    host.finish("a", 1, 0, at=1_030.0)
+    reply = sync(ack=reply["events"][-1]["seq"])
+    assert kinds(reply) == [("ended", "a"), ("started", "b")]
+    ended = reply["events"][0]
+    assert ended["state"] == "succeeded" and ended["at"] == 1_030.0 and ended["retry"] is False
+    assert reply["events"][1]["cards"] == ["GPU-0", "GPU-1"]
+
+    host.finish("b", 1, 0)
+    reply = sync(ack=reply["events"][-1]["seq"])
+    assert kinds(reply) == [("ended", "b"), ("started", "c")]
+
+
+def test_a_job_runs_with_its_cards_working_directory_and_log(queue, tmp_path: Path) -> None:
+    host, _root, sync = queue
+    work = str(tmp_path / "home" / "work")
+    sync(cards=cards(2, 3, 5), put=[spec("a", 1, gpu_min=1, gpu_max=2, cwd=work)])
+
+    launched = host.spawned[0]
+    run_dir = tmp_path / "home" / ".serverpilot" / "jobs" / "a-1"
+    assert launched["argv"][:3] == ["sh", "-c", queue_runner.WRAPPER]
+    assert launched["cwd"] == work
+    assert launched["env"]["CUDA_VISIBLE_DEVICES"] == "2,3"
+    assert launched["env"]["SERVERPILOT_GPU_COUNT"] == "2"
+    assert launched["env"]["CUDA_DEVICE_ORDER"] == "PCI_BUS_ID"
+    assert launched["env"]["SERVERPILOT_PROGRESS_FILE"] == str(run_dir / "progress")
+    assert launched["log"] == f"{work}/serverpilot-logs/task-a-a.log"
+    assert (run_dir / "run.sh").read_text() == "python train.py --run a"
+
+
+def test_a_failed_job_with_retries_goes_back_in_its_place(queue) -> None:
+    host, _root, sync = queue
+    sync(cards=cards(0), put=[spec("a", 1, retries=1), spec("b", 2)])
+    host.finish("a", 1, 3)
+    reply = sync()
+
+    ended = next(event for event in reply["events"] if event["kind"] == "ended")
+    assert ended["state"] == "failed" and ended["code"] == 3 and ended["retry"] is True
+    started = [event for event in reply["events"] if event["kind"] == "started"]
+    assert [(event["job"], event["attempt"], event["run"]) for event in started] == [("a", 1, "a-1"), ("a", 2, "a-2")]
+
+    host.finish("a", 2, 3)
+    reply = sync(ack=reply["events"][-1]["seq"])
+    assert kinds(reply) == [("ended", "a"), ("started", "b")]
+    assert reply["events"][0]["retry"] is False
+
+
+def test_a_job_whose_predecessor_failed_is_skipped_and_the_line_moves_on(queue) -> None:
+    host, _root, sync = queue
+    sync(cards=cards(0), put=[
+        spec("a", 1), spec("b", 2, after=[{"job": "a", "task": "task-a"}]), spec("c", 3),
+    ])
+    host.finish("a", 1, 1)
+    reply = sync()
+
+    skipped = next(event for event in reply["events"] if event["job"] == "b" and event["kind"] == "ended")
+    assert skipped["state"] == "skipped" and skipped["reason"] == "task-a did not succeed"
+    assert ("started", "c") in kinds(reply)
+
+
+def test_a_job_the_mac_skips_leaves_the_line(queue) -> None:
+    _host, _root, sync = queue
+    sync(put=[spec("a", 1), spec("b", 2)])
+    reply = sync(cards=cards(0), skip={"a": "task-x did not succeed", "ghost": "gone"})
+
+    skipped = next(event for event in reply["events"] if event["job"] == "a" and event["kind"] == "ended")
+    assert skipped["state"] == "skipped" and skipped["reason"] == "task-x did not succeed"
+    assert ("started", "b") in kinds(reply)
+
+
+def test_a_waiting_dependency_holds_the_line(queue) -> None:
+    host, _root, sync = queue
+    reply = sync(cards=cards(0, 1), put=[
+        spec("a", 1), spec("b", 2, after=[{"job": "a", "task": "task-a"}]), spec("c", 3),
+    ])
+    assert kinds(reply) == [("started", "a")]
+    host.finish("a", 1, 0)
+    reply = sync()
+    assert kinds(reply)[-2:] == [("started", "b"), ("started", "c")]
+
+
+def test_stopping_a_waiting_job_and_a_running_one(queue) -> None:
+    host, _root, sync = queue
+    sync(cards=cards(0), put=[spec("a", 1), spec("b", 2)])
+    reply = sync(stop=["b", "a", "ghost"])
+
+    cancelled = next(event for event in reply["events"] if event["job"] == "b" and event["kind"] == "ended")
+    assert cancelled["state"] == "cancelled" and cancelled["reason"] == "cancelled before it started"
+    pid = host.spawned[0]["pid"]
+    assert host.signals == [(pid, "TERM")]
+    assert reply["unknown"] == ["ghost"]
+
+    host.clock += queue_runner.TERM_GRACE_SECONDS
+    sync()
+    assert host.signals == [(pid, "TERM"), (pid, "KILL")]
+    host.die("a", 1)
+    reply = sync()
+    ended = [event for event in reply["events"] if event["job"] == "a" and event["kind"] == "ended"]
+    assert ended[-1]["state"] == "cancelled" and ended[-1]["retry"] is False
+
+
+def test_taking_a_job_back_only_while_it_waits(queue) -> None:
+    host, _root, sync = queue
+    sync(cards=cards(0), put=[spec("a", 1), spec("b", 2)])
+    reply = sync(remove=["a", "b"])
+    assert reply["removed"] == ["b"] and reply["kept"] == ["a"]
+    assert reply["pending"] == []
+
+
+def test_the_cards_a_running_job_uses_stay_until_it_ends(queue) -> None:
+    host, _root, sync = queue
+    sync(cards=cards(0, 1), put=[spec("a", 1)])
+    reply = sync(cards=[])
+    assert reply["cards"] == ["GPU-0"]
+    host.finish("a", 1, 0)
+    reply = sync(cards=[])
+    assert reply["cards"] == []
+    assert reply["runner"] == "idle"
+
+
+def test_read_events_are_forgotten_and_the_count_goes_on(queue) -> None:
+    host, root, sync = queue
+    reply = sync(cards=cards(0), put=[spec("a", 1)])
+    first = reply["events"][-1]["seq"]
+    host.finish("a", 1, 0)
+    reply = sync(ack=first)
+    assert [event["seq"] for event in reply["events"]] == [first + 1]
+    reply = sync(ack=first + 1)
+    assert reply["events"] == []
+    sync(put=[spec("b", 2)])
+    assert queue_runner.Queue(str(root), host).events()[0]["seq"] == first + 2
+
+
+def test_a_restarted_server_loses_the_running_job_and_retries_it(queue) -> None:
+    host, _root, sync = queue
+    sync(cards=cards(0), put=[spec("a", 1, retries=1)])
+    host.boot = "boot-2"
+    host.alive.clear()
+    reply = sync()
+    ended = next(event for event in reply["events"] if event["kind"] == "ended")
+    assert ended["state"] == "lost" and ended["reason"] == "the server restarted while it ran"
+    assert ended["retry"] is True
+    assert kinds(reply)[-1] == ("started", "a")
+
+
+def test_an_adopted_job_is_watched_like_its_own(queue) -> None:
+    host, _root, sync = queue
+    host.alive[77] = 1234
+    run_dir = Path(host.home()) / ".serverpilot" / "jobs" / "old-1"
+    run_dir.mkdir(parents=True)
+    record = {**spec("old", 0), "run": "old-1", "pid": 77, "boot": "boot-1", "ticks": 1234,
+              "cards": ["GPU-0"], "log": "/w/serverpilot-logs/old.log", "started": 900.0}
+    reply = sync(cards=cards(0, 1), adopt=[record], put=[spec("b", 1, gpu_min=2)])
+    # Adopted jobs are already known to the Mac, so they are not announced.
+    assert kinds(reply) == []
+    assert reply["running"] == ["old"]
+    (run_dir / "exit").write_text("0\n")
+    host.alive.pop(77)
+    reply = sync()
+    assert kinds(reply) == [("ended", "old"), ("started", "b")]
+
+
+def test_progress_is_read_from_the_last_line(queue) -> None:
+    host, _root, sync = queue
+    sync(cards=cards(0), put=[spec("a", 1)])
+    run_dir = Path(host.home()) / ".serverpilot" / "jobs" / "a-1"
+    (run_dir / "progress").write_text("10/100\n57/100 epochs\n")
+    assert sync()["progress"] == {"a": "57/100 epochs"}
+
+
+def test_the_loop_ends_when_nothing_waits_or_runs(queue, monkeypatch: pytest.MonkeyPatch) -> None:
+    host, root, sync = queue
+    sync(cards=cards(0), put=[spec("a", 1)])
+    host.finish("a", 1, 0)
+    monkeypatch.setattr(queue_runner.time, "sleep", lambda _seconds: None)
+    assert queue_runner.run(str(root), host) == 0
+    # The loop let go of its lock, so the next sync starts a new one.
+    reply = sync(put=[spec("b", 2)])
+    assert reply["runner"] == "started"
+
+
+def test_the_mac_side_commands_carry_the_runner_and_the_payload() -> None:
+    install = job_runner.install_command("server-10-1-2-3-p22")
+    encoded = install.split("printf '%s' ", 1)[1].split(" ", 1)[0]
+    assert base64.b64decode(encoded).decode() == job_runner.RUNNER_SOURCE
+    assert '"$HOME/.serverpilot/queue/server-10-1-2-3-p22"' in install
+
+    payload = {"put": [spec("a", 1)], "ack": 3}
+    command = job_runner.sync_command("server-10-1-2-3-p22", payload)
+    assert job_runner.RUNNER_VERSION in command
+    encoded = command.rsplit(" ", 1)[1]
+    assert json.loads(base64.b64decode(encoded)) == payload
+    assert job_runner.parse_reply('noise\n{"runner": "idle"}') == {"runner": "idle"}

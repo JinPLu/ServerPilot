@@ -89,14 +89,17 @@ The MCP surface is exactly four tools:
 - 📋 `gpu_queue` — hand over a batch of commands to run unattended, each when its cards are free
 - 🧹 `gpu_release` — return a task's cards, all of them or some, or cancel or stop a queued job
 
-ServerPilot starts a queued job on the server as the SSH login account, with
-`CUDA_VISIBLE_DEVICES` and `SERVERPILOT_GPU_COUNT` set and its output in
-`serverpilot-logs/` under the working directory; when the process exits it
-records success or failure from the exit code, returns the cards and starts the
-next. A job can wait for others with `after` and rerun a failure with `retries`.
+Each server with queued work runs a small queue of its own, which ServerPilot
+installs under `~/.serverpilot/queue/` and which runs only while there is work
+(it needs `python3`). It starts the jobs in order as the SSH login account, with
+`CUDA_VISIBLE_DEVICES` and `SERVERPILOT_GPU_COUNT` set and output in
+`serverpilot-logs/` under the working directory, records success or failure from
+the exit code and starts the next, also while your Mac sleeps or is off the
+network; the Mac catches up, with the server's own times, when it is back.
+A job can wait for others with `after` and rerun a failure with `retries`.
 Independent single-card runs spread over every free card at once; a job
-with `max_gpus` takes as many cards as one server has free; a short job that
-declares its duration fills a gap, but never delays a bigger job ahead of it.
+with `max_gpus` takes as many cards as one server has free; a server that runs
+out of work takes a job still waiting on another server it may run.
 The app's Tasks page draws each server as a Gantt chart, with progress on
 running jobs and waiting jobs where the plan puts them.
 

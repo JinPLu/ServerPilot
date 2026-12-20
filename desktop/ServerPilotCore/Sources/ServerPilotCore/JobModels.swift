@@ -34,6 +34,8 @@ public struct JobRecord: Identifiable, Equatable, Sendable {
     /// Which run this is; above one means an earlier run failed and it was queued again.
     public let attempt: Int
     public let retries: Int
+    /// When this Mac last heard from the server whose queue has the job.
+    public let syncedAt: Date?
 
     public init?(raw: [String: Any]) {
         guard let id = raw.string("job_id"), let task = raw.string("task"), let projectID = raw.string("project_id") else {
@@ -67,6 +69,7 @@ public struct JobRecord: Identifiable, Equatable, Sendable {
         self.waitingFor = raw["waiting_for"] as? [String] ?? []
         self.attempt = raw.optionalInt("attempt") ?? 1
         self.retries = raw.optionalInt("retries") ?? 0
+        self.syncedAt = JobRecord.date(raw.string("synced_at"))
     }
 
     public var isQueued: Bool { state == "queued" }
@@ -172,7 +175,8 @@ public struct TaskLane: Identifiable, Equatable, Sendable {
         let jobsByLease = Dictionary(jobs.compactMap { job in job.leaseID.map { ($0, job) } }, uniquingKeysWith: { first, _ in first })
         var blocksByServer: [String: [Block]] = [:]
 
-        for lease in leases {
+        // A queue's idle hold is where its waiting jobs are drawn, so it is not drawn itself.
+        for lease in leases where lease.queueServerID == nil {
             let held = lease.gpuIDs.compactMap { gpusByID[$0] }
             let job = jobsByLease[lease.id]
             for (server, cards) in Dictionary(grouping: held, by: \.endpointID) {

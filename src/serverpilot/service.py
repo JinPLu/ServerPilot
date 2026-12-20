@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import hashlib
 import logging
 import math
 import random
@@ -32,10 +33,12 @@ from serverpilot.config import (
 )
 from serverpilot.database import Database
 from serverpilot.freshness import Freshness, freshness_of
-from serverpilot.job_planner import FOREVER as JOB_PLAN_FOREVER
-from serverpilot.job_planner import Plan, QueuedJob
+from serverpilot.job_planner import Estimate, QueuedJob
 from serverpilot.job_planner import Server as PlannedServer
-from serverpilot.job_planner import plan as plan_jobs
+from serverpilot.job_planner import estimate as estimate_jobs
+from serverpilot.job_runner import PAYLOAD_BUDGET_BYTES
+from serverpilot.job_runner import log_name as job_log_name
+from serverpilot.job_runner import parse_progress as parse_job_progress
 from serverpilot.keepalive_protocol import KeepaliveTargets
 from serverpilot.models import (
     Actor,
@@ -63,6 +66,7 @@ from serverpilot.models import (
     Revision,
     RuntimeSetting,
     ServerGroup,
+    ServerQueue,
     TelemetryCurrent,
     TelemetrySnapshot,
     WorkloadBinding,
@@ -99,8 +103,12 @@ LEASE_CHANGE_ACTIONS = (
 )
 #: A direct lease has no deadline, so saying how long it runs is optional.
 UNDECLARED_DURATION_SECONDS = 60 * 60 * 24 * 30
-#: A queued job's lease is held by the job itself, as ``job:<id>``.
+#: A running queued job's cards are held by the job itself, as ``job:<id>``.
 JOB_LEASE_OWNER_PREFIX = "job:"
+#: The cards a server's queue may start its next jobs on, held as ``queue:<server>``.
+QUEUE_LEASE_OWNER_PREFIX = "queue:"
+#: The project those queue leases belong to; no claimant may use it.
+QUEUE_PROJECT_ID = "serverpilot-queue"
 #: How long an ended job stays in the views.
 JOB_RECENT_SECONDS = 60 * 60 * 24
 ETA_SAMPLE_DAYS = 30
@@ -1517,7 +1525,7 @@ class BrokerService:
         endpoint = await self.in_domain(self.collector_endpoint, endpoint_id)
         plugin = await asyncio.to_thread(get_plugin, endpoint.observation_profile)
         if plugin is None or "connect" not in plugin.capabilities:
-            raise BrokerError("connection_management_unavailable", "此提供方未声明连接管理能力", status_code=409)
+            raise BrokerError("connection_management_unavailable", "this provider does not manage connections", status_code=409)
         async with self._connection_locks.setdefault(endpoint_id, asyncio.Lock()):
             def intent(session: Session) -> None:
                 now = utcnow()
@@ -1541,7 +1549,7 @@ class BrokerService:
         def operation(session: Session) -> dict[str, Any]:
             endpoint = session.get(Endpoint, endpoint_id)
             if endpoint is None:
-                raise BrokerError("endpoint_not_found", "找不到服务器", status_code=404)
+                raise BrokerError("endpoint_not_found", "no such server", status_code=404)
             return self.envelope(session, self._connection_dict(session, endpoint))
         return self._read(operation)
 
@@ -1753,14 +1761,14 @@ class BrokerService:
         if not candidates:
             return None
         if len(candidates) != 1:
-            raise BrokerError("provider_selection_ambiguous", "该组包含多个分配提供方，当前无法唯一选择", status_code=409)
+            raise BrokerError("provider_selection_ambiguous", "this group has more than one allocation provider, so none can be chosen", status_code=409)
         endpoint, plugin = candidates[0]
         if request_data.duration_seconds == UNDECLARED_DURATION_SECONDS:
             # A cluster ends the job at this limit, so nothing can stand in for it.
-            raise BrokerError("duration_required", "集群任务需要声明时长，到时作业会被终止", status_code=422)
+            raise BrokerError("duration_required", "cluster jobs need duration_seconds; the job ends when it runs out", status_code=422)
         maximum = plugin.limits["max_lease_seconds"]
         if maximum is not None and request_data.duration_seconds > maximum:
-            raise BrokerError("duration_exceeds_provider_limit", "任务时长超过提供方硬时限", status_code=422,
+            raise BrokerError("duration_exceeds_provider_limit", "duration_seconds exceeds the provider's hard limit", status_code=422,
                               details={"max_lease_seconds": maximum})
         async with self._provider_operation_locks.setdefault(endpoint.id, asyncio.Lock()):
             def prepare(session: Session) -> tuple[dict[str, Any] | None, str, bool]:
@@ -1798,12 +1806,12 @@ class BrokerService:
                     existing = None
                 if existing:
                     if json_load(existing.request_json) != request_data.model_dump(mode="json"):
-                        raise BrokerError("idempotency_conflict", "同一申请标识对应不同需求", status_code=409)
+                        raise BrokerError("idempotency_conflict", "this idempotency key was already used for a different request", status_code=409)
                     if existing.lease_id:
                         lease = session.get(Lease, existing.lease_id)
                         return {"lease": self._lease_dict(session, lease), "snapshot_revision": self._revision(session)}, "", False
                     if existing.state in {"failed", "released", "expired"}:
-                        raise BrokerError("allocation_attempt_ended", "这次申请已结束，请使用新的申请标识", status_code=409)
+                        raise BrokerError("allocation_attempt_ended", "this request has ended; use a new idempotency key", status_code=409)
                     return None, existing.id, False
                 gpu_usage, lease_usage = self._project_usage(session)
                 blocked = self._project_can_allocate(session, project, constraints, gpu_usage, lease_usage)
@@ -1830,7 +1838,7 @@ class BrokerService:
                     observed = parse_server_script_snapshot(raw, endpoint_id=endpoint.id, observed_at=utcnow())
                     await self.in_domain(self.ingest_observation, observed)
                 except (PluginError, ValueError) as exc:
-                    raise BrokerError("allocation_unconfirmed", "原申请结果待确认，未再次申请", status_code=409,
+                    raise BrokerError("allocation_unconfirmed", "the earlier request's outcome is unconfirmed, so it was not sent again", status_code=409,
                                       details={"allocation_id": allocation_id}) from exc
                 def recovered(session: Session) -> dict[str, Any] | None:
                     allocation = session.get(ResourceAllocation, allocation_id)
@@ -1839,7 +1847,7 @@ class BrokerService:
                     return None
                 fact = await self.in_domain(self._read, recovered)
                 if fact is None:
-                    raise BrokerError("allocation_unconfirmed", "原申请结果待确认，未再次申请", status_code=409,
+                    raise BrokerError("allocation_unconfirmed", "the earlier request's outcome is unconfirmed, so it was not sent again", status_code=409,
                                       details={"allocation_id": allocation_id})
             else:
                 try:
@@ -1884,7 +1892,7 @@ class BrokerService:
                                     resource_id=lease.id, result="success", after=self._lease_dict(session, lease),
                                     summary={"allocation_id": allocation.id}, now=now)
                 result = {"event_id": event.id, "snapshot_revision": revision, "lease": self._lease_dict(session, lease),
-                          "authority": "分配已建立；请按分配的进入方式运行，ServerPilot 不启动任务。"}
+                          "authority": "The allocation exists; run inside it as its entry describes. ServerPilot does not start your job."}
                 if idempotency_key:
                     self._remember_idempotency(session, actor=actor, action="request.create", key=idempotency_key,
                                                response=result, now=now)
@@ -2019,7 +2027,7 @@ class BrokerService:
             allocation.entry_json = json_dump({"kind": "ssh", "host": endpoint.host, "port": endpoint.port,
                 "user": endpoint.ssh_user, "workspace_path": self._endpoint_effective_workspace(session, endpoint),
                 "argv": [], "verified": True,
-                "instructions": "通过 SSH 进入主机和工作目录，按分配结果设置 CUDA_DEVICE_ORDER 与 CUDA_VISIBLE_DEVICES。"})
+                "instructions": "SSH to the host, enter the working directory, and set CUDA_DEVICE_ORDER and CUDA_VISIBLE_DEVICES as allocated."})
         session.flush()
 
     def _lease_dict(
@@ -3086,7 +3094,7 @@ class BrokerService:
         *,
         monitor_status: str,
     ) -> dict[str, Any]:
-        """Return the canonical short capacity and Chinese status projection."""
+        """Return the canonical short capacity and the App's Chinese status label."""
 
         available = cls._gpu_payload_is_publicly_available(gpu)
         keepalive = gpu.get("keepalive")
@@ -4807,6 +4815,10 @@ class BrokerService:
                     owner.removeprefix(JOB_LEASE_OWNER_PREFIX)
                     if owner.startswith(JOB_LEASE_OWNER_PREFIX) else None
                 )
+                payload["queue_server_id"] = (
+                    owner.removeprefix(QUEUE_LEASE_OWNER_PREFIX)
+                    if owner.startswith(QUEUE_LEASE_OWNER_PREFIX) else None
+                )
                 payload["manual_release"] = self._manual_release_verdict(
                     session,
                     lease_by_id[lease_id],
@@ -5157,8 +5169,8 @@ class BrokerService:
                 "resource_usage_revision": resource_usage_revision,
                 "freshness_seconds": self.collector.stale_after_seconds,
                 "admission_boundary": (
-                    "ServerPilot 记录资源分配，并只启动、结束经队列提交的作业；"
-                    "其他任务由使用者自己启动和停止。"
+                    "ServerPilot records allocations and starts or stops only queued jobs; "
+                    "users start and stop everything else."
                 ),
             }
             return self.envelope(session, data)
@@ -6491,7 +6503,7 @@ class BrokerService:
                     "snapshot_revision": self._revision(session)}
         raise BrokerError(
             "task_already_held",
-            "这个任务已有租约",
+            "this task already holds cards",
             status_code=409,
             details={"lease_id": lease.id, "gpu_count": count, "held_by_you": mine},
         )
@@ -6566,7 +6578,7 @@ class BrokerService:
 
         lease = session.get(Lease, lease_id)
         if lease is None or lease.kind != "workload":
-            raise BrokerError("lease_not_found", "找不到这个租约", status_code=404)
+            raise BrokerError("lease_not_found", "no such lease", status_code=404)
         if self._can_manage_lease(actor, lease):
             return lease
         takeovers = session.scalars(select(AuditEvent).where(
@@ -6575,8 +6587,8 @@ class BrokerService:
             AuditEvent.action == "lease.taken_over",
         )).all()
         if any(json_load(item.summary_json).get("from_session") == actor.session_id for item in takeovers):
-            raise BrokerError("lease_taken_over", "这个租约已被新会话接管", status_code=409)
-        raise BrokerError("lease_forbidden", "这是其他 Agent 的租约", status_code=403)
+            raise BrokerError("lease_taken_over", "a newer session took over this lease", status_code=409)
+        raise BrokerError("lease_forbidden", "this lease belongs to another agent", status_code=403)
 
     def take_over_lease(
         self,
@@ -6592,7 +6604,7 @@ class BrokerService:
 
         self._require_role(actor, MUTATING_ROLES)
         if actor.session_id is None:
-            raise BrokerError("session_required", "接管需要 Agent 会话", status_code=400)
+            raise BrokerError("session_required", "take_over needs an agent session", status_code=400)
 
         def operation(session: Session) -> dict[str, Any]:
             lease = (
@@ -6601,11 +6613,11 @@ class BrokerService:
                 else self._find_task_lease(session, project_id, task or "")
             )
             if lease is None or lease.kind != "workload" or lease.state in TERMINAL_LEASE_STATES:
-                raise BrokerError("lease_not_found", "没有可接管的租约", status_code=404)
+                raise BrokerError("lease_not_found", "no lease to take over", status_code=404)
             unclaimed = lease.owner_session_id is None
             if not unclaimed and lease.project_id != project_id and not force:
                 raise BrokerError(
-                    "takeover_project_mismatch", "这是其他项目的租约",
+                    "takeover_project_mismatch", "this lease belongs to another project",
                     status_code=409, details={"project": lease.project_id},
                 )
             now = utcnow()
@@ -6623,7 +6635,7 @@ class BrokerService:
                 ))
                 if clash is not None:
                     raise BrokerError(
-                        "task_already_held", "这个任务已有租约",
+                        "task_already_held", "this task already holds cards",
                         status_code=409, details={"lease_id": clash.id},
                     )
                 lease.project_id = project_id
@@ -6684,15 +6696,16 @@ class BrokerService:
 
         def operation(session: Session) -> dict[str, Any]:
             lease = self._agent_lease(session, actor, lease_id)
+            self._refuse_queue_held(actor, lease)
             if lease.state not in ACTIVE_LEASE_STATES:
-                raise BrokerError("lease_ended", "这个租约已结束", status_code=409)
+                raise BrokerError("lease_ended", "this lease has ended", status_code=409)
             if any(item.provider_id != "builtin" for item in self._allocations(session, lease.id)):
                 raise BrokerError(
-                    "resize_unsupported", "调度器分配不能改卡，请用新任务申请", status_code=409,
+                    "resize_unsupported", "a scheduler allocation cannot change cards; apply for a new task", status_code=409,
                 )
             if expected_epoch is not None and expected_epoch != lease.resource_epoch:
                 raise BrokerError(
-                    "epoch_conflict", "租约的卡已变化", status_code=409,
+                    "epoch_conflict", "the lease's cards have changed", status_code=409,
                     details={"resource_epoch": lease.resource_epoch},
                 )
             now = utcnow()
@@ -6706,7 +6719,7 @@ class BrokerService:
                 # Naming the cards it does hold is what lets a caller that sent
                 # an index, not a gpu_id, correct itself.
                 raise BrokerError(
-                    "card_not_held", "租约里没有这张 GPU", status_code=409,
+                    "card_not_held", "this lease does not hold that GPU", status_code=409,
                     details={"gpu_ids": unknown,
                              "held": sorted(self._gpu_uuid(session, card.gpu_id) for card in active)},
                 )
@@ -6717,10 +6730,10 @@ class BrokerService:
             ]
             if busy:
                 raise BrokerError(
-                    "card_in_use", "这张 GPU 上还有进程", status_code=409, details={"gpu_ids": busy},
+                    "card_in_use", "a process still runs on this GPU", status_code=409, details={"gpu_ids": busy},
                 )
             if len(remove_gpu_ids) >= len(active) and add_request is None:
-                raise BrokerError("use_release", "归还全部 GPU 请结束任务", status_code=409)
+                raise BrokerError("use_release", "to return every card, end the task", status_code=409)
             added: list[GPUDevice] = []
             revision = self._bump_revision(session, now)
             before = self._lease_dict(session, lease)
@@ -6733,7 +6746,7 @@ class BrokerService:
             if add_request is not None:
                 added = self._add_cards(session, lease, add_request, now)
             if not removed and not added:
-                raise BrokerError("nothing_to_change", "没有要改的卡", status_code=400)
+                raise BrokerError("nothing_to_change", "no cards to change", status_code=400)
             if added and not removed:
                 lease.resource_epoch += 1
             remaining = session.scalars(select(GPUDevice).join(
@@ -6770,12 +6783,12 @@ class BrokerService:
             gpu_usage[project.id] + constraints.gpu_count > project.quota_gpus
         ):
             raise BrokerError(
-                "no_capacity", f"项目 GPU 配额 {project.quota_gpus} 不足", status_code=409,
+                "no_capacity", f"the project's GPU quota of {project.quota_gpus} is used up", status_code=409,
                 details={"gpu_count": constraints.gpu_count,
                          "project_policy": f"quota {project.quota_gpus}"},
             )
         candidates, excluded = self._eligible_gpus(session, constraints=constraints, now=now)
-        candidates, held_back = self._within_queue_plan(session, request_data, candidates, now)
+        candidates, held_back = self._leave_queue_its_cards(session, request_data, candidates)
         if held_back:
             excluded["reserved_for_queue"] = held_back
         chosen = self._select_resources_in_group_partitions(session, candidates, constraints)
@@ -6783,7 +6796,7 @@ class BrokerService:
             self._refuse_beyond_any_server(session, constraints, lease=lease)
             raise BrokerError(
                 "no_capacity",
-                f"没有足够的可用 GPU（需要 {constraints.gpu_count} 张）",
+                f"not enough free GPUs (need {constraints.gpu_count})",
                 status_code=409,
                 details={"gpu_count": constraints.gpu_count, "candidate_count": len(candidates),
                          "excluded": excluded},
@@ -6860,7 +6873,7 @@ class BrokerService:
                 # Every reply carries the lease id, so agents reach for it.
                 lease = session.get(Lease, task)
             if lease is None:
-                raise BrokerError("lease_not_found", "找不到这个租约", status_code=404)
+                raise BrokerError("lease_not_found", "no such lease", status_code=404)
             lease = self._agent_lease(session, actor, lease.id)
             now = utcnow()
             changes = self._unseen_changes(session, lease)
@@ -6969,8 +6982,9 @@ class BrokerService:
             abandoned: list[dict[str, Any]] = []
             other_cards = 0
             for lease in leases:
-                if self._is_job_lease(lease):
-                    # A queued job's cards are listed with its job, below.
+                if self._held_for_queue(lease):
+                    # A queued job's cards are listed with its job, below; a
+                    # queue's idle ones belong to no task.
                     if lease.project_id != project_id:
                         other_cards += self._lease_card_count(session, lease)
                     continue
@@ -7029,28 +7043,74 @@ class BrokerService:
         return {"servers": servers, "quiet_minutes": int(quiet // 60)}
 
     # ---- queued jobs -------------------------------------------------------------
+    #
+    # Each job goes to one server's queue, and that queue starts its jobs by
+    # itself, in order, on the server (queue_runner.py), so it goes on while
+    # this Mac sleeps or is away. The Mac decides what the server cannot know:
+    # which server a job goes to, which cards its queue may use (a lease held
+    # by ``queue:<server>``), and what to stop. When it can reach the server it
+    # hands those over and replays what happened there since, moving cards from
+    # the queue's lease into a running job's own lease (``job:<id>``) and back.
 
     @staticmethod
     def _is_job_lease(lease: Lease) -> bool:
         return (lease.owner_session_id or "").startswith(JOB_LEASE_OWNER_PREFIX)
 
     @staticmethod
+    def _is_queue_lease(lease: Lease) -> bool:
+        return (lease.owner_session_id or "").startswith(QUEUE_LEASE_OWNER_PREFIX)
+
+    @classmethod
+    def _held_for_queue(cls, lease: Lease) -> bool:
+        """Cards a server's queue holds: idle ones it waits to use, or a running job's."""
+
+        return cls._is_job_lease(lease) or cls._is_queue_lease(lease)
+
+    @classmethod
+    def _refuse_queue_held(cls, actor: ActorContext, lease: Lease) -> None:
+        """Only the queue moves its own cards; anyone else would pull them from under a server."""
+
+        if cls._held_for_queue(lease) and not cls._is_queue_actor(actor):
+            raise BrokerError(
+                "held_by_queue",
+                "these cards belong to a queued job; cancel the job (gpu_release(task)) to return them",
+                status_code=409,
+            )
+
+    @staticmethod
+    def _is_queue_actor(actor: ActorContext) -> bool:
+        return actor.id == SYSTEM_ACTOR_ID and (actor.session_id or "").startswith(QUEUE_LEASE_OWNER_PREFIX)
+
+    @staticmethod
+    def queue_actor(server_id: str) -> ActorContext:
+        """A server's queue as a lease holder: ServerPilot itself, in that queue's own session."""
+
+        return ActorContext(
+            id=SYSTEM_ACTOR_ID,
+            role="allocator",
+            project_ids=frozenset({QUEUE_PROJECT_ID}),
+            session_id=f"{QUEUE_LEASE_OWNER_PREFIX}{server_id}",
+            session_project=QUEUE_PROJECT_ID,
+        )
+
+    @staticmethod
+    def _queue_lease(session: Session, server_id: str) -> Lease | None:
+        return session.scalar(select(Lease).where(
+            Lease.owner_session_id == f"{QUEUE_LEASE_OWNER_PREFIX}{server_id}",
+            Lease.released_at.is_(None),
+        ))
+
+    @staticmethod
+    def _active_cards(session: Session, lease: Lease) -> list[LeaseResource]:
+        return list(session.scalars(select(LeaseResource).where(
+            LeaseResource.lease_id == lease.id, LeaseResource.active.is_(True),
+        )).all())
+
+    @staticmethod
     def _run_id(job: Job) -> str:
         """This attempt's directory on the server, so a retry never reads the last one's exit."""
 
         return f"{job.id}-{job.attempts + 1}"
-
-    @staticmethod
-    def _job_actor(job: Job) -> ActorContext:
-        """The job as a lease holder: its own session, so only it holds that lease."""
-
-        return ActorContext(
-            id=job.actor_id,
-            role="allocator",
-            project_ids=frozenset({job.project_id}),
-            session_id=f"{JOB_LEASE_OWNER_PREFIX}{job.id}",
-            session_project=job.project_id,
-        )
 
     @staticmethod
     def _active_job(session: Session, project_id: str, task: str) -> Job | None:
@@ -7310,6 +7370,8 @@ class BrokerService:
                 touched.append(job)
                 by_name[spec.task] = job
             session.flush()
+            # Placed at once, so their cards are kept for them from now on.
+            self._assign_jobs(session, now, rebalance=False)
             summary: dict[str, Any] = {"project": project_id, "tasks": names}
             if replaced_names:
                 summary["replaced"] = replaced_names
@@ -7356,166 +7418,173 @@ class BrokerService:
             keyed.append((turns[job.project_id] / weights.get(job.project_id, 1), job.sequence, job))
         return [job for _turn, _sequence, job in sorted(keyed, key=lambda item: (item[0], item[1]))]
 
-    def _job_plan_inputs(
-        self, session: Session, now: datetime
-    ) -> tuple[list[Job], list[QueuedJob], list[PlannedServer], dict[str, datetime | None]]:
-        """Inputs to ``plan_jobs``: queued jobs, server capacity/releases, and running ends."""
-
-        queued = self._queue_order(session)
-        if not queued:
-            return [], [], [], {}
-        totals = self._server_card_totals(session)
-        eligible, _excluded = self._eligible_gpus(
-            session, constraints=ResourceConstraints(gpu_count=1), now=now,
-            include_reclaimable_keepalive=True,
-        )
-        free = Counter(gpu.endpoint_id for gpu in eligible)
-        releases: dict[str, Counter[datetime]] = defaultdict(Counter)
-        for lease in session.scalars(select(Lease).where(
-            Lease.state.in_(ACTIVE_LEASE_STATES), Lease.kind == "workload",
-        )).all():
-            if lease.duration_seconds == UNDECLARED_DURATION_SECONDS:
-                continue
-            ends = (_as_utc(lease.issued_at) or now) + timedelta(seconds=lease.duration_seconds)
-            if ends <= now:
-                # Past its own estimate: when it ends is no longer known.
-                continue
-            for gpu_id in session.scalars(select(LeaseResource.gpu_id).where(
-                LeaseResource.lease_id == lease.id, LeaseResource.active.is_(True),
-            )).all():
-                gpu = session.get(GPUDevice, gpu_id)
-                if gpu is not None:
-                    releases[gpu.endpoint_id][ends] += 1
-        servers = [
-            PlannedServer(server_id, total, free[server_id], tuple(sorted(releases[server_id].items())))
-            for server_id, total in totals.items()
-        ]
-        known_ends: dict[str, datetime | None] = {}
-        jobs: list[QueuedJob] = []
-        for job in queued:
-            waiting: list[str] = []
-            for other in self._job_predecessors(session, job):
-                if other.state == "succeeded":
-                    continue
-                waiting.append(other.id)
-                if other.state in {"starting", "running", "stopping"}:
-                    started = _as_utc(other.started_at)
-                    ends = (
-                        started + timedelta(seconds=other.duration_seconds)
-                        if started is not None and other.duration_seconds else None
-                    )
-                    known_ends[other.id] = ends if ends is not None and ends > now else None
-            jobs.append(QueuedJob(
-                job.id, job.gpu_min, job.gpu_max,
-                self._job_server_ids(session, job.server_group_id, job.pinned_endpoint_id),
-                job.duration_seconds, tuple(waiting),
-            ))
-        return queued, jobs, servers, known_ends
-
-    def _job_plan(self, session: Session, now: datetime) -> tuple[list[Job], Plan]:
-        """Where and when every queued job runs, from what is free and when more frees up.
-
-        Cards come free at the end a lease declared; a lease that declared none
-        never gives its cards back in this plan, and neither do cards held by a
-        program ServerPilot does not own.
-        """
-
-        queued, jobs, servers, known_ends = self._job_plan_inputs(session, now)
-        if not queued:
-            return [], plan_jobs([], [], now)
-        return queued, plan_jobs(jobs, servers, now, known_ends=known_ends)
-
     @staticmethod
     def _job_predecessors(session: Session, job: Job) -> list[Job]:
         return [other for other_id in json_load(job.after_json) if (other := session.get(Job, other_id)) is not None]
 
     @staticmethod
-    def _claim_preserves_queue_plan(
-        jobs: list[QueuedJob],
-        servers: list[PlannedServer],
-        known_ends: dict[str, datetime | None],
-        baseline: Plan,
-        tentative: list[GPUDevice],
-        now: datetime,
-        end: datetime,
-    ) -> bool:
-        """Whether taking ``tentative`` over ``[now, end)`` delays or shrinks no placed queued job."""
+    def _job_server(job: Job) -> str | None:
+        """The server whose queue has, or is about to have, this job.
 
-        taken = Counter(gpu.endpoint_id for gpu in tentative)
-        if any(server_id in baseline._waited_on for server_id in taken):
-            return False
-        adjusted: list[PlannedServer] = []
-        for server in servers:
-            count = taken.get(server.server_id, 0)
-            if not count:
-                adjusted.append(server)
-                continue
-            if count > server.free_now:
-                return False
-            releases = server.releases
-            if end < JOB_PLAN_FOREVER:
-                releases = tuple(sorted((*releases, (end, count))))
-            adjusted.append(
-                PlannedServer(server.server_id, server.total, server.free_now - count, releases)
-            )
-        replanned = plan_jobs(jobs, adjusted, now, known_ends=known_ends)
-        by_job = {placement.job_id: placement for placement in replanned.placements}
-        for old in baseline.placements:
-            new = by_job.get(old.job_id)
-            if new is None or (not old.never and new.never):
-                return False
-            if old.start is not None and (
-                new.start is None or new.start > old.start or new.gpu_count < old.gpu_count
-            ):
-                return False
-        return True
-
-    def _within_queue_plan(
-        self, session: Session, request_data: RequestCreate, candidates: list[GPUDevice], now: datetime
-    ) -> tuple[list[GPUDevice], int]:
-        """The cards a claim outside the queue may take without delaying a placed job.
-
-        A claim that names no end holds its cards for good, so it may take only
-        cards no queued job will need; one that says how long it runs may also
-        use cards that come back in time. A queued job's own claim was already
-        placed by the plan, so it is not held back.
+        ``moving_to`` names the server a job goes to once its present one gives
+        it back; empty, it is to be given back and placed again.
         """
 
-        if self._active_job(session, request_data.project_id, request_data.task_ref) is not None:
-            return candidates, 0
-        if not session.scalar(select(func.count()).select_from(Job).where(Job.state == "queued")):
-            return candidates, 0
-        _queued, jobs, servers, known_ends = self._job_plan_inputs(session, now)
-        result = plan_jobs(jobs, servers, now, known_ends=known_ends)
-        end = (
-            JOB_PLAN_FOREVER if request_data.duration_seconds >= UNDECLARED_DURATION_SECONDS
-            else now + timedelta(seconds=request_data.duration_seconds)
+        return job.moving_to or job.endpoint_id
+
+    def _fits_server(self, session: Session, job: Job, server: str, totals: Counter[str]) -> bool:
+        """Whether this server's queue may hold the job: in its reach, big enough, beside what it waits for."""
+
+        return (
+            server in self._job_server_ids(session, job.server_group_id, job.pinned_endpoint_id)
+            and totals[server] >= job.gpu_min
+            and all(
+                self._job_server(other) == server
+                for other in self._job_predecessors(session, job) if other.state != "succeeded"
+            )
         )
+
+    def _queue_cards(self, session: Session) -> tuple[Counter[str], Counter[str]]:
+        """Per server, the queue's idle cards and the cards its running jobs hold."""
+
+        idle: Counter[str] = Counter()
+        busy: Counter[str] = Counter()
+        for lease in session.scalars(select(Lease).where(
+            Lease.state.in_(ACTIVE_LEASE_STATES), Lease.kind == "workload",
+            or_(
+                Lease.owner_session_id.like(f"{QUEUE_LEASE_OWNER_PREFIX}%"),
+                Lease.owner_session_id.like(f"{JOB_LEASE_OWNER_PREFIX}%"),
+            ),
+        )).all():
+            counter = idle if self._is_queue_lease(lease) else busy
+            for card in self._active_cards(session, lease):
+                gpu = session.get(GPUDevice, card.gpu_id)
+                if gpu is not None:
+                    counter[gpu.endpoint_id] += 1
+        return idle, busy
+
+    def _queue_needs(self, session: Session) -> dict[str, dict[str, int]]:
+        """Per server with queued work: the cards its queue wants, holds idle, and has running.
+
+        A queue starts its jobs strictly in order, so it wants cards for the
+        jobs up to the first that waits for another to end; for that one, only
+        what it needs beyond the cards those it waits for give back. That much
+        lets the server carry on by itself while this Mac is away. As far as the
+        server has them; with nothing waiting, only what its running jobs hold.
+        """
+
+        totals = self._server_card_totals(session)
+        idle, busy = self._queue_cards(session)
+        waiting: Counter[str] = Counter()
+        blocked: set[str] = set()
+        for job in self._queue_order(session):
+            server = self._job_server(job)
+            if server is None or server in blocked:
+                continue
+            unfinished = [other for other in self._job_predecessors(session, job) if other.state != "succeeded"]
+            if unfinished:
+                returned = sum(
+                    other.gpu_count or other.gpu_min for other in unfinished if self._job_server(other) == server
+                )
+                waiting[server] += max(job.gpu_max - returned, 0)
+                blocked.add(server)
+            else:
+                waiting[server] += job.gpu_max
+        needs: dict[str, dict[str, int]] = {}
+        for server in set(idle) | set(busy) | set(waiting):
+            room = max(totals[server] - busy[server], 0)
+            needs[server] = {
+                "want": busy[server] + min(room, waiting[server]),
+                "idle": idle[server],
+                "busy": busy[server],
+                "waiting": waiting[server],
+            }
+        return needs
+
+    def _leave_queue_its_cards(
+        self, session: Session, request_data: RequestCreate, candidates: list[GPUDevice]
+    ) -> tuple[list[GPUDevice], int]:
+        """The cards a claim outside the queue may take: none a server's queue is waiting for.
+
+        A queue with jobs waiting takes free cards on its server as they come;
+        until it has, they are kept for it. The queue's own claims are not held back.
+        """
+
+        if request_data.project_id == QUEUE_PROJECT_ID:
+            return candidates, 0
+        short = {
+            server: need["want"] - need["idle"] - need["busy"]
+            for server, need in self._queue_needs(session).items()
+            if need["want"] > need["idle"] + need["busy"]
+        }
+        if not short:
+            return candidates, 0
+        free = Counter(gpu.endpoint_id for gpu in candidates)
         kept: list[GPUDevice] = []
         taken: Counter[str] = Counter()
         held_back = 0
         for gpu in candidates:
-            room = result.free_through(gpu.endpoint_id, now, end)
-            if room is None or taken[gpu.endpoint_id] < room:
+            if taken[gpu.endpoint_id] < free[gpu.endpoint_id] - short.get(gpu.endpoint_id, 0):
                 kept.append(gpu)
                 taken[gpu.endpoint_id] += 1
             else:
                 held_back += 1
-        if held_back and self._select_resources_in_group_partitions(
-            session, kept, request_data.constraints
-        ) is None:
-            # Tie-breaking in the static plan can park an unpinned queued job on
-            # the server a caller asked for even when another server in its reach
-            # can take it at the same time. Re-check with this concrete selection
-            # removed so we never block a harmless claim or starve a queued job.
-            tentative = self._select_resources_in_group_partitions(
-                session, candidates, request_data.constraints
-            )
-            if tentative is not None and self._claim_preserves_queue_plan(
-                jobs, servers, known_ends, result, tentative, now, end
-            ):
-                return tentative, 0
         return kept, held_back
+
+    def _queue_free(self, session: Session, now: datetime) -> Counter[str]:
+        """Per server, cards a queue could start a job on now: its own idle ones, and free ones."""
+
+        eligible, _excluded = self._eligible_gpus(
+            session, constraints=ResourceConstraints(gpu_count=1), now=now,
+            include_reclaimable_keepalive=True,
+        )
+        idle, _busy = self._queue_cards(session)
+        return Counter(gpu.endpoint_id for gpu in eligible) + idle
+
+    def _job_estimates(self, session: Session, order: list[Job], now: datetime) -> dict[str, Estimate]:
+        """When each waiting job is expected to start, server by server, in its queue's order."""
+
+        by_server: dict[str, list[Job]] = defaultdict(list)
+        for job in order:
+            server = self._job_server(job)
+            if server is not None:
+                by_server[server].append(job)
+        if not by_server:
+            return {}
+        totals = self._server_card_totals(session)
+        free = self._queue_free(session, now)
+        releases: dict[str, Counter[datetime]] = defaultdict(Counter)
+        for lease in session.scalars(select(Lease).where(
+            Lease.state.in_(ACTIVE_LEASE_STATES), Lease.kind == "workload",
+        )).all():
+            if lease.duration_seconds >= UNDECLARED_DURATION_SECONDS or self._is_queue_lease(lease):
+                continue
+            ends = (_as_utc(lease.issued_at) or now) + timedelta(seconds=lease.duration_seconds)
+            if ends <= now:
+                # Past its own estimate: when it ends is no longer known.
+                continue
+            for card in self._active_cards(session, lease):
+                gpu = session.get(GPUDevice, card.gpu_id)
+                if gpu is not None:
+                    releases[gpu.endpoint_id][ends] += 1
+        known_ends: dict[str, datetime | None] = {}
+        for job in session.scalars(select(Job).where(Job.state.in_(("starting", "running", "stopping")))).all():
+            started = _as_utc(job.started_at)
+            ends = started + timedelta(seconds=job.duration_seconds) if started and job.duration_seconds else None
+            known_ends[job.id] = ends if ends is not None and ends > now else None
+        estimates: dict[str, Estimate] = {}
+        for server, jobs in by_server.items():
+            planned = [
+                QueuedJob(
+                    job.id, job.gpu_min, job.gpu_max, job.duration_seconds,
+                    tuple(other.id for other in self._job_predecessors(session, job) if other.state != "succeeded"),
+                )
+                for job in jobs
+            ]
+            lane = PlannedServer(server, totals[server], free[server], tuple(sorted(releases[server].items())))
+            for item in estimate_jobs(lane, planned, now, known_ends=known_ends):
+                estimates[item.job_id] = item
+        return estimates
 
     def _job_views(self, session: Session, now: datetime) -> dict[str, dict[str, Any]]:
         """Every job still in play, and those that ended within the last day."""
@@ -7523,14 +7592,15 @@ class BrokerService:
         jobs = session.scalars(select(Job).where(or_(
             Job.ended_at.is_(None), Job.ended_at >= now - timedelta(seconds=JOB_RECENT_SECONDS),
         )).order_by(Job.sequence)).all()
-        order, result = self._job_plan(session, now)
-        placements = {placement.job_id: placement for placement in result.placements}
+        order = self._queue_order(session)
+        estimates = self._job_estimates(session, order, now)
         positions = {job.id: index + 1 for index, job in enumerate(order)}
+        synced = {row.endpoint_id: row.synced_at for row in session.scalars(select(ServerQueue)).all()}
         views: dict[str, dict[str, Any]] = {}
         for job in jobs:
-            placement = placements.get(job.id)
+            planned = estimates.get(job.id)
             started = _as_utc(job.started_at)
-            expected_start = placement.start if placement is not None else started
+            expected_start = planned.start if planned is not None else started
             duration = job.duration_seconds
             progress: float | None = None
             if job.state == "succeeded":
@@ -7540,16 +7610,16 @@ class BrokerService:
             elif started is not None and duration and job.ended_at is None:
                 progress = round(min((now - started).total_seconds() / duration, 1.0), 4)
             predecessors = self._job_predecessors(session, job)
-            planned_server = placement.server_id if (placement is not None and placement.start is not None) else None
+            server = self._job_server(job) or job.pinned_endpoint_id
             view: dict[str, Any] = {
                 "job_id": job.id, "task": job.task_ref, "project_id": job.project_id,
                 "actor_id": job.actor_id, "batch_id": job.batch_id, "state": job.state,
                 "command": job.command, "cwd": job.cwd,
                 "gpu_min": job.gpu_min, "gpu_max": job.gpu_max,
-                "gpu_count": job.gpu_count or (placement.gpu_count if placement else job.gpu_min),
+                "gpu_count": job.gpu_count or (planned.gpu_count if planned else job.gpu_min),
                 "duration_seconds": duration,
                 "server_group_id": job.server_group_id,
-                "server_id": job.endpoint_id or planned_server or job.pinned_endpoint_id,
+                "server_id": server,
                 "submitted_at": _iso(job.submitted_at), "started_at": _iso(started),
                 "ended_at": _iso(job.ended_at),
                 "expected_start": _iso(expected_start),
@@ -7567,6 +7637,10 @@ class BrokerService:
                 "attempt": job.attempts + (0 if job.ended_at is not None else 1),
                 "retries": job.retries,
             }
+            if job.ended_at is None and server is not None:
+                # When this Mac last heard from that server's queue; the queue
+                # runs on whether or not it has heard since.
+                view["synced_at"] = _iso(synced.get(server))
             if job.state == "queued" and job.gpu_max > job.gpu_min:
                 view["max_gpus"] = job.gpu_max
             if job.id in positions:
@@ -7613,7 +7687,12 @@ class BrokerService:
         return self._read(operation)
 
     def cancel_job(self, actor: ActorContext, *, project_id: str, task: str) -> dict[str, Any]:
-        """Take a job out of the queue, or have its running command stopped."""
+        """Take a job out of the queue, or have its server stop it.
+
+        A job never handed to a server is dropped at once. One a server's queue
+        may have is stopping until that queue says how it ended: dropped while
+        it waited, or stopped while it ran.
+        """
 
         self._require_role(actor, MUTATING_ROLES)
 
@@ -7625,12 +7704,14 @@ class BrokerService:
             if not (actor.is_admin or job.project_id in actor.project_ids
                     or job.project_id == actor.session_project):
                 raise BrokerError("job_forbidden", "this job belongs to another project", status_code=403)
-            if job.state == "queued":
+            if job.state == "queued" and job.delivered_hash is None:
+                # Never handed to a server, so no server can start it.
                 job.state = "cancelled"
                 job.ended_at = now
                 job.end_reason = "cancelled before it started"
-            elif job.state in {"starting", "running"}:
+            elif job.state in {"queued", "starting", "running"}:
                 job.state = "stopping"
+                job.moving_to = None
             self._audit(
                 session, actor_id=actor.id, action="job.cancelled", resource_type="job",
                 resource_id=job.id, result="success", summary={"state": job.state}, now=now,
@@ -7640,31 +7721,53 @@ class BrokerService:
 
         return self._write(operation)
 
-    # What the dispatcher in the daemon asks and records.
+    # What the queue pass in the daemon asks and records.
 
     def settle_queue(self) -> int:
-        """End the queued jobs that can never start, and say how many.
+        """End the jobs nothing will ever start or report on, and say how many.
 
-        A job whose predecessor failed, was cancelled, lost or itself skipped
-        is skipped; one whose server or group no longer exists fails. Waiting
-        would not change either.
+        A job no server has yet is skipped when a job it waits for did not
+        succeed, and fails when its server or group is gone. A job on a server
+        that no longer exists ends with it. Waiting would not change either.
         """
 
         def operation(session: Session) -> int:
             now = utcnow()
             settled = 0
-            for job in session.scalars(select(Job).where(Job.state == "queued").order_by(Job.sequence)).all():
-                broken = [
+            for job in session.scalars(select(Job).where(Job.ended_at.is_(None)).order_by(Job.sequence)).all():
+                if job.state == "starting" and job.pid is None:
+                    # The daemon before servers ran their own queues stopped
+                    # between claiming its cards and starting it.
+                    self._take_cards_back(session, job, "lost", now, now, to_queue=False)
+                    self._end_attempt(
+                        session, job, state="lost", code=None, at=now,
+                        reason="ServerPilot stopped while starting it", retry=job.attempts + 1 <= job.retries,
+                        now=now,
+                    )
+                    settled += 1
+                    continue
+                server = job.endpoint_id
+                if server is not None and session.get(Endpoint, server) is None:
+                    self._take_cards_back(session, job, "cancelled", now, now, to_queue=False)
+                    job.state = "cancelled" if job.state == "stopping" else "lost" if job.started_at else "failed"
+                    job.end_reason = "its server no longer exists"
+                elif job.moving_to and session.get(Endpoint, job.moving_to) is None:
+                    job.moving_to = ""
+                    settled += 1
+                    continue
+                elif job.state == "queued" and job.delivered_hash is None and (broken := [
                     other for other in self._job_predecessors(session, job)
                     if other.state in {"failed", "cancelled", "lost", "skipped"}
-                ]
-                if broken:
+                ]):
                     job.state, job.end_reason = "skipped", f"{broken[0].task_ref} did not succeed"
-                elif not self._job_server_ids(session, job.server_group_id, job.pinned_endpoint_id):
+                elif job.state == "queued" and server is None and not self._job_server_ids(
+                    session, job.server_group_id, job.pinned_endpoint_id,
+                ):
                     job.state, job.end_reason = "failed", "its server or server group no longer exists"
                 else:
                     continue
                 job.ended_at = now
+                job.moving_to = None
                 settled += 1
                 self._audit(
                     session, actor_id=job.actor_id, action=f"job.{job.state}", resource_type="job",
@@ -7676,184 +7779,595 @@ class BrokerService:
 
         return self._write(operation)
 
-    def jobs_to_start(self) -> list[dict[str, Any]]:
-        """Queued jobs whose window opens now, in queue order, and where each goes."""
+    def _place_job(
+        self, session: Session, job: Job, totals: Counter[str], load: Counter[str], free: Counter[str]
+    ) -> str | None:
+        """The server a waiting job goes to, or None while it must wait to be placed.
 
-        def operation(session: Session) -> list[dict[str, Any]]:
+        A job that waits for others goes where they are, so the server can
+        start it when they succeed; while they are on different servers, it
+        waits here until they end. Otherwise it goes where the fewest cards'
+        worth of work waits per card, then where most cards are free now.
+        """
+
+        reach = [
+            server for server in self._job_server_ids(session, job.server_group_id, job.pinned_endpoint_id)
+            if totals[server] >= job.gpu_min
+        ]
+        if not reach:
+            return None
+        unfinished = [other for other in self._job_predecessors(session, job) if other.state != "succeeded"]
+        if unfinished:
+            places = {self._job_server(other) for other in unfinished}
+            if len(places) != 1:
+                return None
+            (server,) = places
+            return server if server in reach else None
+        return min(reach, key=lambda server: (load[server] / totals[server], -free[server], server))
+
+    def assign_queued_jobs(self) -> None:
+        """Give each waiting job a server, and move work to a server that ran out of it."""
+
+        def operation(session: Session) -> None:
             now = utcnow()
-            starts: list[dict[str, Any]] = []
-            _order, result = self._job_plan(session, now)
-            for placement in result.placements:
-                if placement.server_id is None or placement.start is None or placement.start > now:
-                    continue
-                job = session.get(Job, placement.job_id)
-                endpoint = session.get(Endpoint, placement.server_id)
-                starts.append({
-                    "job_id": job.id, "actor": self._job_actor(job), "project_id": job.project_id,
-                    "task": job.task_ref, "server_id": placement.server_id,
-                    "server_group_id": endpoint.server_group_id if endpoint else None,
-                    "gpu_count": placement.gpu_count, "duration_seconds": job.duration_seconds,
-                })
-            return starts
+            if self._assign_jobs(session, now, rebalance=True):
+                self._bump_revision(session, now)
+
+        self._write(operation)
+
+    def _assign_jobs(self, session: Session, now: datetime, *, rebalance: bool) -> bool:
+        """Place waiting jobs on servers, and say whether anything moved.
+
+        With ``rebalance``, a server with nothing waiting and free cards also
+        takes the first job that cannot start now where it is, if that job may
+        run there and no job waits on it or for it. A job its server already
+        has is only marked to move; that server first confirms it never
+        started it.
+        """
+
+        order = self._queue_order(session)
+        totals = self._server_card_totals(session)
+        free = self._queue_free(session, now)
+        load: Counter[str] = Counter()
+        for job in session.scalars(select(Job).where(Job.ended_at.is_(None))).all():
+            server = self._job_server(job)
+            if server is not None:
+                load[server] += job.gpu_count or job.gpu_min
+        changed = False
+        for job in order:
+            if job.endpoint_id is not None and job.moving_to is None and not self._fits_server(
+                session, job, job.endpoint_id, totals,
+            ):
+                # Changed in place, or what it waits for went elsewhere.
+                if job.delivered_hash is None:
+                    job.endpoint_id = None
+                else:
+                    job.moving_to = ""
+                changed = True
+            if job.endpoint_id is not None:
+                continue
+            server = self._place_job(session, job, totals, load, free)
+            if server is not None:
+                job.endpoint_id = server
+                load[server] += job.gpu_min
+                changed = True
+        if rebalance:
+            changed = self._rebalance_queues(session, order, totals, free) or changed
+        return changed
+
+    def _rebalance_queues(
+        self, session: Session, order: list[Job], totals: Counter[str], free: Counter[str]
+    ) -> bool:
+        # Which waiting jobs cannot start now on their own server, going down
+        # each line in order as that server's queue would.
+        room = Counter(free)
+        blocked: set[str] = set()
+        stuck: list[Job] = []
+        for job in order:
+            server = self._job_server(job)
+            if server is None:
+                continue
+            waits = any(other.state != "succeeded" for other in self._job_predecessors(session, job))
+            if server in blocked or waits or min(job.gpu_max, room[server]) < job.gpu_min:
+                blocked.add(server)
+                stuck.append(job)
+            else:
+                room[server] -= min(job.gpu_max, room[server])
+        waiting = Counter(server for job in order if (server := self._job_server(job)) is not None)
+        depended_on = {
+            other_id
+            for job in session.scalars(select(Job).where(Job.ended_at.is_(None))).all()
+            for other_id in json_load(job.after_json)
+        }
+        moved = False
+        for server in sorted(totals):
+            if waiting[server] or free[server] < 1:
+                continue
+            job = next((
+                job for job in stuck
+                if job.moving_to is None and job.endpoint_id not in (None, server)
+                and not json_load(job.after_json) and job.id not in depended_on
+                and job.gpu_min <= free[server]
+                and server in self._job_server_ids(session, job.server_group_id, job.pinned_endpoint_id)
+            ), None)
+            if job is None:
+                continue
+            if job.delivered_hash is None:
+                job.endpoint_id = server
+            else:
+                job.moving_to = server
+            stuck.remove(job)
+            waiting[server] += 1
+            moved = True
+        return moved
+
+    def queue_servers(self) -> list[str]:
+        """Servers whose queue has anything to take, run, stop or give back."""
+
+        def operation(session: Session) -> list[str]:
+            servers = {
+                server for job in session.scalars(select(Job).where(Job.ended_at.is_(None))).all()
+                for server in (job.endpoint_id, job.moving_to) if server
+            }
+            servers.update(
+                lease.owner_session_id.removeprefix(QUEUE_LEASE_OWNER_PREFIX)
+                for lease in session.scalars(select(Lease).where(
+                    Lease.released_at.is_(None),
+                    Lease.owner_session_id.like(f"{QUEUE_LEASE_OWNER_PREFIX}%"),
+                )).all()
+            )
+            return sorted(server for server in servers if session.get(Endpoint, server) is not None)
 
         return self._read(operation)
 
-    def begin_job(self, job_id: str, lease_id: str) -> dict[str, Any] | None:
-        """Tie a claimed lease to its job; None if the job was cancelled meanwhile."""
+    def queue_growth(self, server_id: str) -> int:
+        """How many more cards this server's queue can take now toward what it waits for."""
 
-        def operation(session: Session) -> dict[str, Any] | None:
-            job = session.get(Job, job_id)
-            if job is None or job.state != "queued":
-                return None
-            lease = session.get(Lease, lease_id)
-            resource = self._lease_dict(session, lease)["resources"][0]
-            job.state = "starting"
-            job.lease_id = lease.id
-            job.endpoint_id = resource["endpoint"]["id"]
-            job.gpu_count = len(resource["gpus"])
-            self._bump_revision(session, utcnow())
-            return {
-                "endpoint_id": job.endpoint_id,
-                "launch": {
-                    "job_id": self._run_id(job), "task": job.task_ref, "command": job.command,
-                    "cwd": job.cwd or resource["endpoint"]["workspace_path"],
-                    "visible_devices": resource["cuda_visible_devices"], "gpu_count": job.gpu_count,
-                },
+        def operation(session: Session) -> int:
+            need = self._queue_needs(session).get(server_id)
+            if need is None:
+                return 0
+            short = need["want"] - need["idle"] - need["busy"]
+            if short <= 0:
+                return 0
+            eligible, _excluded = self._eligible_gpus(
+                session, constraints=ResourceConstraints(gpu_count=1, endpoint_ids=[server_id]),
+                now=utcnow(), include_reclaimable_keepalive=True,
+            )
+            return min(short, sum(1 for gpu in eligible if gpu.endpoint_id == server_id))
+
+        return self._read(operation)
+
+    def queue_claim(self, server_id: str, count: int) -> tuple[str | None, RequestCreate, ActorContext]:
+        """The queue lease to grow, if it has one, the claim that takes ``count`` more cards, and its holder."""
+
+        def operation(session: Session) -> tuple[str | None, RequestCreate, ActorContext]:
+            endpoint = session.get(Endpoint, server_id)
+            constraints: dict[str, Any] = {"gpu_count": count, "same_host": True, "endpoint_ids": [server_id]}
+            if endpoint is not None and endpoint.server_group_id is not None:
+                constraints["server_group_ids"] = [endpoint.server_group_id]
+            lease = self._queue_lease(session, server_id)
+            request = RequestCreate(
+                project_id=QUEUE_PROJECT_ID, task_ref=f"{QUEUE_LEASE_OWNER_PREFIX}{server_id}",
+                purpose=f"job queue on {server_id}", duration_seconds=UNDECLARED_DURATION_SECONDS,
+                constraints=constraints,
+            )
+            return (lease.id if lease is not None else None), request, self.queue_actor(server_id)
+
+        return self._read(operation)
+
+    def _queue_spec(self, session: Session, job: Job, endpoint: Endpoint, order: int) -> dict[str, Any]:
+        after = [
+            {"job": other.id, "task": other.task_ref}
+            for other in self._job_predecessors(session, job)
+            if other.state != "succeeded" and self._job_server(other) == endpoint.id
+        ]
+        return {
+            "job": job.id, "task": job.task_ref, "command": job.command,
+            "cwd": job.cwd or self._endpoint_effective_workspace(session, endpoint),
+            "log": job_log_name(job.id, job.task_ref), "gpu_min": job.gpu_min, "gpu_max": job.gpu_max,
+            "attempt": job.attempts + 1, "retries": job.retries, "after": after, "order": order,
+        }
+
+    @staticmethod
+    def _spec_hash(spec: dict[str, Any]) -> str:
+        # Its place in line and its attempt move on their own; neither is a new job.
+        stable = {key: value for key, value in spec.items() if key not in {"order", "attempt"}}
+        return hashlib.sha256(json_dump(stable).encode()).hexdigest()[:32]
+
+    def queue_payload(self, server_id: str) -> dict[str, Any]:
+        """What this server's queue is told on the next sync, and what to remember about it."""
+
+        def operation(session: Session) -> dict[str, Any]:
+            endpoint = session.get(Endpoint, server_id)
+            state = session.get(ServerQueue, server_id)
+            totals = self._server_card_totals(session)
+            positions = {job.id: index + 1 for index, job in enumerate(self._queue_order(session))}
+            put: list[dict[str, Any]] = []
+            hashes: dict[str, str] = {}
+            order: dict[str, int] = {}
+            remove: list[str] = []
+            stop: list[str] = []
+            skip: dict[str, str] = {}
+            adopt: list[dict[str, Any]] = []
+            budget = PAYLOAD_BUDGET_BYTES
+            for job in session.scalars(select(Job).where(
+                Job.ended_at.is_(None), Job.endpoint_id == server_id,
+            ).order_by(Job.sequence)).all():
+                if job.state == "stopping":
+                    stop.append(job.id)
+                elif job.state == "queued" and job.moving_to is not None:
+                    remove.append(job.id)
+                elif job.state == "queued":
+                    broken = [
+                        other for other in self._job_predecessors(session, job)
+                        if other.state in {"failed", "cancelled", "lost", "skipped"}
+                    ]
+                    if broken and job.delivered_hash is not None:
+                        skip[job.id] = f"{broken[0].task_ref} did not succeed"
+                        continue
+                    if broken or not self._fits_server(session, job, server_id, totals):
+                        # Settled, or placed again, on the next pass.
+                        continue
+                    spec = self._queue_spec(session, job, endpoint, positions.get(job.id, 0))
+                    order[job.id] = spec["order"]
+                    digest = self._spec_hash(spec)
+                    size = len(json_dump(spec))
+                    if job.delivered_hash != digest and (not put or size <= budget):
+                        budget -= size
+                        put.append(spec)
+                        hashes[job.id] = digest
+                        if job.delivered_hash is None:
+                            # From now on the server may have it, whatever the reply says.
+                            job.delivered_hash = "sending"
+                if job.state in {"starting", "running", "stopping"} and job.delivered_hash is None and job.pid:
+                    # Started by the daemon before servers ran their own queues.
+                    lease = session.get(Lease, job.lease_id) if job.lease_id else None
+                    started = _as_utc(job.started_at)
+                    adopt.append({
+                        "job": job.id, "task": job.task_ref, "command": job.command, "cwd": job.cwd,
+                        "log": job.log_path, "gpu_min": job.gpu_min, "gpu_max": job.gpu_max,
+                        "attempt": job.attempts + 1, "retries": job.retries, "after": [],
+                        "order": 0, "run": self._run_id(job), "pid": job.pid, "boot": job.boot_id,
+                        "ticks": job.start_ticks,
+                        "cards": [
+                            self._gpu_uuid(session, card.gpu_id)
+                            for card in (self._active_cards(session, lease) if lease is not None else [])
+                        ],
+                        "started": started.timestamp() if started else None,
+                    })
+            need = self._queue_needs(session).get(server_id, {"want": 0, "idle": 0, "busy": 0})
+            cards: list[dict[str, Any]] = []
+            for lease in session.scalars(select(Lease).where(
+                Lease.state.in_(ACTIVE_LEASE_STATES), Lease.kind == "workload",
+            )).all():
+                if not self._held_for_queue(lease):
+                    continue
+                for card in self._active_cards(session, lease):
+                    gpu = session.get(GPUDevice, card.gpu_id)
+                    if gpu is None or gpu.endpoint_id != server_id or gpu.cuda_ordinal is None:
+                        continue
+                    cards.append({
+                        "uuid": gpu.gpu_uuid, "ordinal": gpu.cuda_ordinal,
+                        "idle": self._is_queue_lease(lease),
+                    })
+            # Idle cards past what the queue wants go back, the highest first.
+            surplus = max(need["idle"] + need["busy"] - need["want"], 0)
+            idle_cards = sorted((card for card in cards if card["idle"]), key=lambda card: -card["ordinal"])
+            dropped = {card["uuid"] for card in idle_cards[:surplus]}
+            payload = {
+                "ack": state.journal_seq if state is not None else 0,
+                "put": put, "order": order, "remove": remove, "stop": stop, "skip": skip, "adopt": adopt,
+                "cards": [
+                    {"uuid": card["uuid"], "ordinal": card["ordinal"]}
+                    for card in sorted(cards, key=lambda card: card["ordinal"]) if card["uuid"] not in dropped
+                ],
             }
+            return {"payload": payload, "hashes": hashes}
 
         return self._write(operation)
 
-    def job_launched(self, job_id: str, *, pid: int, boot_id: str, start_ticks: int | None, log_path: str) -> None:
+    @staticmethod
+    def _remote_time(value: Any, now: datetime) -> datetime:
+        """A time the server reported, never later than now."""
+
+        try:
+            moment = datetime.fromtimestamp(float(value), tz=UTC)
+        except (TypeError, ValueError, OverflowError, OSError):
+            return now
+        return min(moment, now)
+
+    def apply_queue_reply(self, server_id: str, sent: dict[str, Any], reply: dict[str, Any]) -> None:
+        """Replay what a server's queue did since the last sync, and settle what it confirmed."""
+
         def operation(session: Session) -> None:
-            job = session.get(Job, job_id)
             now = utcnow()
-            job.pid, job.boot_id, job.start_ticks, job.log_path = pid, boot_id, start_ticks, log_path
-            job.started_at = now
-            if job.state == "starting":
-                job.state = "running"
+            state = session.get(ServerQueue, server_id)
+            if state is None:
+                state = ServerQueue(endpoint_id=server_id, journal_seq=0)
+                session.add(state)
+            changed = False
+            for event in sorted(reply.get("events") or [], key=lambda item: int(item.get("seq", 0))):
+                seq = int(event.get("seq", 0))
+                if seq <= state.journal_seq:
+                    continue
+                changed = self._replay_queue_event(session, server_id, event, now) or changed
+                state.journal_seq = seq
+            on_server = set(reply.get("pending") or []) | set(reply.get("running") or [])
+            for job_id, digest in sent["hashes"].items():
+                job = session.get(Job, job_id)
+                if job is not None and job.ended_at is None and job_id in on_server:
+                    job.delivered_hash = digest
+            for record in sent["payload"]["adopt"]:
+                job = session.get(Job, record["job"])
+                if job is not None and job.ended_at is None and record["job"] in on_server:
+                    job.delivered_hash = "adopted"
+            for job_id in reply.get("removed") or []:
+                job = session.get(Job, job_id)
+                if job is not None and job.ended_at is None and job.moving_to is not None:
+                    job.endpoint_id, job.moving_to, job.delivered_hash = job.moving_to or None, None, None
+                    changed = True
+            for job_id in reply.get("kept") or []:
+                job = session.get(Job, job_id)
+                if job is not None and job.moving_to is not None:
+                    job.moving_to = None
+                    changed = True
+            for job_id in reply.get("unknown") or []:
+                job = session.get(Job, job_id)
+                if job is not None and job.state == "stopping" and job.lease_id is None and job.ended_at is None:
+                    self._end_attempt(session, job, state="cancelled", code=None, at=now,
+                                      reason="cancelled before it started", retry=False, now=now)
+                    changed = True
+            for job_id, line in (reply.get("progress") or {}).items():
+                job = session.get(Job, job_id)
+                parsed = parse_job_progress(line) if isinstance(line, str) else None
+                if job is None or job.ended_at is not None or parsed is None:
+                    continue
+                value, label = round(min(max(parsed[0], 0.0), 1.0), 4), parsed[1]
+                if (job.reported_progress, job.reported_progress_text) != (value, label):
+                    job.reported_progress, job.reported_progress_text = value, label
+                    changed = True
+            changed = self._keep_queue_cards(session, server_id, set(reply.get("cards") or []), now) or changed
+            state.synced_at = now
+            state.sync_error = None
+            if changed:
+                self._bump_revision(session, now)
+
+        self._write(operation)
+
+    def queue_unreachable(self, server_id: str, error: str) -> None:
+        """Remember why the last sync failed; the server's queue runs on regardless."""
+
+        def operation(session: Session) -> None:
+            state = session.get(ServerQueue, server_id)
+            if state is None:
+                state = ServerQueue(endpoint_id=server_id, journal_seq=0)
+                session.add(state)
+            state.sync_error = error[:500]
+
+        self._write(operation)
+
+    def _replay_queue_event(self, session: Session, server_id: str, event: dict[str, Any], now: datetime) -> bool:
+        job = session.get(Job, str(event.get("job")))
+        if job is None or job.ended_at is not None or job.endpoint_id != server_id:
+            return False
+        if int(event.get("attempt") or 0) != job.attempts + 1:
+            # An attempt already accounted for, said again.
+            return False
+        at = self._remote_time(event.get("at"), now)
+        if event.get("kind") == "started":
+            if job.state not in {"queued", "stopping"} or job.lease_id is not None:
+                return False
+            cards = [str(uuid) for uuid in event.get("cards") or []]
+            self._hand_cards_to_job(session, job, server_id, cards, at, now)
+            job.state = "running" if job.state == "queued" else "stopping"
+            job.pid = event.get("pid")
+            job.boot_id = event.get("boot")
+            job.start_ticks = event.get("ticks")
+            job.log_path = event.get("log")
+            job.started_at = at
+            job.gpu_count = len(cards) or job.gpu_min
+            job.moving_to = None
+            job.reported_progress = job.reported_progress_text = None
             self._audit(
                 session, actor_id=job.actor_id, action="job.started", resource_type="job",
                 resource_id=job.id, result="success",
-                summary={"server": job.endpoint_id, "gpu_count": job.gpu_count}, now=now,
+                summary={"server": server_id, "gpu_count": job.gpu_count, "attempt": job.attempts + 1}, now=now,
             )
-            self._bump_revision(session, now)
+            return True
+        if event.get("kind") == "ended":
+            outcome = str(event.get("state") or "lost")
+            self._take_cards_back(session, job, outcome, at, now)
+            code = event.get("code")
+            self._end_attempt(
+                session, job, state=outcome, code=code if isinstance(code, int) else None, at=at,
+                reason=str(event.get("reason") or outcome), retry=bool(event.get("retry")), now=now,
+            )
+            return True
+        return False
 
-        self._write(operation)
+    def _end_attempt(
+        self, session: Session, job: Job, *, state: str, code: int | None, at: datetime,
+        reason: str, retry: bool, now: datetime,
+    ) -> None:
+        """Record how an attempt ended: back in line for a retry, or for good."""
 
-    def jobs_in_flight(self) -> list[dict[str, Any]]:
-        """Jobs holding cards, with what identifies their process on the server."""
-
-        def operation(session: Session) -> list[dict[str, Any]]:
-            return [
-                {"job_id": job.id, "run_id": self._run_id(job), "state": job.state,
-                 "server_id": job.endpoint_id, "pid": job.pid,
-                 "boot_id": job.boot_id, "start_ticks": job.start_ticks}
-                for job in session.scalars(select(Job).where(
-                    Job.state.in_(("starting", "running", "stopping")),
-                ).order_by(Job.sequence)).all()
-            ]
-
-        return self._read(operation)
-
-    def record_job_progress(self, job_id: str, progress: float, label: str | None = None) -> None:
-        """Store self-reported progress from ``$SERVERPILOT_PROGRESS_FILE`` when it changed."""
-
-        clamped = round(min(max(progress, 0.0), 1.0), 4)
-        clean_label = label.strip()[:120] if label and label.strip() else None
-
-        def operation(session: Session) -> None:
-            job = session.get(Job, job_id)
-            if job is None or job.ended_at is not None:
-                return
-            if job.reported_progress == clamped and job.reported_progress_text == clean_label:
-                return
-            job.reported_progress = clamped
-            job.reported_progress_text = clean_label
-            self._bump_revision(session, utcnow())
-
-        self._write(operation)
-
-    def requeue_unstarted(self, job_id: str) -> None:
-        """Put back in line a job whose cards were claimed but whose command never started."""
-
-        def holder(session: Session) -> tuple[ActorContext, str | None]:
-            job = session.get(Job, job_id)
-            return self._job_actor(job), job.lease_id
-
-        job_actor, lease_id = self._read(holder)
-        if lease_id is not None:
-            try:
-                self.release_lease(job_actor, lease_id, reason="workload_abandoned", idempotency_key=None)
-            except BrokerError as exc:
-                if exc.code not in {"lease_already_released", "lease_not_found"}:
-                    raise
-
-        def operation(session: Session) -> None:
-            job = session.get(Job, job_id)
-            now = utcnow()
-            job.state = "cancelled" if job.state == "stopping" else "queued"
-            if job.state == "cancelled":
-                job.ended_at, job.end_reason = now, "cancelled before it started"
-            job.lease_id = job.endpoint_id = job.gpu_count = None
+        if state in {"succeeded", "failed", "lost"} or job.started_at is not None:
+            job.attempts += 1
+        job.exit_code = code
+        if retry and state in {"failed", "lost"}:
+            # Back in line, in its old place on the same server, whose queue already put it there.
+            job.state = "queued"
+            job.end_reason = f"attempt {job.attempts}: {reason}; queued again"[:500]
+            job.lease_id = job.gpu_count = None
+            job.pid = job.boot_id = job.start_ticks = job.started_at = None
             job.reported_progress = job.reported_progress_text = None
-            self._bump_revision(session, now)
+            action = "job.retried"
+        else:
+            job.state = state if state in {"succeeded", "failed", "cancelled", "lost", "skipped"} else "lost"
+            job.ended_at = max(at, _as_utc(job.started_at) or at)
+            job.end_reason = reason[:500]
+            job.moving_to = None
+            action = f"job.{job.state}"
+        self._audit(
+            session, actor_id=job.actor_id, action=action, resource_type="job", resource_id=job.id,
+            result="success", summary={"reason": reason[:500], "exit_code": code, "attempt": job.attempts},
+            now=now,
+        )
 
-        self._write(operation)
+    def _issue_queue_held_lease(
+        self, session: Session, *, actor_id: str, project_id: str, task_ref: str, purpose: str,
+        owner: str, server_id: str, duration_seconds: int, issued_at: datetime, now: datetime,
+    ) -> Lease:
+        endpoint = session.get(Endpoint, server_id)
+        constraints: dict[str, Any] = {"gpu_count": 1, "same_host": True, "endpoint_ids": [server_id]}
+        if endpoint is not None and endpoint.server_group_id is not None:
+            constraints["server_group_ids"] = [endpoint.server_group_id]
+        self._ensure_claim_project(session, project_id, now, internal=True)
+        lease = Lease(
+            id=secrets.token_hex(16), actor_id=actor_id, project_id=project_id, kind="workload",
+            task_ref=task_ref, purpose=purpose[:1000], constraints_json=json_dump(constraints),
+            duration_seconds=duration_seconds, state="HELD", issued_at=issued_at, expires_at=None,
+            last_heartbeat_at=now, activated_at=None, released_at=None, release_reason=None,
+            issued_revision=self._revision(session), owner_session_id=owner,
+        )
+        session.add(lease)
+        session.flush()
+        return lease
 
-    def queue_is_active(self) -> bool:
-        """Whether any job still waits or runs, which is what needs this Mac awake."""
+    def _add_lease_cards(self, session: Session, lease: Lease, gpus: list[GPUDevice], now: datetime) -> None:
+        for gpu in gpus:
+            card = session.scalar(select(LeaseResource).where(
+                LeaseResource.lease_id == lease.id, LeaseResource.gpu_id == gpu.id
+            ))
+            if card is None:
+                card = LeaseResource(lease_id=lease.id, gpu_id=gpu.id)
+                session.add(card)
+            card.active = True
+            card.added_at = now
+            card.released_at = None
+            card.release_reason = None
+            card.released_by = None
+            card.idle_since = None
+            card.keep_idle_windows = 0
+        lease.resource_epoch += 1
+        session.flush()
+        self._settle_lease_cards(session, lease, now, ended_reason=None)
 
-        return bool(self._read(lambda session: session.scalar(
-            select(func.count()).select_from(Job).where(Job.ended_at.is_(None))
-        )))
+    def _settle_lease_cards(self, session: Session, lease: Lease, now: datetime, *, ended_reason: str | None) -> None:
+        """Bring a lease's allocation records in line with its cards; end it once it has none."""
 
-    def finish_job(self, job_id: str, state: str, *, reason: str, exit_code: int | None = None) -> None:
-        """Record how a job ended and give its cards back."""
+        remaining = [
+            gpu for card in self._active_cards(session, lease)
+            if (gpu := session.get(GPUDevice, card.gpu_id)) is not None
+        ]
+        self._sync_direct_allocations(session, lease, remaining, now)
+        self._sync_commitments(session, lease, remaining, now)
+        if not remaining and lease.state in ACTIVE_LEASE_STATES:
+            lease.state = "RELEASED"
+            lease.released_at = max(now, _as_utc(lease.issued_at) or now)
+            lease.release_reason = ended_reason or "its cards went back"
+        session.flush()
 
-        def holder(session: Session) -> tuple[ActorContext, str | None] | None:
-            job = session.get(Job, job_id)
-            if job is None or job.ended_at is not None:
-                return None
-            return self._job_actor(job), job.lease_id
+    def _hand_cards_to_job(
+        self, session: Session, job: Job, server_id: str, uuids: list[str], at: datetime, now: datetime
+    ) -> None:
+        """Move the cards a server started a job on from its queue's lease into the job's own."""
 
-        held = self._read(holder)
-        if held is None:
-            return
-        job_actor, lease_id = held
-        if lease_id is not None:
-            outcome = {"succeeded": "workload_completed", "cancelled": "workload_abandoned"}.get(state, "workload_failed")
-            try:
-                self.release_lease(job_actor, lease_id, reason=outcome, idempotency_key=None)
-            except BrokerError as exc:
-                if exc.code not in {"lease_already_released", "lease_not_found"}:
-                    raise
-
-        def operation(session: Session) -> None:
-            stored = session.get(Job, job_id)
-            now = utcnow()
-            stored.attempts += 1
-            stored.exit_code = exit_code
-            if state in {"failed", "lost"} and stored.attempts <= stored.retries:
-                # Back in line, in its old place, with fresh cards when its turn comes.
-                stored.state = "queued"
-                stored.end_reason = f"attempt {stored.attempts}: {reason}; queued again"[:500]
-                stored.lease_id = stored.endpoint_id = stored.gpu_count = None
-                stored.pid = stored.boot_id = stored.start_ticks = stored.started_at = None
-                stored.reported_progress = stored.reported_progress_text = None
-                action = "job.retried"
-            else:
-                stored.state = state
-                stored.ended_at = now
-                stored.end_reason = reason[:500]
-                action = f"job.{state}"
-            self._audit(
-                session, actor_id=stored.actor_id, action=action, resource_type="job",
-                resource_id=stored.id, result="success",
-                summary={"reason": reason[:500], "exit_code": exit_code, "attempt": stored.attempts}, now=now,
+        gpus = [
+            gpu for uuid in uuids
+            if (gpu := session.scalar(select(GPUDevice).where(
+                GPUDevice.endpoint_id == server_id, GPUDevice.gpu_uuid == uuid,
+            ))) is not None
+        ]
+        queue_lease = self._queue_lease(session, server_id)
+        held = {card.gpu_id: card for card in self._active_cards(session, queue_lease)} if queue_lease else {}
+        moving = [held[gpu.id] for gpu in gpus if gpu.id in held]
+        if moving:
+            self._settle_cards(
+                queue_lease, moving, reason=f"started queued job {job.task_ref}",
+                released_by=SYSTEM_ACTOR_ID, now=now,
             )
-            self._bump_revision(session, now)
+            session.flush()
+            self._settle_lease_cards(session, queue_lease, now, ended_reason="its cards went to queued jobs")
+        # A card the queue had but this Mac lost track of is recorded only if
+        # no one else holds it.
+        cards = [gpu for gpu in gpus if gpu.id in held or self._active_lease_for_gpu(session, gpu.id) is None]
+        if not cards:
+            logger.warning("queued job %s started on %s with no card this Mac knows the queue had", job.id, server_id)
+            return
+        lease = self._issue_queue_held_lease(
+            session, actor_id=job.actor_id, project_id=job.project_id, task_ref=job.task_ref,
+            purpose=f"queued job {job.task_ref}", owner=f"{JOB_LEASE_OWNER_PREFIX}{job.id}",
+            server_id=server_id, duration_seconds=job.duration_seconds or UNDECLARED_DURATION_SECONDS,
+            issued_at=at, now=now,
+        )
+        self._add_lease_cards(session, lease, cards, now)
+        job.lease_id = lease.id
+        self._audit(
+            session, actor_id=job.actor_id, action="lease.issued", resource_type="lease",
+            resource_id=lease.id, result="success",
+            after={"gpu_ids": [gpu.id for gpu in cards], "state": lease.state},
+            summary={"project_id": job.project_id, "task_ref": job.task_ref, "queued_job": job.id,
+                     "gang_size": len(cards)},
+            now=now,
+        )
 
-        self._write(operation)
+    def _take_cards_back(
+        self, session: Session, job: Job, outcome: str, at: datetime, now: datetime, *, to_queue: bool = True
+    ) -> None:
+        """End a job's lease and give its cards back to its server's queue, or to everyone."""
+
+        lease = session.get(Lease, job.lease_id) if job.lease_id else None
+        if lease is None or lease.state not in ACTIVE_LEASE_STATES:
+            return
+        cards = self._active_cards(session, lease)
+        gpus = [gpu for card in cards if (gpu := session.get(GPUDevice, card.gpu_id)) is not None]
+        before = self._lease_dict(session, lease)
+        self._settle_cards(lease, cards, reason="the queued job ended", released_by=SYSTEM_ACTOR_ID, now=now)
+        session.flush()
+        reason = {"succeeded": "workload_completed", "cancelled": "workload_abandoned"}.get(outcome, "workload_failed")
+        self._settle_lease_cards(session, lease, max(at, _as_utc(lease.issued_at) or at), ended_reason=reason)
+        self._audit(
+            session, actor_id=job.actor_id, action="lease.released", resource_type="lease",
+            resource_id=lease.id, result="success", before=before, after=self._lease_dict(session, lease),
+            summary={"reason": reason, "queued_job": job.id}, now=now,
+        )
+        server_id = job.endpoint_id
+        if not to_queue or server_id is None or session.get(Endpoint, server_id) is None or not gpus:
+            return
+        # The server's queue may start its next job on them at once, so they
+        # stay its own until it says it no longer counts them.
+        queue_lease = self._queue_lease(session, server_id)
+        if queue_lease is None:
+            queue_lease = self._issue_queue_held_lease(
+                session, actor_id=SYSTEM_ACTOR_ID, project_id=QUEUE_PROJECT_ID,
+                task_ref=f"{QUEUE_LEASE_OWNER_PREFIX}{server_id}", purpose=f"job queue on {server_id}",
+                owner=f"{QUEUE_LEASE_OWNER_PREFIX}{server_id}", server_id=server_id,
+                duration_seconds=UNDECLARED_DURATION_SECONDS, issued_at=now, now=now,
+            )
+        self._add_lease_cards(session, queue_lease, gpus, now)
+
+    def _keep_queue_cards(self, session: Session, server_id: str, kept: set[str], now: datetime) -> bool:
+        """Give back the queue's idle cards its server no longer counts as the queue's."""
+
+        lease = self._queue_lease(session, server_id)
+        if lease is None:
+            return False
+        back = [card for card in self._active_cards(session, lease) if self._gpu_uuid(session, card.gpu_id) not in kept]
+        if not back:
+            return False
+        before = self._lease_dict(session, lease)
+        self._settle_cards(lease, back, reason="the queue no longer needs it", released_by=SYSTEM_ACTOR_ID, now=now)
+        session.flush()
+        self._settle_lease_cards(session, lease, now, ended_reason="the queue no longer needs its cards")
+        self._audit(
+            session, actor_id=SYSTEM_ACTOR_ID, action="lease.resized", resource_type="lease",
+            resource_id=lease.id, result="success", before=before, after=self._lease_dict(session, lease),
+            summary={"removed": [self._gpu_uuid(session, card.gpu_id) for card in back], "queue": server_id},
+            now=now,
+        )
+        return True
 
     @staticmethod
     def _compact_cores(value: float | int) -> int | float:
@@ -8315,7 +8829,9 @@ class BrokerService:
         return None
 
     @staticmethod
-    def _ensure_claim_project(session: Session, project_id: str, now: datetime) -> Project:
+    def _ensure_claim_project(
+        session: Session, project_id: str, now: datetime, *, internal: bool = False
+    ) -> Project:
         """Persist a neutral project tag only because request rows reference it.
 
         A project id is supplied by the claimant; it is not an enrollment or
@@ -8323,7 +8839,7 @@ class BrokerService:
         fairness or quota policy, while first use gets the neutral defaults.
         """
 
-        if project_id == SYSTEM_PROJECT_ID:
+        if project_id == SYSTEM_PROJECT_ID or (project_id == QUEUE_PROJECT_ID and not internal):
             raise BrokerError(
                 "reserved_project_id",
                 "the ServerPilot internal project cannot be used by workload claims",
@@ -8553,7 +9069,7 @@ class BrokerService:
                 now=now,
                 include_reclaimable_keepalive=True,
             )
-            candidates, held_back = self._within_queue_plan(session, request_data, candidates, now)
+            candidates, held_back = self._leave_queue_its_cards(session, request_data, candidates)
             if held_back:
                 excluded["reserved_for_queue"] = held_back
             selected = self._select_resources_in_group_partitions(
@@ -8753,13 +9269,13 @@ class BrokerService:
             return
         details: dict[str, Any] = {"gpu_count": constraints.gpu_count, "largest_server": largest}
         if lease is None:
-            message = f"没有一台服务器能给出 {constraints.gpu_count} 张卡，最多 {largest} 张"
+            message = f"no server can give {constraints.gpu_count} GPUs; the most is {largest}"
         else:
             # A task may still grow onto a server it names; only these are full.
             details["grows_on"] = [item.id for item in reach]
             message = (
-                f"这些服务器最多还能给这个任务加 {largest} 张卡，加不了 {constraints.gpu_count} 张；"
-                "要在别的服务器上加卡，请指明那台服务器"
+                f"these servers can add at most {largest} GPUs to this task, not {constraints.gpu_count}; "
+                "name another server with server_id to add cards there"
             )
         raise BrokerError("gpu_count_too_large", message, status_code=409, details=details)
 
@@ -8791,12 +9307,12 @@ class BrokerService:
             # caller: nothing was allocated and nothing is waiting.
             raise BrokerError(
                 "no_capacity",
-                f"没有满足本次申请的可用 GPU（需要 {constraints.gpu_count} 张）",
+                f"no free GPUs match this request (need {constraints.gpu_count})",
                 status_code=409,
                 details={"gpu_count": constraints.gpu_count, "project_policy": policy_block},
             )
         candidates, excluded = self._eligible_gpus(session, constraints=constraints, now=now)
-        candidates, held_back = self._within_queue_plan(session, request_data, candidates, now)
+        candidates, held_back = self._leave_queue_its_cards(session, request_data, candidates)
         if held_back:
             excluded["reserved_for_queue"] = held_back
         resources = self._select_resources_in_group_partitions(session, candidates, constraints)
@@ -8804,7 +9320,7 @@ class BrokerService:
             self._refuse_beyond_any_server(session, constraints, lease=None)
             raise BrokerError(
                 "no_capacity",
-                f"没有满足本次申请的可用 GPU（需要 {constraints.gpu_count} 张）",
+                f"no free GPUs match this request (need {constraints.gpu_count})",
                 status_code=409,
                 # Counts per exclusion reason, so the caller can see whether the
                 # cards went to other claims, to keepalive, or to stale telemetry.
@@ -9025,7 +9541,9 @@ class BrokerService:
         held = self._held_task(session, actor, request_data)
         if held is not None:
             return held
-        project = self._ensure_claim_project(session, request_data.project_id, now)
+        project = self._ensure_claim_project(
+            session, request_data.project_id, now, internal=self._is_queue_actor(actor),
+        )
         if not project.enabled:
             raise BrokerError("project_disabled", "project is disabled", status_code=409)
         self._require_known_scope(session, request_data.constraints)
@@ -9052,7 +9570,7 @@ class BrokerService:
             "event_id": event.id,
             "snapshot_revision": revision,
             "lease": self._lease_dict(session, lease),
-            "authority": "这里只分配 GPU；启动任务仍需遵守项目或资源所有者的授权。",
+            "authority": "ServerPilot only allocates GPUs; starting work still needs the authorization of the project or resource owner.",
         }
         if idempotency_key is not None:
             self._remember_idempotency(
@@ -9102,7 +9620,7 @@ class BrokerService:
         except PluginError as exc:
             error_text = str(exc)
             self._write(lambda session: mark(session, "release_pending", error_text))
-            raise BrokerError("plugin_release_failed", "归还结果待确认，分配仍保留。", status_code=409,
+            raise BrokerError("plugin_release_failed", "the return is unconfirmed, so the allocation stays", status_code=409,
                               details={"allocation_id": allocation["id"]}) from exc
         self._write(lambda session: mark(session, "released", None))
 
@@ -9210,7 +9728,7 @@ class BrokerService:
                 status_code=403,
             )
         if not reason.strip():
-            raise BrokerError("release_reason_required", "释放 GPU 时需要提供原因", status_code=422)
+            raise BrokerError("release_reason_required", "releasing GPUs needs a reason", status_code=422)
 
         # A plugin release runs a subprocess, which must not happen while the
         # single writer lock is held. Doing it first means a failed write leaves
@@ -9221,7 +9739,7 @@ class BrokerService:
         def operation(session: Session) -> dict[str, Any]:
             lease = session.get(Lease, lease_id)
             if lease is None:
-                raise BrokerError("lease_not_found", "找不到这个 GPU 租约", status_code=404)
+                raise BrokerError("lease_not_found", "no such lease", status_code=404)
             self._reject_generic_keepalive_mutation(lease)
             if idempotency_key is not None:
                 existing = self._idempotent(
@@ -9231,11 +9749,12 @@ class BrokerService:
                     return existing
             if not self._can_manage_lease(actor, lease) and not operator_override:
                 raise BrokerError(
-                    "lease_forbidden", "不能释放其他 Agent 的 GPU 租约", status_code=403
+                    "lease_forbidden", "cannot release another agent's lease", status_code=403
                 )
+            self._refuse_queue_held(actor, lease)
             if lease.state in TERMINAL_LEASE_STATES:
                 raise BrokerError(
-                    "lease_already_released", "这个 GPU 租约已经结束", status_code=409
+                    "lease_already_released", "this lease has already ended", status_code=409
                 )
             now = utcnow()
             revision = self._bump_revision(session, now)
@@ -9340,8 +9859,17 @@ class BrokerService:
             return {
                 "allowed": False,
                 "blocked_reason": "empty_workload_lease_required",
-                "message": "只有仍持有 GPU 的工作租约或占卡租约可以在这里清理。",
+                "message": "only a workload or keepalive lease that still holds GPUs can be cleared here",
                 "details": {"lease_kind": lease.kind, "lease_state": lease.state},
+            }
+        if self._held_for_queue(lease):
+            # A server's queue may start a job on these at any moment, even
+            # while this Mac cannot see it; cancelling the job is the way.
+            return {
+                "allowed": False,
+                "blocked_reason": "held_by_queue",
+                "message": "these cards belong to a queued job; cancel the job to return them",
+                "details": {},
             }
         allocated = [item for item in self._allocations(session, lease.id) if item.release_granularity == "allocation"]
         if allocated:
@@ -9349,17 +9877,17 @@ class BrokerService:
                 idle = self._allocation_idle(item, now)
                 if not idle:
                     return {"allowed": False, "blocked_reason": "allocation_not_confirmed_idle",
-                            "message": "尚未确认整个分配持续空闲。", "details": {}}
+                            "message": "the whole allocation is not yet confirmed idle", "details": {}}
             lost_for = (now - (_as_utc(lease.last_heartbeat_at) or now)).total_seconds()
             idle_for = min((now - (_as_utc(item.idle_since) or now)).total_seconds() for item in allocated)
             allowed = min(lost_for, idle_for) >= self.inventory.idle_lease_alert_seconds
             return {"allowed": allowed, "blocked_reason": None if allowed else "lease_recently_live",
-                    "message": "可归还整个分配。" if allowed else "任务仍有心跳或空闲时间不足。", "details": {}}
+                    "message": "the whole allocation can be returned" if allowed else "the task still has a heartbeat or has not been idle long enough", "details": {}}
         if not active:
             return {
                 "allowed": False,
                 "blocked_reason": "lease_has_no_resources",
-                "message": "这个租约已经没有持有中的 GPU。",
+                "message": "this lease no longer holds any GPU",
                 "details": {},
             }
         for resource in [] if endpoint_unreachable else active:
@@ -9368,7 +9896,7 @@ class BrokerService:
                 return {
                     "allowed": False,
                     "blocked_reason": "conflict_process_present",
-                    "message": "仍观察到运行中的进程，不能释放这张 GPU 的占用。",
+                    "message": "a process still runs on this GPU, so it cannot be released",
                     "details": {"gpu_id": resource.gpu_id, "process_count": len(processes)},
                 }
         if lease.kind == "keepalive" or endpoint_unreachable:
@@ -9380,10 +9908,10 @@ class BrokerService:
                 "allowed": False,
                 "blocked_reason": "lease_holder_recently_alive",
                 "message": (
-                    f"这个租约的持有者刚刚还在：{int(age // 60)} 分钟前仍能观察到它的进程或心跳。"
-                    "分阶段的任务在两批之间本来就没有进程，因此要连续 "
-                    f"{alert_after // 60} 分钟既没有进程也没有心跳，才能在这里清理。"
-                    "请稍后再试，或让持有者自己释放。"
+                    f"the holder was active {int(age // 60)} minutes ago (a process or heartbeat). "
+                    "Staged tasks run no process between batches, so it takes "
+                    f"{alert_after // 60} minutes with neither before this lease can be cleared. "
+                    "Retry later, or ask the holder to release it."
                 ),
                 "details": {
                     "liveness_age_seconds": round(age, 1),
@@ -9446,7 +9974,7 @@ class BrokerService:
             self._require_endpoint_manager(actor, endpoint)
             lease = session.get(Lease, lease_id)
             if lease is None:
-                raise BrokerError("lease_not_found", "找不到这个 GPU 租约", status_code=404)
+                raise BrokerError("lease_not_found", "no such lease", status_code=404)
             # Which leases may be cleared here is `_manual_release_verdict`'s
             # single answer, applied below once the machine's own proof is in.
             # Repeating the state and resource tests here is how this path came
@@ -9481,7 +10009,7 @@ class BrokerService:
                 # and a machine that does not answer gives none.
                 raise BrokerError(
                     "conflict_observation_stale",
-                    "服务器连不上，无法证明卡上没有进程；请在 ServerPilot App 里由人处理",
+                    "the server is unreachable, so its cards cannot be shown empty; a person must handle this in the ServerPilot App",
                     status_code=409,
                     details={"endpoint_unreachable": True},
                 )
@@ -9508,7 +10036,7 @@ class BrokerService:
             ):
                 raise BrokerError(
                     "conflict_observation_stale",
-                    "需要一次完整且最新的服务器采集后才能释放空闲占用",
+                    "releasing idle cards needs a complete, fresh server observation",
                     status_code=409,
                 )
 
@@ -9537,7 +10065,7 @@ class BrokerService:
                 ):
                     raise BrokerError(
                         "conflict_observation_incomplete",
-                        "最新采集没有完整覆盖这张 GPU，暂不释放占用",
+                        "the latest observation did not fully cover this GPU, so it stays held",
                         status_code=409,
                         details={"gpu_id": gpu.id},
                     )
@@ -10071,9 +10599,9 @@ class BrokerService:
                 # ON/OFF/ERROR and the endpoint policy drives reconciliation.
                 lease.expires_at = None
                 continue
-            if self._is_job_lease(lease):
-                # The dispatcher watches a queued job's process and returns its
-                # cards when it exits. A job still loading data is not idle.
+            if self._held_for_queue(lease):
+                # A server's queue starts its jobs on these and takes them back
+                # when they exit. A job still loading data is not idle.
                 continue
             allocation = session.scalar(select(ResourceAllocation).where(
                 ResourceAllocation.lease_id == lease.id, ResourceAllocation.release_granularity == "allocation",
@@ -10412,19 +10940,19 @@ class BrokerService:
                 ResourceAllocation.state.not_in(["released", "expired", "failed"]),
             ).limit(1))
             if unresolved is not None:
-                raise BrokerError("endpoint_has_active_allocations", "仍有未确认归还的远端分配，不能删除其连接信息。", status_code=409)
+                raise BrokerError("endpoint_has_active_allocations", "remote allocations are not yet confirmed returned, so the connection cannot be deleted", status_code=409)
             unreachable = self._endpoint_is_unreachable(session, endpoint.id, now)
             held_by = set() if unreachable else self._endpoint_active_lease_kinds(session, endpoint.id)
             if "workload" in held_by:
                 raise BrokerError(
                     "endpoint_has_active_leases",
-                    "这台服务器上还有进行中的任务，请先在“任务”页归还后再删除。",
+                    "this server still has active tasks; return them before deleting it",
                     status_code=409,
                 )
             if held_by:
                 raise BrokerError(
                     "endpoint_keepalive_active",
-                    "这台服务器正在占卡，请先结束占卡后再删除。",
+                    "keepalive is running on this server; stop it before deleting the server",
                     status_code=409,
                 )
             # Deleting a server that stopped answering is how an operator says
@@ -10790,10 +11318,10 @@ class BrokerService:
                             "id": endpoint.id,
                             "expected": __version__,
                             "actual": None,
-                            "next_step": f"在 {endpoint.id} 上重装与控制面同版本的 collector",
+                            "next_step": f"reinstall the collector on {endpoint.id} at the control plane's version",
                         }
                     )
-                    next_steps.append(f"在 {endpoint.id} 上重装与控制面同版本的 collector")
+                    next_steps.append(f"reinstall the collector on {endpoint.id} at the control plane's version")
                 elif reported != __version__:
                     status = "mismatch"
                     version_mismatches.append(
@@ -10802,10 +11330,10 @@ class BrokerService:
                             "id": endpoint.id,
                             "expected": __version__,
                             "actual": reported,
-                            "next_step": f"在 {endpoint.id} 上重装与控制面同版本的 collector",
+                            "next_step": f"reinstall the collector on {endpoint.id} at the control plane's version",
                         }
                     )
-                    next_steps.append(f"在 {endpoint.id} 上重装与控制面同版本的 collector")
+                    next_steps.append(f"reinstall the collector on {endpoint.id} at the control plane's version")
                 else:
                     status = "ok"
                 collectors.append(
@@ -10827,10 +11355,10 @@ class BrokerService:
                         "id": None,
                         "expected": __version__,
                         "actual": None,
-                        "next_step": "未找到 serverpilot-mcp，请安装或检查本机 MCP 入口",
+                        "next_step": "serverpilot-mcp not found; install it or check the local MCP entry",
                     }
                 )
-                next_steps.append("未找到 serverpilot-mcp，请安装或检查本机 MCP 入口")
+                next_steps.append("serverpilot-mcp not found; install it or check the local MCP entry")
             failure_payload = [
                 {
                     "path": str(failure.path),
@@ -10842,7 +11370,7 @@ class BrokerService:
             ]
             for failure in failure_payload:
                 label = failure["plugin_id"] or failure["path"]
-                next_steps.append(f"插件 {label} 发现失败：{failure['error']}")
+                next_steps.append(f"plugin {label} discovery failed: {failure['error']}")
             return self.envelope(
                 session,
                 {

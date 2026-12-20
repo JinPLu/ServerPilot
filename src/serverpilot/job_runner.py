@@ -1,39 +1,32 @@
-"""Starting, watching and stopping a queued job's command on one server.
+"""How the Mac talks to a server's job queue.
 
-These are the only commands ServerPilot runs on a user's behalf, and only for
-a job that was handed to its queue. Each is a fixed shell text built here, run
-as the SSH login account over the sealed connection:
+The queue on a server is ``queue_runner.py``: ServerPilot installs it under
+``~/.serverpilot/queue/<server>/`` and the server runs it with its own
+``python3``. It starts the queue's jobs one after another by itself, so the
+queue goes on while this Mac sleeps or is away. While the Mac can reach the
+server it syncs every few seconds over the sealed SSH connection, with one
+fixed shell text built here, as the SSH login account:
 
-* **launch** writes the command to ``~/.serverpilot/jobs/<run>/run.sh``, one
-  directory per attempt, and starts it under ``setsid``, so its PID is also its
-  process group, with
-  ``CUDA_DEVICE_ORDER``, ``CUDA_VISIBLE_DEVICES`` and ``SERVERPILOT_GPU_COUNT``
-  set. Output goes to ``serverpilot-logs/`` under the working directory. A
-  small ``sh`` around it records the PID and, when the command ends, its exit
-  code, so an exit is read back rather than guessed.
-* **observe** reports, for every job it is asked about, the exit code if one
-  was written, or whether that PID is still the process that was started
-  (same boot, same kernel start time), or that it is gone without one.
-* **signal** sends TERM or KILL to the job's process group, and only while
-  the PID is still the one that was started.
+* **sync** hands the runner what changed (new jobs and their order, jobs moved
+  elsewhere, jobs to stop, the cards the queue may use) and reads back what
+  happened since the last sync, with the server's own times.
+* **install** writes the runner when the server has none or an older one; the
+  sync says so rather than running something it does not know.
 
-* **recover** reads back what a launch left behind, for a daemon that stopped
-  between claiming a job's cards and hearing that it started.
-
-The command itself is carried as base64, so nothing in it is ever parsed by a
-shell here; it runs with ``bash -l`` in the working directory, so the login
-profile's ``PATH`` applies. Most ``~/.bashrc`` files stop early outside an
-interactive shell, so a command that needs conda activates it itself.
+These are still the only commands ServerPilot runs on a user's behalf, and
+only for jobs handed to its queue. A job's command travels inside the base64
+payload, so no shell here or there parses it; on the server it runs with
+``bash -l`` in its working directory.
 """
 
 from __future__ import annotations
 
-import asyncio
 import base64
+import hashlib
+import json
 import re
 import shlex
-from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -42,37 +35,69 @@ from serverpilot.config import SSH_BUDGETS, EndpointConfig
 
 Runner = Callable[[EndpointConfig, str], Awaitable[RawSSHResult]]
 
-#: How long a stopped job gets to save and exit before it is killed.
-TERM_GRACE_SECONDS = 10.0
-JOB_ROOT = "$HOME/.serverpilot/jobs"
+RUNNER_SOURCE = Path(__file__).with_name("queue_runner.py").read_text(encoding="utf-8")
+#: Which runner a server has, so an older one is replaced before it is used.
+RUNNER_VERSION = hashlib.sha256(RUNNER_SOURCE.encode()).hexdigest()[:16]
+QUEUE_ROOT = "$HOME/.serverpilot/queue"
 LOG_DIRECTORY = "serverpilot-logs"
-_BOOT = "$(cat /proc/sys/kernel/random/boot_id)"
+#: A remote command is one argument, which Linux caps at 128 KiB; new jobs
+#: past this much JSON wait for the next sync.
+PAYLOAD_BUDGET_BYTES = 60_000
+
+_PYTHON = (
+    'PY=""; for c in python3 /usr/bin/python3 /usr/local/bin/python3; do '
+    'if command -v "$c" >/dev/null 2>&1; then PY=$(command -v "$c"); break; fi; done'
+)
 
 
 class JobRunnerError(RuntimeError):
     """The server did not do what was asked, in words a person can act on."""
 
 
-@dataclass(frozen=True)
-class Launched:
-    pid: int
-    boot_id: str
-    start_ticks: int | None
-    log_path: str
+def queue_directory(server_id: str) -> str:
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", server_id).strip("-.") or "server"
+    return f'"{QUEUE_ROOT}/{safe}"'
 
 
-@dataclass(frozen=True)
-class Seen:
-    #: "exit" with the exit code, "alive" with the process start ticks, or "gone".
-    kind: str
-    value: int | None
+def log_name(job_id: str, task: str) -> str:
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", task).strip("-.")[:80] or "job"
+    return f"{safe}-{job_id[:8]}.log"
 
 
-@dataclass(frozen=True)
-class Observed:
-    boot_id: str
-    jobs: dict[str, Seen]
-    progress: dict[str, tuple[float, str | None]] = field(default_factory=dict)
+def install_command(server_id: str) -> str:
+    encoded = base64.b64encode(RUNNER_SOURCE.encode()).decode()
+    return "\n".join((
+        "set -e",
+        f"d={queue_directory(server_id)}",
+        'mkdir -p "$d"',
+        f"printf '%s' {encoded} | base64 -d > \"$d/runner.py.tmp\"",
+        'mv "$d/runner.py.tmp" "$d/runner.py"',
+        f"printf '%s' {RUNNER_VERSION} > \"$d/version\"",
+        "echo installed",
+    ))
+
+
+def sync_command(server_id: str, payload: dict[str, Any]) -> str:
+    encoded = base64.b64encode(json.dumps(payload, sort_keys=True).encode()).decode()
+    return "\n".join((
+        f"d={queue_directory(server_id)}",
+        'mkdir -p "$d"',
+        _PYTHON,
+        """if [ -z "$PY" ]; then printf '{"error": "no_python3"}'; exit 0; fi""",
+        f'if [ "$(cat "$d/version" 2>/dev/null)" != {RUNNER_VERSION} ]; then '
+        """printf '{"error": "needs_install"}'; exit 0; fi""",
+        f'exec "$PY" "$d/runner.py" sync "$d" {shlex.quote(encoded)}',
+    ))
+
+
+def parse_reply(stdout: str) -> dict[str, Any]:
+    try:
+        reply = json.loads(stdout.strip().splitlines()[-1])
+    except (IndexError, ValueError) as exc:
+        raise JobRunnerError("the server's queue did not answer") from exc
+    if not isinstance(reply, dict):
+        raise JobRunnerError("the server's queue did not answer")
+    return reply
 
 
 _RATIO_RE = re.compile(r"^([0-9][0-9,]*(?:\.[0-9]+)?)\s*/\s*([0-9][0-9,]*(?:\.[0-9]+)?)(?:\s+(.*))?$")
@@ -131,153 +156,10 @@ def sealed_runner(control_dir: Path) -> Runner:
             remote_command=command,
             control_dir=control_dir,
             deadline_seconds=SSH_BUDGETS.probe_deadline_seconds,
-            what="queued job",
+            what="job queue",
         )
 
     return run
-
-
-def log_name(job_id: str, task: str) -> str:
-    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", task).strip("-.")[:80] or "job"
-    return f"{safe}-{job_id[:8]}.log"
-
-
-def _start_ticks(pid: str) -> str:
-    # Field 22 of /proc/<pid>/stat, counted after the parenthesised name,
-    # which may itself contain spaces.
-    return f"$(sed 's/^.*) //' /proc/{pid}/stat 2>/dev/null | cut -d' ' -f20)"
-
-
-def launch_command(
-    *,
-    job_id: str,
-    task: str,
-    command: str,
-    cwd: str | None,
-    visible_devices: str,
-    gpu_count: int,
-) -> str:
-    """The launch, run in ``cwd``, or in the login account's home when it is None."""
-
-    directory = f'"{JOB_ROOT}/{job_id}"'
-    encoded = base64.b64encode(command.encode()).decode()
-    wrapper = (
-        'echo $$ > "$1/pid.tmp" && mv "$1/pid.tmp" "$1/pid"; '
-        'bash -l "$1/run.sh"; code=$?; '
-        'echo "$code" > "$1/exit.tmp" && mv "$1/exit.tmp" "$1/exit"'
-    )
-    environment = " ".join(
-        f"{name}={shlex.quote(value)}"
-        for name, value in (
-            ("CUDA_DEVICE_ORDER", "PCI_BUS_ID"),
-            ("CUDA_VISIBLE_DEVICES", visible_devices),
-            ("SERVERPILOT_GPU_COUNT", str(gpu_count)),
-            ("SERVERPILOT_JOB", task),
-        )
-    )
-    return "\n".join((
-        "set -e",
-        f"d={directory}",
-        'mkdir -p "$d"',
-        f"cd -- {shlex.quote(cwd)}" if cwd else "cd",
-        f"mkdir -p {LOG_DIRECTORY}",
-        f'log="$PWD/{LOG_DIRECTORY}/{log_name(job_id, task)}"',
-        'printf \'%s\' "$log" > "$d/log"',
-        f"printf '%s' {encoded} | base64 -d > \"$d/run.sh\"",
-        'rm -f "$d/pid" "$d/exit" "$d/progress"',
-        f"export {environment} SERVERPILOT_PROGRESS_FILE=\"$d/progress\"",
-        f"setsid nohup sh -c {shlex.quote(wrapper)} sh \"$d\" >> \"$log\" 2>&1 < /dev/null &",
-        "i=0",
-        'while [ ! -s "$d/pid" ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done',
-        'pid=$(cat "$d/pid")',
-        "printf 'pid %s\\n' \"$pid\"",
-        f"printf 'boot %s\\n' \"{_BOOT}\"",
-        f"printf 'start %s\\n' \"{_start_ticks('$pid')}\"",
-        "printf 'log %s\\n' \"$log\"",
-    ))
-
-
-def parse_launch(stdout: str) -> Launched:
-    fields = dict(line.split(" ", 1) for line in stdout.splitlines() if " " in line)
-    try:
-        ticks = fields.get("start", "").strip()
-        return Launched(
-            pid=int(fields["pid"]),
-            boot_id=fields["boot"].strip(),
-            start_ticks=int(ticks) if ticks.isdigit() else None,
-            log_path=fields["log"].strip(),
-        )
-    except (KeyError, ValueError) as exc:
-        raise JobRunnerError("the server did not report the started process") from exc
-
-
-def observe_command(jobs: Sequence[tuple[str, int]]) -> str:
-    lines = [f"printf 'boot %s\\n' \"{_BOOT}\""]
-    for job_id, pid in jobs:
-        directory = f'"{JOB_ROOT}/{job_id}"'
-        lines.append(
-            f'if [ -s {directory}/exit ]; then printf \'exit {job_id} %s\\n\' "$(cat {directory}/exit)"; '
-            f"elif [ -r /proc/{int(pid)}/stat ]; then printf 'alive {job_id} %s\\n' \"{_start_ticks(str(int(pid)))}\"; "
-            f"else printf 'gone {job_id}\\n'; fi; "
-            f'if [ -s {directory}/progress ]; then printf \'progress {job_id} %s\\n\' "$(tail -n 1 {directory}/progress | tr \'\\r\\n\' \'  \' | head -c 120)"; fi'
-        )
-    return "\n".join(lines)
-
-
-def parse_observe(stdout: str) -> Observed:
-    boot_id = ""
-    jobs: dict[str, Seen] = {}
-    progress: dict[str, tuple[float, str | None]] = {}
-    for line in stdout.splitlines():
-        if line.startswith("progress "):
-            parts = line.split(" ", 2)
-            if len(parts) == 3:
-                parsed = parse_progress(parts[2])
-                if parsed is not None:
-                    progress[parts[1]] = parsed
-            continue
-        parts = line.split()
-        if len(parts) >= 2 and parts[0] == "boot":
-            boot_id = parts[1]
-        elif len(parts) >= 2 and parts[0] in {"exit", "alive", "gone"}:
-            value = parts[2] if len(parts) > 2 else ""
-            jobs[parts[1]] = Seen(parts[0], int(value) if value.lstrip("-").isdigit() else None)
-    if not boot_id:
-        raise JobRunnerError("the server did not report its boot id")
-    return Observed(boot_id, jobs, progress)
-
-
-def recover_command(job_id: str) -> str:
-    directory = f'"{JOB_ROOT}/{job_id}"'
-    return "\n".join((
-        f"printf 'boot %s\\n' \"{_BOOT}\"",
-        f'if [ -s {directory}/pid ]; then',
-        f'pid=$(cat {directory}/pid)',
-        "printf 'pid %s\\n' \"$pid\"",
-        f"printf 'start %s\\n' \"{_start_ticks('$pid')}\"",
-        f"printf 'log %s\\n' \"$(cat {directory}/log 2>/dev/null)\"",
-        "fi",
-    ))
-
-
-def parse_recover(stdout: str) -> Launched | None:
-    """What a launch left on the server, or None if it never got that far."""
-
-    if not any(line.startswith("pid ") for line in stdout.splitlines()):
-        return None
-    return parse_launch(stdout)
-
-
-def signal_command(*, pid: int, boot_id: str, start_ticks: int | None, signal: str) -> str:
-    if signal not in {"TERM", "KILL"}:
-        raise ValueError(signal)
-    same_process = f'[ "{_BOOT}" = {shlex.quote(boot_id)} ]'
-    if start_ticks is not None:
-        same_process += f' && [ "{_start_ticks(str(int(pid)))}" = {int(start_ticks)} ]'
-    return (
-        f"if {same_process}; then kill -{signal} -- -{int(pid)} 2>/dev/null && echo sent || echo gone; "
-        "else echo gone; fi"
-    )
 
 
 async def _run(run: Runner, endpoint: EndpointConfig, command: str, what: str) -> str:
@@ -288,31 +170,15 @@ async def _run(run: Runner, endpoint: EndpointConfig, command: str, what: str) -
     return result.stdout
 
 
-async def launch(run: Runner, endpoint: EndpointConfig, **job: Any) -> Launched:
-    return parse_launch(await _run(run, endpoint, launch_command(**job), "starting the job"))
+async def sync(run: Runner, endpoint: EndpointConfig, server_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """One sync with a server's queue, installing the runner first when it has none."""
 
-
-async def recover(run: Runner, endpoint: EndpointConfig, job_id: str) -> Launched | None:
-    return parse_recover(await _run(run, endpoint, recover_command(job_id), "checking a started job"))
-
-
-async def observe(run: Runner, endpoint: EndpointConfig, jobs: Sequence[tuple[str, int]]) -> Observed:
-    return parse_observe(await _run(run, endpoint, observe_command(jobs), "checking jobs"))
-
-
-async def stop(
-    run: Runner,
-    endpoint: EndpointConfig,
-    *,
-    pid: int,
-    boot_id: str,
-    start_ticks: int | None,
-    sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
-) -> None:
-    """TERM the job's process group, then KILL whatever is left after the grace."""
-
-    identity = {"pid": pid, "boot_id": boot_id, "start_ticks": start_ticks}
-    if (await _run(run, endpoint, signal_command(signal="TERM", **identity), "stopping the job")).strip() != "sent":
-        return
-    await sleep(TERM_GRACE_SECONDS)
-    await _run(run, endpoint, signal_command(signal="KILL", **identity), "stopping the job")
+    reply = parse_reply(await _run(run, endpoint, sync_command(server_id, payload), "syncing the queue"))
+    if reply.get("error") == "needs_install":
+        await _run(run, endpoint, install_command(server_id), "installing the queue")
+        reply = parse_reply(await _run(run, endpoint, sync_command(server_id, payload), "syncing the queue"))
+    if reply.get("error") == "no_python3":
+        raise JobRunnerError("the server has no python3 to run its queue")
+    if reply.get("error"):
+        raise JobRunnerError(f"the server's queue answered {reply['error']}")
+    return reply
