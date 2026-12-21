@@ -18,7 +18,7 @@ REVISE。底层设计判断多数正确且应保留（单写者 SQLite + `BEGIN 
 - Frozen candidate: `master` @ `d4cc449`（tag `v1.8.0`）+ 未提交的插件子系统工作区
 - Authoritative owner and independence: Root agent 汇总，**非独立**——同一 Root 随后执行了据此产生的整改。取证由五个 subagent 分头完成、彼此不共享结论；汇总与裁决不独立于执行方
 - Scope and exclusions: 覆盖 MCP 规范符合度、仓库/打包/CI/发布、后端架构与并发、桌面端与发布分发、安全边界与声明真实性。不覆盖：算法正确性、UI 视觉审美、性能基准
-- Successor: 整改计划见 `docs/teamwork/plans/open-source-readiness-overhaul.md`
+- Successor: 整改计划见 `docs/project/plans/open-source-readiness-overhaul.md`
 
 ## Criteria and protected boundaries
 

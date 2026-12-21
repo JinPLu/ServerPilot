@@ -35,7 +35,7 @@ marketing/
 # TEAMWORK_LOCAL_START
 # Teamwork local runtime state and project documents
 .codegraph/
-# Personal network troubleshooting stays local; the rest of docs/teamwork is public.
-docs/teamwork/records/openvpn-network-change.md
-docs/teamwork/records/baige-corplink-disconnect.md
+# Personal network troubleshooting stays local; the rest of docs/project is public.
+docs/project/records/openvpn-network-change.md
+docs/project/records/baige-corplink-disconnect.md
 # TEAMWORK_LOCAL_END

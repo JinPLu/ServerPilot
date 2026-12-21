@@ -27,8 +27,8 @@ updated: 2026-08-27
 
 - Project constraints: `AGENTS.md`.
 - Accepted host plan: `~/.cursor/plans/server-group-gpu-demand_71883659.plan.md`.
-- This durable plan: `docs/teamwork/plans/server-groups-and-gpu-demand.md`.
-- Completion evidence will be recorded in `docs/teamwork/records/server-groups-and-gpu-demand-review.md`.
+- This durable plan: `docs/project/plans/server-groups-and-gpu-demand.md`.
+- Completion evidence will be recorded in `docs/project/records/server-groups-and-gpu-demand-review.md`.
 
 ## Dependencies and parallel tracks
 

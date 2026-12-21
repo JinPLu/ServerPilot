@@ -30,9 +30,9 @@ updated: 2026-08-26
 ## Authoritative project records
 
 - 宿主计划：`~/.cursor/plans/serverpilot_全面整改_e1fcb7ad.plan.md`
-- 复查结论明细：`docs/teamwork/records/open-source-readiness-review.md`
-- keepalive 恢复入口决定：`docs/teamwork/records/keepalive-recovery-not-lease-ttl.md`
-- 前置计划：`docs/teamwork/plans/server-plugin-mechanism.md`（插件机制本身，本计划把它的产物泛化后开源）
+- 复查结论明细：`docs/project/records/open-source-readiness-review.md`
+- keepalive 恢复入口决定：`docs/project/records/keepalive-recovery-not-lease-ttl.md`
+- 前置计划：`docs/project/plans/server-plugin-mechanism.md`（插件机制本身，本计划把它的产物泛化后开源）
 
 ## Dependencies and parallel tracks
 

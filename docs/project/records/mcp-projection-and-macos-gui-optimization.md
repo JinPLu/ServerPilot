@@ -54,7 +54,7 @@ supersedes: `docs/teamwork/plans/2026-08-21-mcp-projection-and-macos-gui-optimiz
 
 ## 阶段三状态
 
-- **3.1 审计已完成**：`docs/teamwork/records/macos-design-contract-audit.md`。9 项符合、5 项偏差（D1–D5）、5 项可访问性发现（A1–A5）。
+- **3.1 审计已完成**：`docs/project/records/macos-design-contract-audit.md`。9 项符合、5 项偏差（D1–D5）、5 项可访问性发现（A1–A5）。
 - **已落地**：D1（表头图标 `terminal` → `server.rack`）、D3（`数据更新间隔` → `数据采集间隔`，含 UI 测试与夹具证据脚本共 6 处同步）、D4（使用情况页空状态文案）。
 - **已落地（用户 2026-08-21 批准按推荐执行）**：
   - **A1**：`success` `#3EB866` → `#339653`、`warning` `#F2B100` → `#AA7C00`（只改明度、保持色相），`danger` 达标不变。实测 vs 内容表面 3.48 / 3.50 / 3.55，vs 页面底色 3.01 / 3.03 / 3.07，全部过 WCAG 1.4.11 的 3.0 且三者视觉权重一致。`DESIGN_SYSTEM.md` §3 颜色表与对比度下限同步更新。未取 4.5 档（`#287642` / `#866200`）——琥珀会变成橄榄褐，丢掉调色板 identity，而契约本就只要求这些色用于图形对象。
@@ -182,7 +182,7 @@ lease-telemetry 规则里的那句「free card 上的负载是 ServerPilot 自�
 
 - 本机未安装 XCTest（`docs/IMPLEMENTATION_STATUS_zh.md` 已记录），Swift 单测与 XCUITest 无法运行；可访问性结论只能来自实机走查与静态检查，不能宣称自动化验证通过。
 - 基线取自单服务器 8 卡的一次真实会话；多服务器场景的节省比例应在实际多端点环境复测后再声明。
-- case-v2 工具（`case-inspect` / `case-schema` / `case-apply`）本机不可用，本 checkpoint 按 `docs/teamwork/plans/` 既有先例落盘。
+- case-v2 工具（`case-inspect` / `case-schema` / `case-apply`）本机不可用，本 checkpoint 按 `docs/project/plans/` 既有先例落盘。
 
 ##### Upgrade note
 
@@ -194,4 +194,4 @@ lease-telemetry 规则里的那句「free card 上的负载是 ServerPilot 自�
 
 ### 2026-08-29 — 记录迁移改名
 
-本文件由 `docs/teamwork/plans/2026-08-21-mcp-projection-and-macos-gui-optimization-r2.md` 迁移改名为 `docs/teamwork/records/mcp-projection-and-macos-gui-optimization.md`：日期前缀与 `-r2` 版本号都不表达 identity（本文件记录的是阶段二方向修正后的交付结果，kind 应为 records 而非 plans；`-r2` 只是当时的版本序号），按落盘契约的 slug 规则一并去掉。改名前本文件 History 未记录旧路径，`grep -rn 'r2' docs/teamwork/records/mcp-projection-and-macos-gui-optimization.md` 因此无输出、外部引用无法回查；本条补记旧路径 → 新路径，不改写任何已有条目的判断或正文。
+本文件由 `docs/teamwork/plans/2026-08-21-mcp-projection-and-macos-gui-optimization-r2.md` 迁移改名为 `docs/project/records/mcp-projection-and-macos-gui-optimization.md`：日期前缀与 `-r2` 版本号都不表达 identity（本文件记录的是阶段二方向修正后的交付结果，kind 应为 records 而非 plans；`-r2` 只是当时的版本序号），按落盘契约的 slug 规则一并去掉。改名前本文件 History 未记录旧路径，`grep -rn 'r2' docs/project/records/mcp-projection-and-macos-gui-optimization.md` 因此无输出、外部引用无法回查；本条补记旧路径 → 新路径，不改写任何已有条目的判断或正文。

@@ -561,7 +561,7 @@ daemon 重启要几秒，下一个连接又把启动中的进程杀掉，排队�
 
 ## 4.0 Agent 与 App 重设计（2026-10-31 发布）
 
-计划见 `docs/teamwork/plans/v4-agent-and-app-redesign.md`。P0–P6 已完成，经用户决定发布；下方未验证项随版本带出。
+计划见 `docs/project/plans/v4-agent-and-app-redesign.md`。P0–P6 已完成，经用户决定发布；下方未验证项随版本带出。
 
 已完成：迁移 0041、按服务器判定回收、`keep_idle`、提醒引擎、七个 MCP 工具、全部路由迁到
 `/api/v2`（v1 已删除，测试约束）、App 总览页、提醒页、菜单栏、系统通知、结果提示、pulse 轮询、
@@ -863,7 +863,7 @@ Python 全量测试 `616 passed`，Ruff 通过。未改数据库 schema，无新
 - **租约遥测按持有期夹紧。** snapshot 为 workload 租约的卡新增 `telemetry.lease_recent_average`，样本下界取 `lease.issued_at`；MCP 的 `leased_gpus[].recent_average` 与 `lease.telemetry_window` 改读它。未夹紧的 `recent_average` 不动——它描述这张卡本身，是 App 消费的另一个事实。样本不足为 `null`，`current` 仍可读。
 - **lease 投影新增只读 `last_process_observed_at`**：这些卡上最后一次运行计算进程的时间，**下界取 `process_started_at >= lease.issued_at`**——只有在你拿到卡之后启动的进程才可能是你的。用 `last_seen_at` 做下界挡不住一个跨越分配时刻仍在被观测的旧进程。它不参与任何放行判断。
 
-**服务端门槛：先前否决的是判据，不是门槛本身。** release-empty 最初提出的门槛建立在 `idle_since` 上，被否决的理由成立且仍然成立：`_reconcile_idle_lease` 只在 `kind != "keepalive"` 且 state ∈ {HELD, ACTIVE} 时更新它，故 keepalive 与 CONFLICT 租约的该值恒为 `None` 或冻结，任何基于它的阈值都会让这条人工恢复路径在自己的目标场景上永久 409。p8908 事故（`docs/teamwork/records/keepalive-workload-collision-p8908.md`）随后给出了相反方向的证据：没有门槛时，一个健康的 8 卡租约在两批 shard 之间被人点掉，8 秒后被占卡程序占满显存。现在的门槛换的是判据而不是阈值——用「租约存活年龄」（该租约各 GPU 上最后一次进程观察与 `lease.last_heartbeat_at` 二者取晚，再与 `now` 相减），它对 CONFLICT 租约同样有定义，且 keepalive 租约与已失联端点两种情形豁免这道**存活窗口**，因此原否决意见指出的永久 409 不会发生。豁免的只有存活窗口：keepalive 租约仍然要求它的每张卡当前没有进程，否则以 `conflict_process_present` 拒绝——清掉一个 worker 仍在跑的占卡租约，会把占了 80% 显存的 worker 留在卡上而没有任何租约指向它，停卡计划也再找不到它。已失联端点是唯一连这层证明也给不出的情形（机器已经不答，无法证明卡是空的），沿用原有的整体豁免。判据只有一份：`_manual_release_verdict` 同时供 release-empty 放行与 snapshot 的 `manual_release` 投影使用，`blocked_reason` 与该路径会抛的错误码同名，因此 App 里灰掉的按钮与点下去会得到的 409 是同一个词。App 不再自己按 GPU 状态推断可释放性：`LeaseRecord.manualRelease` 缺字段即视为不可释放。
+**服务端门槛：先前否决的是判据，不是门槛本身。** release-empty 最初提出的门槛建立在 `idle_since` 上，被否决的理由成立且仍然成立：`_reconcile_idle_lease` 只在 `kind != "keepalive"` 且 state ∈ {HELD, ACTIVE} 时更新它，故 keepalive 与 CONFLICT 租约的该值恒为 `None` 或冻结，任何基于它的阈值都会让这条人工恢复路径在自己的目标场景上永久 409。p8908 事故（`docs/project/records/keepalive-workload-collision-p8908.md`）随后给出了相反方向的证据：没有门槛时，一个健康的 8 卡租约在两批 shard 之间被人点掉，8 秒后被占卡程序占满显存。现在的门槛换的是判据而不是阈值——用「租约存活年龄」（该租约各 GPU 上最后一次进程观察与 `lease.last_heartbeat_at` 二者取晚，再与 `now` 相减），它对 CONFLICT 租约同样有定义，且 keepalive 租约与已失联端点两种情形豁免这道**存活窗口**，因此原否决意见指出的永久 409 不会发生。豁免的只有存活窗口：keepalive 租约仍然要求它的每张卡当前没有进程，否则以 `conflict_process_present` 拒绝——清掉一个 worker 仍在跑的占卡租约，会把占了 80% 显存的 worker 留在卡上而没有任何租约指向它，停卡计划也再找不到它。已失联端点是唯一连这层证明也给不出的情形（机器已经不答，无法证明卡是空的），沿用原有的整体豁免。判据只有一份：`_manual_release_verdict` 同时供 release-empty 放行与 snapshot 的 `manual_release` 投影使用，`blocked_reason` 与该路径会抛的错误码同名，因此 App 里灰掉的按钮与点下去会得到的 409 是同一个词。App 不再自己按 GPU 状态推断可释放性：`LeaseRecord.manualRelease` 缺字段即视为不可释放。
 
 **桌面端**：`confirmEmptyLeaseCleanup` 的确认框展示 `last_process_observed_at`（相对时间，或「从未观测到」）。刻意不设「多久以内算危险」的阈值——那等于在客户端重建一套放行标准，而这条路径存在的意义正是救那些没有标准可依的租约。点击层数不变，紧急恢复不因此变难。`desktop/Fixtures/maintenance.json`（8 秒前，复刻事故形态）与 `conflict.json`（两小时前）覆盖另外两个文案分支。`zsh desktop/build-macos-app.sh` 与 `zsh desktop/verify-macos-app.sh` 均通过。（当时 Swift 单元测试因缺 Xcode 的 `XCTest` 无法在本机运行；见下文第三轮，已迁到 swift-testing 并在本机跑通。）
 

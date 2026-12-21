@@ -54,7 +54,7 @@ unused.
 
 ## Working understanding
 
-这是占卡范围，不是空闲租约回收策略。后者见 `docs/teamwork/records/idle-lease-reclaim.md`。
+这是占卡范围，不是空闲租约回收策略。后者见 `docs/project/records/idle-lease-reclaim.md`。
 
 ## History
 

@@ -212,7 +212,7 @@ was frozen and not repaired in place.
 ###### 2026-08-28 00:40 UTC+8 — owner-certified successor
 
 Candidate 2 is recorded at
-`docs/teamwork/records/server-groups-and-gpu-demand-review.md`
+`docs/project/records/server-groups-and-gpu-demand-review.md`
 with an independent `ACCEPT` verdict.
 
 ### 2026-08-29 — 恢复被 relink 抹掉的前序文档名

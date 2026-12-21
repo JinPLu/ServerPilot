@@ -37,7 +37,7 @@ keepalive 失控自释放怎么做？（当前：控制面一死，远端占卡�
 ## Decisions and open points
 
 - 已定：不加租期/自动自释放机制。改为提供人或 Agent 可显式调用、把状态拨回正轨的操作。
-- 已定：该恢复入口不得依赖本机 daemon 可用——今天的故障正是 daemon 侧不可用（端口被冒名进程占住，见 `docs/teamwork/experiments/impostor-daemon-holds-8787.md`）。
+- 已定：该恢复入口不得依赖本机 daemon 可用——今天的故障正是 daemon 侧不可用（端口被冒名进程占住，见 `docs/project/experiments/impostor-daemon-holds-8787.md`）。
 - 已定：入口形态为三条显式 CLI 命令 —— `serverpilot daemon reclaim` 交还被非 launchd 进程占住的端口，`serverpilot keepalive inspect` 只读报告远端在跑的占卡 worker，`serverpilot keepalive stop` 停止它们。端口归属校验失败的提示同时给出占用进程的 PID 与命令行。
 - 已定：这三条命令只读控制面数据库取端点连接事实，其余经密封 adapter 与只读采集；不写库，也不复制领域规则。该边界写入 `AGENTS.md`。
 - 下一步授权动作：无。恢复入口已实现并在真实环境验证。

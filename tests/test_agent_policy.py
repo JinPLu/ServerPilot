@@ -136,7 +136,7 @@ def test_the_repository_rule_stays_a_pointer_rather_than_a_second_contract() -> 
     assert before.strip() == "@AGENTS.md"
     assert after.strip() == ""
     lines = [line.strip() for line in bridge_body.strip().splitlines() if line.strip()]
-    assert [line for line in lines if line.startswith("@")] == ["@docs/teamwork/README.md"]
+    assert [line for line in lines if line.startswith("@")] == ["@docs/project/README.md"]
     for line in lines:
         if line.startswith("@"):
             continue
