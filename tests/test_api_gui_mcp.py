@@ -4,6 +4,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
+import httpx
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from typer.testing import CliRunner
@@ -277,6 +278,7 @@ def test_control_plane_state_api_exposes_current_and_history_contract(
     # so the keys only ever carried an empty list.
     assert "reservations" not in current
     assert "maintenance" not in current
+    assert current["pending_allocations"] == []
     assert history == {}
     assert "resource_providers" not in current
     assert "workload_profiles" not in current
@@ -924,16 +926,29 @@ def test_returning_a_task_in_the_app_ends_its_processes_before_the_cards_go(
                 for target in plan.seen]
 
     monkeypatch.setattr("serverpilot.api.stop_processes", fake_stop)
-    released = TestClient(app).post(
-        f"/api/v2/operator/leases/{lease_id}/release",
-        headers={"X-ServerPilot-Actor": "human", "X-ServerPilot-Client": "desktop-app",
-                 "Idempotency-Key": "operator-release-stops"},
-        json={"reason": "desktop release"},
-    )
+    client = TestClient(app)
+    route = f"/api/v2/operator/leases/{lease_id}/release"
+    headers = {"X-ServerPilot-Actor": "human", "X-ServerPilot-Client": "desktop-app",
+               "Idempotency-Key": "operator-release-stops"}
+    reason = {"reason": "desktop release"}
+    invalid = client.post(route, headers=headers, json={"reason": " "})
+    assert invalid.status_code == 422 and invalid.json()["error"]["code"] == "release_reason_required"
+    invalid = client.post(route, headers={**headers, "Idempotency-Key": "k" * 256}, json=reason)
+    assert invalid.status_code == 422 and invalid.json()["error"]["code"] == "idempotency_key_required"
+    assert not asked and not collector.collected
 
+    async def concurrent_returns():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as rest:
+            return await asyncio.gather(*(rest.post(route, headers=headers, json=reason) for _ in range(2)))
+
+    released, replay = asyncio.run(concurrent_returns())
     assert released.status_code == 200
     body = released.json()
     assert body["lease"]["state"] == "RELEASED"
+    assert replay.json() == body
+    assert client.post(route, headers=headers, json=reason).json() == body
+    ended = client.post(route, headers={**headers, "Idempotency-Key": "different"}, json=reason)
+    assert ended.status_code == 409 and ended.json()["error"]["code"] == "lease_already_released"
     assert asked == [("endpoint-a", [4242])]
     assert [(item["pid"], item["result"], item["server_id"]) for item in body["stopped_processes"]] == [
         (4242, "stopped", "endpoint-a")

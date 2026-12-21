@@ -254,7 +254,7 @@ import Testing
         #expect(store.mutationUnavailableReason == "当前为只读测试夹具或尚未连接本机服务，不能执行资源变更。")
     }
 
-    @Test func testSnapshotParsesTenMinuteOverviewMetricsSeparatelyFromCurrentTelemetry() throws {
+    @Test func testSnapshotParsesTenMinuteAveragesSeparatelyFromCurrentTelemetry() throws {
         let snapshot = try Self.snapshot(named: "resource-ownership")
         let endpoint = try #require(snapshot.endpoint(id: "gpu-node-01"))
         let gpu = try #require(snapshot.gpu(id: "gpu-node-01:GPU-FIXTURE-0"))
@@ -1455,6 +1455,78 @@ import Testing
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .appendingPathComponent("Fixtures", isDirectory: true)
+    }
+
+    @Test func indexedResourcesMatchTheTaskListAfterChanges() throws {
+        var snapshot = try Self.snapshot(named: "queue")
+        let gpu = try #require(snapshot.gpus.first)
+        let second = try #require(snapshot.gpus.last)
+        let lease = try #require(LeaseRecord(raw: [
+            "id": "held", "actor_id": "agent", "project_id": "demo", "gpu_ids": [gpu.id, second.id],
+            "allocations": [["id": "delegated", "endpoint_id": gpu.endpointID]],
+        ]))
+        let reserved = try #require(LeaseRecord(raw: [
+            "id": "queue", "actor_id": "agent", "project_id": "demo", "queue_server_id": gpu.endpointID,
+        ]))
+        let ended = try #require(LeaseRecord(raw: [
+            "id": "done", "actor_id": "agent", "project_id": "demo", "state": "EXPIRED_EMPTY", "gpu_ids": [second.id],
+        ]))
+        snapshot.leases = [lease, reserved, ended]
+        #expect(snapshot.gpusByEndpoint[gpu.endpointID]?.first == gpu)
+        #expect(snapshot.leasesByEndpoint[gpu.endpointID] == [lease])
+        #expect(snapshot.leasesByEndpoint[second.endpointID] == [lease])
+        #expect(snapshot.taskLeases == [lease])
+        #expect(snapshot.activeTaskCount == 3)
+        snapshot.jobs = [try #require(JobRecord(raw: [
+            "job_id": "job", "project_id": "demo", "task": "work", "state": "running", "lease_id": "held",
+        ]))]
+        #expect(snapshot.activeTaskCount == 1)
+        #expect(snapshot.taskLeases.isEmpty)
+        snapshot.gpus = []
+        #expect(snapshot.gpu(id: gpu.id) == nil)
+        #expect(snapshot.leasesByEndpoint[second.endpointID] == nil)
+        #expect(snapshot.leasesByEndpoint[gpu.endpointID] == [lease])
+        snapshot.leases = []
+        #expect(snapshot.leasesByEndpoint.isEmpty)
+    }
+
+    @Test func pendingAllocationAloneInvalidatesTheSnapshot() {
+        let endpoint = ["id": "server", "host": "demo.example", "ssh_user": "user", "largest_allocatable_block": 0] as [String: Any]
+        let before = BrokerSnapshot(payload: ["endpoints": [endpoint]])
+        #expect(before.endpoints.first?.largestAllocatableBlock == 0)
+        let after = BrokerSnapshot(payload: ["endpoints": [endpoint], "pending_allocations": [
+            ["id": "request", "endpoint_id": "cluster", "state": "applying"],
+        ]])
+        #expect(!before.isSemanticallyEquivalentForRefresh(to: after))
+    }
+
+    @Test func cancellationTargetsTheDisplayedJobAndWaitsForServerConfirmation() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StateRouteURLProtocol.self]
+        let snapshot = try Self.snapshot(named: "queue")
+        let job = try #require(snapshot.jobsByState.queued.first)
+        let store = BrokerStore(actorID: "tester", refreshIntervalSeconds: 0,
+                                mutationSession: URLSession(configuration: configuration))
+        let pending = try JSONSerialization.data(withJSONObject: [
+            "data": ["job": ["job_id": job.id, "state": "stopping"]],
+        ])
+        let changed = try JSONSerialization.data(withJSONObject: [
+            "error": ["code": "job_changed", "message": "no longer active"],
+        ])
+        StateRouteURLProtocol.queuedResponses = [(200, pending), (409, changed)]
+        defer { StateRouteURLProtocol.reset() }
+        store.connectForTesting(snapshotClient: RepeatingClient(snapshot), baseURL: URL(string: "http://broker.test/")!)
+        try await waitUntil { store.freshness == .fresh && !store.isRefreshing }
+        store.cancelJob(job) { _, _ in }
+        try await waitUntil { store.cancellingJobIDs.isEmpty }
+        let body = try #require(StateRouteURLProtocol.lastBody)
+        let payload = try JSONSerialization.jsonObject(with: body) as? [String: String]
+        #expect(payload == ["job_id": job.id, "project": job.projectID, "task": job.task])
+        #expect(store.feedback?.kind == .pending)
+        store.cancelJob(job) { _, _ in }
+        try await waitUntil { store.cancellingJobIDs.isEmpty }
+        #expect(store.feedback?.kind == .failure)
+        #expect(store.feedback?.message.contains("未取消同名作业") == true)
     }
 
     @Test func movingServersBetweenGroupsReportsARefusalAndMovesTheRest() async throws {

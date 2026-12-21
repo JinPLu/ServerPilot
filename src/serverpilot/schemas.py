@@ -602,6 +602,7 @@ class JobsBody(StrictModel):
 class JobCancelBody(StrictModel):
     project: str = Field(min_length=1, max_length=64)
     task: str = Field(min_length=1, max_length=255)
+    job_id: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 class HeartbeatBody(StrictModel):

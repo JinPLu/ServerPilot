@@ -9,10 +9,9 @@ struct UtilizationTrendsTests {
 
     @Test func aGapStaysAGapRatherThanReadingAsIdle() throws {
         let trends = try #require(UtilizationTrends(payload: [
-            "fleet": series([50, NSNull(), 25]),
-            "servers": ["a": series([100])],
+            "servers": ["a": series([100]), "b": series([50, NSNull(), 25])],
         ]))
-        #expect(trends.fleet?.points == [0.5, nil, 0.25])
+        #expect(trends.servers["b"]?.points == [0.5, nil, 0.25])
         #expect(trends.servers["a"]?.latest == 1.0)
     }
 
@@ -28,16 +27,13 @@ struct UtilizationTrendsTests {
         #expect(UtilizationSeries(windowSeconds: 3600, points: [0.4, nil, nil]).current == nil)
     }
 
-    @Test func aGapIsOnlyWhatLiesBetweenTwoReadings() {
-        let line = UtilizationSeries(windowSeconds: 3600, points: [nil, 0.5, 0.6, nil, nil, 0.4, nil])
-        #expect(line.gaps == [
-            .init(beforeIndex: 2, afterIndex: 5, before: 0.6, after: 0.4, seconds: 1028),
-        ])
-        #expect(UtilizationSeries(windowSeconds: 3600, points: [0.5, 0.6]).gaps.isEmpty)
-    }
-
-    @Test func aMalformedPayloadIsRefusedWhole() {
-        #expect(UtilizationTrends(payload: ["servers": [:] as [String: [String: Any]]]) == nil)
+    @Test func invalidServerDataDoesNotHideOtherServers() throws {
+        let trends = try #require(UtilizationTrends(payload: [
+            "servers": ["valid": series([100]), "bad": [:]],
+        ]))
+        #expect(trends.servers.count == 1)
+        #expect(trends.servers["valid"]?.current == 1)
+        #expect(UtilizationTrends(payload: ["fleet": series([10])]) == nil)
     }
 
     @Test func aLeaseKnowsWhetherItsDurationWasDeclared() throws {

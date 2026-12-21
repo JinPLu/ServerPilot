@@ -33,7 +33,7 @@ struct FeedbackBanner: View {
                 Button {
                     store.feedback = nil
                     store.notice = nil
-                    store.errorMessage = nil
+                    if store.freshness == .fresh { store.errorMessage = nil }
                 } label: {
                     Image(systemName: "xmark")
                 }
@@ -49,8 +49,6 @@ struct FeedbackBanner: View {
 
 // ---- menu bar ----
 
-/// The overview at the size of a menu: the same words and the same squares, so
-/// a glance here and a look at the window never read differently.
 private struct MenuBarPopover: View {
     @ObservedObject var store: BrokerStore
     let openWindow: () -> Void
@@ -64,11 +62,11 @@ private struct MenuBarPopover: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if store.isConnected {
+            if store.freshness == .fresh {
                 capacity
                 if !servers.isEmpty { fleet }
             } else {
-                Label("本机服务未响应", systemImage: "exclamationmark.triangle.fill")
+                Label(store.freshness == .waiting ? "正在连接本机服务" : "本机服务未响应", systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(DesignTokens.danger)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(14)
@@ -115,7 +113,7 @@ private struct MenuBarPopover: View {
                         .monospacedDigit()
                         .foregroundStyle(DesignTokens.mutedInk)
                 }
-                Text("\(store.snapshot.leases.count) 个任务")
+                Text("\(store.snapshot.activeTaskCount) 个任务")
                     .font(Typography.annotation)
                     .monospacedDigit()
                     .foregroundStyle(DesignTokens.mutedInk)
@@ -126,7 +124,7 @@ private struct MenuBarPopover: View {
         .background(DesignTokens.surface, in: RoundedRectangle(cornerRadius: DesignTokens.Radius.panel + 4, style: .continuous))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("空闲 GPU")
-        .accessibilityValue("\(summary.availableGPUs) 张，共 \(summary.totalGPUs) 张")
+        .accessibilityValue("\(summary.availableGPUs) 张，共 \(summary.totalGPUs) 张，\(store.snapshot.activeTaskCount) 个任务")
     }
 
     private var fleet: some View {
@@ -141,11 +139,13 @@ private struct MenuBarPopover: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer(minLength: 4)
-                    if gpus.isEmpty, let capacity = endpoint.schedulerCapacity {
-                        Text("\(capacity.freeGPUCount) 张空闲")
-                            .font(Typography.annotation)
-                            .monospacedDigit()
-                            .foregroundStyle(DesignTokens.mutedInk)
+                    let group = store.snapshot.serverGroup(for: endpoint)
+                    if endpoint.monitorStatus != "ONLINE" {
+                        Text(endpoint.monitorLabel).font(Typography.annotation).foregroundStyle(DesignTokens.mutedInk)
+                    } else if endpoint.schedulerCapacity != nil || group?.allocation == .delegated {
+                        Text("按需申请").font(Typography.annotation).foregroundStyle(DesignTokens.mutedInk)
+                    } else if gpus.isEmpty {
+                        Text("无 GPU").font(Typography.annotation).foregroundStyle(DesignTokens.mutedInk)
                     } else {
                         CardSquares(gpus: gpus, size: 10)
                             .fixedSize()

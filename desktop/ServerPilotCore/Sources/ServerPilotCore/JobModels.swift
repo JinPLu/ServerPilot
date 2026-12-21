@@ -89,7 +89,7 @@ public struct JobRecord: Identifiable, Equatable, Sendable {
         case "queued": return position.map { "排队 #\($0)" } ?? "排队中"
         case "starting": return "启动中"
         case "running": return "运行中"
-        case "stopping": return "正在停止"
+        case "stopping": return startedAt == nil ? "取消中" : "正在停止"
         case "succeeded": return "已完成"
         case "failed": return "失败"
         case "cancelled": return "已取消"
@@ -100,14 +100,14 @@ public struct JobRecord: Identifiable, Equatable, Sendable {
     }
 
     /// How far a running job is: self-reported progress takes precedence over time.
-    /// Nil when neither progress nor a duration was given.
+    /// An elapsed estimate is no longer reliable past its declared duration.
     public func progress(at now: Date) -> Double? {
         if state == "succeeded" { return 1 }
         guard isRunning else { return nil }
         if let reportedProgress {
             return min(max(reportedProgress, 0), 1)
         }
-        guard let startedAt, let durationSeconds, durationSeconds > 0 else { return nil }
+        guard let startedAt, let durationSeconds, durationSeconds > 0, !isOverdue(at: now) else { return nil }
         return min(max(now.timeIntervalSince(startedAt) / Double(durationSeconds), 0), 1)
     }
 
@@ -122,17 +122,87 @@ public struct JobRecord: Identifiable, Equatable, Sendable {
         return start.addingTimeInterval(Double(durationSeconds))
     }
 
+    private static let fractional = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+    private static let wholeSeconds = Date.ISO8601FormatStyle()
+
     static func date(_ value: String?) -> Date? {
         guard let value else { return nil }
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return fractional.date(from: value) ?? ISO8601DateFormatter().date(from: value)
+        return (try? fractional.parse(value)) ?? (try? wholeSeconds.parse(value))
     }
 }
 
-/// One server's cards over time, as the Tasks page draws it: a row per card,
-/// work as blocks along it.
+/// Build the sidebar, live queue and recent results once per snapshot. The clock
+/// that advances running jobs never has to sort finished work.
+struct JobSections: Equatable, Sendable {
+    let records: [JobRecord]
+    let leaseIDs: Set<String>
+    let running: [JobRecord]
+    let queued: [JobRecord]
+    let activeByID: [String: JobRecord]
+    let history: JobHistory
+
+    init(_ records: [JobRecord]) {
+        self.records = records
+        leaseIDs = Set(records.compactMap(\.leaseID))
+        running = records.filter { !$0.hasEnded && $0.isRunning }
+        queued = records.filter { !$0.hasEnded && $0.isQueued }
+            .sorted { ($0.position ?? .max) < ($1.position ?? .max) }
+        activeByID = Dictionary((running + queued).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        history = JobHistory(ended: records.filter(\.hasEnded))
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.records == rhs.records }
+}
+
+struct JobHistory: Equatable, Sendable {
+    enum Filter: CaseIterable, Sendable {
+        case all, succeeded, failed, other
+
+        init(state: String) {
+            switch state {
+            case "succeeded": self = .succeeded
+            case "failed", "lost": self = .failed
+            default: self = .other
+            }
+        }
+    }
+
+    struct Page {
+        static let size = 15
+        let rows: ArraySlice<JobRecord>
+        let number: Int
+        let pageCount: Int
+    }
+
+    let jobs: [JobRecord]
+    private let counts: [Filter: Int]
+
+    init(ended: [JobRecord]) {
+        jobs = ended.sorted { ($0.endedAt ?? .distantPast) > ($1.endedAt ?? .distantPast) }
+        counts = ended.reduce(into: [.all: ended.count]) { counts, job in
+            counts[Filter(state: job.state), default: 0] += 1
+        }
+    }
+
+    func count(_ filter: Filter) -> Int { counts[filter, default: 0] }
+
+    func page(_ requested: Int, filter: Filter, search: String) -> Page {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matches = filter == .all && query.isEmpty ? jobs : jobs.filter { job in
+            (filter == .all || filter == Filter(state: job.state))
+                && (query.isEmpty || job.task.localizedStandardContains(query) || job.projectID.localizedStandardContains(query))
+        }
+        let pageCount = max(1, (matches.count + Page.size - 1) / Page.size)
+        let number = min(max(requested, 1), pageCount)
+        let start = (number - 1) * Page.size
+        return Page(rows: matches[start..<min(start + Page.size, matches.count)], number: number, pageCount: pageCount)
+    }
+}
+
+/// A server's timeline has one row per task and a bounded queue preview.
 public struct TaskLane: Identifiable, Equatable, Sendable {
+    static let previewLimit = 5
+
     public enum Kind: Equatable, Sendable {
         /// An agent's or a person's task, holding cards it was given.
         case task
@@ -147,22 +217,20 @@ public struct TaskLane: Identifiable, Equatable, Sendable {
         public let title: String
         public let kind: Kind
         public let start: Date
-        /// Nil when it declared no end: it runs past the edge.
+        /// Nil when there is no reliable end time.
         public let end: Date?
-        public let rows: [Int]
+        /// Only a lease identifies actual cards. Queued jobs have none yet.
+        public let gpuIDs: [String]
         public let jobID: String?
     }
 
     public let id: String
     public let cardCount: Int
+    public let queuedCount: Int
     public let blocks: [Block]
 
-    /// Every server that holds or will hold work, with its work laid on its cards.
-    ///
-    /// A started lease sits on the rows of the very cards it holds. A queued
-    /// job has no cards yet, only a count, so it takes the first rows that are
-    /// free over its whole window; that is a picture of the plan, not a
-    /// promise of which cards.
+    /// Jobs arrive in queue order. Count all assigned jobs, including those
+    /// without a start estimate, but only draw the next few in the window.
     public static func lanes(
         gpus: [GPURecord],
         leases: [LeaseRecord],
@@ -176,7 +244,7 @@ public struct TaskLane: Identifiable, Equatable, Sendable {
         var blocksByServer: [String: [Block]] = [:]
 
         // A queue's idle hold is where its waiting jobs are drawn, so it is not drawn itself.
-        for lease in leases where lease.queueServerID == nil {
+        for lease in leases where lease.isCurrentWorkload && lease.queueServerID == nil {
             let held = lease.gpuIDs.compactMap { gpusByID[$0] }
             let job = jobsByLease[lease.id]
             for (server, cards) in Dictionary(grouping: held, by: \.endpointID) {
@@ -187,40 +255,34 @@ public struct TaskLane: Identifiable, Equatable, Sendable {
                     title: job?.task ?? lease.taskReference ?? lease.purpose ?? "未命名任务",
                     kind: job == nil ? .task : .running,
                     start: start,
-                    end: declared.map { start.addingTimeInterval(Double($0)) },
-                    rows: cards.map(\.index).sorted(),
+                    end: declared.map { start.addingTimeInterval(Double($0)) }.flatMap { $0 > now ? $0 : nil },
+                    gpuIDs: cards.map(\.id),
                     jobID: job?.id
                 ))
             }
         }
 
         let limit = now.addingTimeInterval(horizon)
+        var queued: [String: Int] = [:]
+        var previewed: [String: Int] = [:]
         for job in jobs where job.isQueued {
-            guard let server = job.serverID, let start = job.expectedStart, start < limit else { continue }
-            let rowsOnServer = (cardsByServer[server] ?? []).map(\.index).sorted()
-            let end = job.expectedEnd
-            let taken = blocksByServer[server, default: []].filter { overlaps($0, start: start, end: end) }.flatMap(\.rows)
-            let free = rowsOnServer.filter { !taken.contains($0) }
-            // Too few rows look free when a block above ran past its own
-            // estimate; the job still needs its whole count, so draw all of it.
-            let rows = free.count >= job.gpuCount ? Array(free.prefix(job.gpuCount)) : Array(rowsOnServer.prefix(job.gpuCount))
+            guard let server = job.serverID else { continue }
+            queued[server, default: 0] += 1
+            guard previewed[server, default: 0] < previewLimit,
+                  let start = job.expectedStart, start >= now, start < limit else { continue }
+            previewed[server, default: 0] += 1
             blocksByServer[server, default: []].append(Block(
-                id: job.id, title: job.task, kind: .queued, start: start, end: end, rows: rows, jobID: job.id
+                id: job.id, title: job.task, kind: .queued, start: start, end: job.expectedEnd, gpuIDs: [], jobID: job.id
             ))
         }
 
         return blocksByServer.keys.sorted().map { server in
             TaskLane(
                 id: server,
-                cardCount: max(cardsByServer[server]?.count ?? 0, (blocksByServer[server]?.flatMap(\.rows).max() ?? -1) + 1),
+                cardCount: cardsByServer[server]?.count ?? 0,
+                queuedCount: queued[server, default: 0],
                 blocks: blocksByServer[server] ?? []
             )
         }
-    }
-
-    private static func overlaps(_ block: Block, start: Date, end: Date?) -> Bool {
-        let blockEnds = block.end ?? .distantFuture
-        let ends = end ?? .distantFuture
-        return block.start < ends && start < blockEnds
     }
 }

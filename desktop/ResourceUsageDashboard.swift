@@ -6,120 +6,90 @@ import SwiftUI
 struct ResourceUsageDashboard: View {
     @ObservedObject var store: BrokerStore
 
-    /// A queued job's lease is drawn with its job, not as a task card.
-    private var jobLeaseIDs: Set<String> { Set(store.snapshot.jobs.compactMap(\.leaseID)) }
-
-    private var ordered: [LeaseRecord] {
-        store.snapshot.leases
-            .filter { !jobLeaseIDs.contains($0.id) && $0.queueServerID == nil }
-            .sorted { ($0.issuedAt ?? "") > ($1.issuedAt ?? "") }
-    }
-
-    /// A task holding cards with nothing running is what a person can act on.
-    private var quiet: [LeaseRecord] { ordered.filter { $0.runtimeState != "RUNNING" } }
-    private var running: [LeaseRecord] { ordered.filter { $0.runtimeState == "RUNNING" } }
-
-    private var queuedJobs: [JobRecord] {
-        store.snapshot.jobs.filter(\.isQueued).sorted { ($0.position ?? .max) < ($1.position ?? .max) }
-    }
-    private var runningJobs: [JobRecord] { store.snapshot.jobs.filter(\.isRunning) }
-    private var endedJobs: [JobRecord] {
-        store.snapshot.jobs.filter(\.hasEnded).sorted { ($0.endedAt ?? .distantPast) > ($1.endedAt ?? .distantPast) }
-    }
-    private var succeededTodayCount: Int { endedJobs.filter { $0.state == "succeeded" }.count }
-    private var failedTodayCount: Int { endedJobs.filter { ["failed", "lost"].contains($0.state) }.count }
-
-    /// Since when this Mac has not heard from the queue it heard from longest ago.
-    private var queueNotice: String {
-        let base = "排队作业由各服务器自己按顺序启动，这台 Mac 合盖或离开内网时照常运行"
-        let active = queuedJobs + runningJobs
-        guard let oldest = active.compactMap(\.syncedAt).min(),
-              Date().timeIntervalSince(oldest) >= 120 else { return base + "。" }
-        return base + "；最近一次同步在 " + oldest.formatted(date: .omitted, time: .shortened) + "，回来后补上进度。"
-    }
-
-    private var heldCards: Int { store.snapshot.leases.reduce(0) { $0 + $1.gpuCount } }
-
     var body: some View {
-        if ordered.isEmpty && store.snapshot.jobs.isEmpty {
-            ContentUnavailableView("当前没有资源分配。", systemImage: "square.stack.3d.up.slash")
+        let jobs = store.snapshot.jobsByState
+        let leases = store.snapshot.taskLeases
+            .sorted { ($0.issuedAt ?? "") > ($1.issuedAt ?? "") }
+        let held = store.snapshot.leases.filter(\.isCurrentWorkload)
+        let reserved = held.filter { $0.queueServerID != nil }.reduce(0) { $0 + $1.gpuCount }
+        let hasLiveWork = !leases.isEmpty || !jobs.activeByID.isEmpty || reserved > 0
+        let needsTrends = !leases.isEmpty && store.windowVisible && store.freshness == .fresh
+        if store.freshness == .waiting {
+            ProgressView("正在读取任务").frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if store.freshness == .failed {
+            ContentUnavailableView("无法读取任务", systemImage: "wifi.exclamationmark")
+        } else if !hasLiveWork && jobs.history.jobs.isEmpty {
+            ContentUnavailableView(store.freshness == .stale ? "上次更新时没有任务" : "暂无任务", systemImage: "list.bullet.rectangle",
+                                   description: Text("这里会显示进行中的任务和近 24 小时结束的作业。"))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ScrollViewReader { proxy in
                 ScrollView {
-                    // Progress and the line at now move with the clock, not only
-                    // when the server's data changes.
-                    TimelineView(.periodic(from: .now, by: 30)) { context in
-                        VStack(alignment: .leading, spacing: 18) {
-                            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                                Text(summaryLine)
-                                    .font(Typography.annotation)
-                                    .monospacedDigit()
-                                    .foregroundStyle(DesignTokens.mutedInk)
-                                if !endedJobs.isEmpty {
-                                    Button {
-                                        withAnimation(.easeOut(duration: 0.2)) {
-                                            proxy.scrollTo("ended-jobs-section", anchor: .top)
-                                        }
-                                    } label: {
-                                        Text(endedJumpLabel)
+                    VStack(alignment: .leading, spacing: 18) {
+                        if hasLiveWork {
+                            summary(jobs, leases: leases, used: held.reduce(0) { $0 + $1.gpuCount } - reserved, reserved: reserved, proxy: proxy)
+                            TimelineView(.periodic(from: .now, by: 30)) { context in
+                                VStack(alignment: .leading, spacing: 18) {
+                                    if let oldest = jobs.activeByID.values.compactMap(\.syncedAt).min(),
+                                       context.date.timeIntervalSince(oldest) >= 120 {
+                                        Label("队列上次同步于 \(clock(oldest))，重新连接后更新进度", systemImage: "server.rack")
                                             .font(Typography.annotation)
-                                            .monospacedDigit()
-                                            .foregroundStyle(DesignTokens.interaction)
+                                            .foregroundStyle(DesignTokens.mutedInk)
                                     }
-                                    .buttonStyle(.plain)
-                                    .help("跳转到今天结束的作业列表")
+                                    LaneTimeline(store: store, now: context.date)
+                                    JobListSection(store: store, title: "运行中的作业", jobs: jobs.running, now: context.date)
+                                    JobListSection(store: store, title: "排队中", jobs: jobs.queued, now: context.date)
+                                    section("需要留意", leases: leases.filter { $0.runtimeState != "RUNNING" })
+                                    section("运行中的任务", leases: leases.filter { $0.runtimeState == "RUNNING" })
                                 }
                             }
-                            if !queuedJobs.isEmpty || !runningJobs.isEmpty {
-                                // Each server starts its own queued jobs; this Mac only hears back.
-                                Label(queueNotice, systemImage: "server.rack")
-                                    .font(Typography.annotation)
-                                    .foregroundStyle(DesignTokens.mutedInk)
-                            }
-                            LaneTimeline(store: store, now: context.date)
-                            JobListSection(store: store, title: "运行中的作业", jobs: runningJobs, now: context.date)
-                            JobListSection(store: store, title: "排队中", jobs: queuedJobs, now: context.date)
-                            section("需要留意", leases: quiet)
-                            section("运行中的任务", leases: running)
-                            JobListSection(store: store, title: "今天结束的作业", jobs: endedJobs, now: context.date)
+                        }
+                        if !jobs.history.jobs.isEmpty {
+                            JobHistorySection(snapshot: store.snapshot)
                                 .id("ended-jobs-section")
                         }
-                        .padding(.horizontal, 24)
-                        .padding(.top, 20)
-                        .padding(.bottom, 20)
-                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 20)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            // The sidebar item and the page title already name this page; a
-            // label here would collapse it into one leaf.
             .accessibilityElement(children: .contain)
+            .task(id: needsTrends) {
+                if needsTrends { await store.followTaskTrends() }
+            }
         }
     }
 
-    private var summaryLine: String {
+    private func summary(_ jobs: JobSections, leases: [LeaseRecord], used: Int, reserved: Int, proxy: ScrollViewProxy) -> some View {
         var parts: [String] = []
-        if !ordered.isEmpty { parts.append("\(ordered.count) 个任务") }
-        if !runningJobs.isEmpty { parts.append("\(runningJobs.count) 个作业在运行") }
-        if !queuedJobs.isEmpty { parts.append("\(queuedJobs.count) 个排队") }
-        parts.append("占用 \(heldCards) 张卡")
-        return parts.joined(separator: " · ")
-    }
-
-    private var endedJumpLabel: String {
-        let total = runningJobs.count + queuedJobs.count + endedJobs.count
-        var parts: [String] = []
-        if succeededTodayCount > 0 {
-            let ratio = (!runningJobs.isEmpty || !queuedJobs.isEmpty) ? "（\(succeededTodayCount)/\(total)）" : ""
-            parts.append("今日已完成 \(succeededTodayCount)\(ratio)")
-        } else {
-            parts.append("今日已结束 \(endedJobs.count)")
+        if !leases.isEmpty { parts.append("\(leases.count) 个任务") }
+        if !jobs.running.isEmpty { parts.append("\(jobs.running.count) 个作业处理中") }
+        if !jobs.queued.isEmpty { parts.append("\(jobs.queued.count) 个排队") }
+        if used > 0 { parts.append("占用 \(used) 张卡") }
+        if reserved > 0 { parts.append("队列预留 \(reserved) 张卡") }
+        return HStack(alignment: .firstTextBaseline, spacing: 14) {
+            Text(parts.joined(separator: " · "))
+                .foregroundStyle(DesignTokens.mutedInk)
+                .help("服务器按顺序启动排队作业，这台 Mac 合盖或离线时仍会继续执行。")
+            if !jobs.history.jobs.isEmpty {
+                let failed = jobs.history.count(.failed)
+                Button {
+                    proxy.scrollTo("ended-jobs-section", anchor: .top)
+                } label: {
+                    HStack(spacing: 6) {
+                        Text("近 24 小时结束 \(jobs.history.jobs.count) 个")
+                        if failed > 0 { Text("· 失败 \(failed)").foregroundStyle(DesignTokens.danger) }
+                        Image(systemName: "arrow.down")
+                    }
+                    .foregroundStyle(DesignTokens.interaction)
+                }
+                .buttonStyle(.plain)
+                .help("查看近 24 小时结束的作业")
+            }
         }
-        if failedTodayCount > 0 {
-            parts.append("失败 \(failedTodayCount)")
-        }
-        return "· " + parts.joined(separator: " · ") + " ↓"
+        .font(Typography.annotation)
+        .monospacedDigit()
     }
 
     @ViewBuilder
@@ -149,16 +119,12 @@ private struct TaskCard: View {
 
     /// One line per server: a lease of eight cards is one fact, not eight.
     private var servers: [(id: String, address: String, gpus: [GPURecord])] {
-        Dictionary(grouping: cards, by: \.endpointID).keys.sorted().map { endpointID in
-            let gpus = cards.filter { $0.endpointID == endpointID }.sorted { $0.index < $1.index }
+        let grouped = Dictionary(grouping: cards, by: \.endpointID)
+        return grouped.keys.sorted().map { endpointID in
+            let gpus = (grouped[endpointID] ?? []).sorted { $0.index < $1.index }
             let address = store.snapshot.endpoint(id: endpointID)?.connectionAddress ?? endpointID
             return (endpointID, address, gpus)
         }
-    }
-
-    /// The server's line, not the task's: nothing measures a task's own share.
-    private var serverTrend: UtilizationSeries? {
-        servers.lazy.compactMap { store.utilizationTrends.servers[$0.id] }.first { $0.hasData }
     }
 
     private var stateWord: String {
@@ -169,11 +135,11 @@ private struct TaskCard: View {
     private var stats: [(value: String, label: String)] {
         var answer = [(value: "\(lease.gpuCount)", label: "张卡")]
         if let held = secondsSince(lease.issuedAt) {
-            answer.append((elapsedLabel(held), isRunning ? "已运行" : "已持有"))
+            answer.append((elapsedLabel(held), "已持有"))
         }
         if !isRunning {
             if let quiet = secondsSince(lease.lastProcessObservedAt) {
-                answer.append((elapsedLabel(quiet), "没有进程"))
+                answer.append((elapsedLabel(quiet), "距上次观测"))
             } else {
                 answer.append(("尚未", "看到进程"))
             }
@@ -186,6 +152,8 @@ private struct TaskCard: View {
     }
 
     var body: some View {
+        let servers = self.servers
+        let serverTrend = servers.count == 1 && store.freshness == .fresh ? store.utilizationTrends.servers[servers[0].id] : nil
         HomeCard(padding: 16) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .top, spacing: 22) {
@@ -242,14 +210,14 @@ private struct TaskCard: View {
                         }
                     }
                     Spacer(minLength: 0)
-                    if let serverTrend {
+                    if let serverTrend, serverTrend.hasData {
                         VStack(alignment: .leading, spacing: 5) {
                             HStack(alignment: .firstTextBaseline) {
                                 Text("所在服务器 · 近 1 小时")
                                     .font(Typography.annotation)
                                     .foregroundStyle(DesignTokens.mutedInk)
                                 Spacer(minLength: 6)
-                                Text(percentageLabel(serverTrend.latest))
+                                Text(percentageLabel(serverTrend.current))
                                     .font(Typography.rowValue)
                                     .foregroundStyle(DesignTokens.ink)
                             }
@@ -263,7 +231,7 @@ private struct TaskCard: View {
                         .frame(width: 220)
                         .accessibilityElement(children: .ignore)
                         .accessibilityLabel("所在服务器近 1 小时的 GPU 利用率")
-                        .accessibilityValue(percentageLabel(serverTrend.latest))
+                        .accessibilityValue(percentageLabel(serverTrend.current))
                     }
                     Button(store.releasingLeaseIDs.contains(lease.id) ? "归还中" : "归还", action: release)
                         .buttonStyle(SecondaryActionButtonStyle())

@@ -33,19 +33,15 @@ func memoryMiBLabel(_ mib: Int) -> String {
 }
 
 @MainActor
-
-private func endpointGPUAvailabilitySummary(
+func endpointGPUAvailabilitySummary(
     _ endpoints: [EndpointRecord],
     store: BrokerStore
 ) -> (available: Int, total: Int) {
-    let gpus = endpoints.flatMap { store.snapshot.gpus(for: $0) }
-    let available = store.freshness == .fresh
-        ? endpoints
-            .filter { $0.monitorStatus == "ONLINE" }
-            .flatMap { store.snapshot.gpus(for: $0) }
-            .filter(\.isPubliclyAvailable)
-            .count
-        : 0
+    let direct = endpoints.filter {
+        $0.monitorStatus == "ONLINE" && $0.schedulerCapacity == nil && store.snapshot.serverGroup(for: $0)?.allocation != .delegated
+    }
+    let gpus = direct.flatMap { store.snapshot.gpus(for: $0) }
+    let available = store.freshness == .fresh ? gpus.filter(\.isPubliclyAvailable).count : 0
     return (available, gpus.count)
 }
 
@@ -55,7 +51,6 @@ private func endpointGPUAvailabilitySummary(
 /// delegated signal — only `allocation == delegated` or a member
 /// `schedulerCapacity` is.
 @MainActor
-
 func endpointGroupCapacitySummary(
     _ endpoints: [EndpointRecord],
     group: ServerGroupRecord?,
@@ -74,7 +69,9 @@ func endpointGroupCapacitySummary(
         || endpoints.contains { $0.schedulerCapacity != nil }
     let onDemandPart: String?
     if hasOnDemand {
-        if let limit = onDemandApplyLimit(group: group, endpoints: endpoints) {
+        if store.freshness != .fresh || !endpoints.contains(where: { $0.monitorStatus == "ONLINE" }) {
+            onDemandPart = "按需申请 · 额度未确认"
+        } else if let limit = onDemandApplyLimit(group: group, endpoints: endpoints) {
             onDemandPart = "按需申请 · 一次最多 \(limit) 卡"
         } else {
             onDemandPart = "按需申请"
@@ -90,12 +87,12 @@ func endpointGroupCapacitySummary(
     case (nil, let onDemand?):
         return onDemand
     case (nil, nil):
-        return "无 GPU"
+        return endpoints.contains { $0.monitorStatus == "ONLINE" } ? "无 GPU" : "暂无在线服务器"
     }
 }
 
 
-private func onDemandApplyLimit(group: ServerGroupRecord?, endpoints: [EndpointRecord]) -> Int? {
+func onDemandApplyLimit(group: ServerGroupRecord?, endpoints: [EndpointRecord]) -> Int? {
     if let block = group?.largestAllocatableBlock { return block }
     if let leaseMax = group?.limits?.maxGPUsPerLease { return leaseMax }
     let endpointLimits = endpoints.compactMap { endpoint -> Int? in
@@ -129,43 +126,10 @@ func endpointGPUModelSummary(_ gpus: [GPURecord]) -> String {
 }
 
 
-func endpointOverviewCPULoadFraction(endpoint: EndpointRecord) -> Double? {
-    guard endpoint.monitorStatus == "ONLINE" else { return nil }
-    return endpoint.recentTelemetryAverage?.cpuLoadFraction
-}
-
-
-func endpointOverviewMemoryFraction(endpoint: EndpointRecord) -> Double? {
-    guard endpoint.monitorStatus == "ONLINE" else { return nil }
-    return endpoint.recentTelemetryAverage?.memoryFraction
-}
-
-
 func percentageLabel(_ value: Double?) -> String {
     value.map { "\(Int(($0 * 100).rounded()))%" } ?? "—"
 }
 
-/// A busy GPU is not pressure; running out of CPU or memory is.
-func endpointHighPressure(endpoint: EndpointRecord, gpus: [GPURecord]) -> Bool {
-    let readings: [(ResourceMetric, Double?)] = [
-        (.cpu, endpointOverviewCPULoadFraction(endpoint: endpoint)),
-        (.memory, endpointOverviewMemoryFraction(endpoint: endpoint)),
-    ]
-    return readings.contains { metric, fraction in
-        fraction.map { metric.pressure($0) != .normal } ?? false
-    }
-}
-
-
-func endpointRequiresAttention(endpoint: EndpointRecord, gpus: [GPURecord]) -> Bool {
-    endpointNeedsAttention(endpoint)
-        || gpus.contains(where: gpuNeedsAttention)
-        || endpointHighPressure(endpoint: endpoint, gpus: gpus)
-}
-
-
-/// Colour is for pressure that needs a look.  Below the threshold a bar is
-/// neutral, so a row of healthy machines reads as calm rather than as green.
 func metricColor(_ metric: ResourceMetric, _ fraction: Double?) -> Color {
     guard let fraction else { return DesignTokens.mutedInk }
     return pressureColor(metric.pressure(fraction))
@@ -357,54 +321,25 @@ func formattedTimestamp(_ value: String?) -> String {
 }
 
 
-// ---- shared across the overview, the server table and the menu bar ----
-
 extension Notification.Name {
     static let serverPilotOpenSettings = Notification.Name("serverPilotOpenSettings")
 }
 
-/// A server group as the overview and the sidebar show it: the groups in name
-/// order, then whatever is outside one.
+/// Include CPU-only and offline servers, and groups still waiting for their first member.
 struct ServerFleet: Identifiable {
     let id: String
     let name: String
     let servers: [EndpointRecord]
-
-    @MainActor
-    func freeCardCount(in snapshot: BrokerSnapshot) -> Int {
-        servers.reduce(0) { total, endpoint in
-            if let capacity = endpoint.schedulerCapacity { return total + capacity.freeGPUCount }
-            guard endpoint.monitorStatus == "ONLINE" else { return total }
-            return total + snapshot.gpus(for: endpoint).filter(\.isPubliclyAvailable).count
-        }
-    }
-
-    @MainActor
-    func totalCardCount(in snapshot: BrokerSnapshot) -> Int {
-        servers.reduce(0) { total, endpoint in
-            if let capacity = endpoint.schedulerCapacity {
-                return total + max(capacity.freeGPUCount, snapshot.gpus(for: endpoint).count)
-            }
-            return total + snapshot.gpus(for: endpoint).count
-        }
-    }
-
-    @MainActor
-    func hasOnlineServer(in snapshot: BrokerSnapshot) -> Bool {
-        servers.contains { $0.monitorStatus == "ONLINE" }
-    }
 }
 
 func serverFleets(in snapshot: BrokerSnapshot) -> [ServerFleet] {
-    let shown = snapshot.operationalEndpoints.filter {
-        !snapshot.gpus(for: $0).isEmpty || $0.schedulerCapacity != nil || !$0.nodes.isEmpty
+    let groupIDs = Set(snapshot.serverGroups.map(\.id))
+    let grouped = Dictionary(grouping: snapshot.operationalEndpoints) { endpoint in
+        endpoint.serverGroupID.flatMap { groupIDs.contains($0) ? $0 : nil } ?? ""
     }
-    let grouped = Dictionary(grouping: shown) { snapshot.serverGroup(for: $0)?.id ?? "" }
     var fleets = snapshot.serverGroups
         .sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
-        .compactMap { group in
-            grouped[group.id].map { ServerFleet(id: group.id, name: group.displayName, servers: $0) }
-        }
+        .map { ServerFleet(id: $0.id, name: $0.displayName, servers: grouped[$0.id] ?? []) }
     if let loose = grouped[""] {
         fleets.append(ServerFleet(id: "", name: "未分组", servers: loose))
     }
@@ -437,10 +372,7 @@ struct ServerStatus {
             return
         }
         if endpoint.schedulerCapacity != nil || group?.allocation == .delegated {
-            let limit = group?.largestAllocatableBlock
-                ?? group?.limits?.maxGPUsPerLease
-                ?? endpoint.schedulerCapacity?.maxGPUsPerLease
-                ?? endpoint.schedulerCapacity?.largestFreeBlock
+            let limit = onDemandApplyLimit(group: group, endpoints: [endpoint])
             word = limit.map { "按需申请 · 一次最多 \($0) 卡" } ?? "按需申请"
             let hasCapacity = endpoint.schedulerCapacity.map { $0.freeGPUCount > 0 }
                 ?? ((group?.largestAllocatableBlock ?? 0) > 0)
@@ -501,57 +433,12 @@ struct ServerStatus {
     }
 }
 
-/// What a machine is doing, in one line, for the corner of its overview tile.
-struct ServerActivity {
-    let primary: String
-    let color: Color
-
-    init(
-        endpoint: EndpointRecord,
-        gpus: [GPURecord],
-        leases: [LeaseRecord],
-        status: ServerStatus,
-        isSnapshotFresh: Bool
-    ) {
-        if !isSnapshotFresh || status.tone == .fault {
-            primary = status.word
-            color = DesignTokens.danger
-        } else if let lease = leases.first(where: { $0.runtimeState == "RUNNING" }) ?? leases.first {
-            let task = lease.taskReference ?? lease.purpose ?? "未命名任务"
-            primary = leases.count > 1 ? "\(task) · 另 \(leases.count - 1) 项" : task
-            color = DesignTokens.ink
-        } else if status.tone == .attention {
-            primary = status.word
-            // Someone else's job is a fact to read; a conflict is one to act on.
-            color = gpus.contains { ["CONFLICT", "ORPHANED_BUSY"].contains($0.state) }
-                ? status.color
-                : DesignTokens.ink
-        } else if endpoint.keepalive.isActive || endpoint.keepalive.isTransitioning {
-            primary = "空闲"
-            color = DesignTokens.mutedInk
-        } else if let capacity = endpoint.schedulerCapacity {
-            primary = "\(capacity.freeGPUCount) 张空闲"
-            color = DesignTokens.mutedInk
-        } else {
-            primary = status.word
-            color = DesignTokens.mutedInk
-        }
-    }
-}
-
 /// How long ago this host last reported, nil when it never has.
 func lastReadingAge(_ endpoint: EndpointRecord) -> String? {
     let node = endpoint.resourceNodes.first { $0.id == "self" }
     guard let seconds = secondsSince(node?.observedAt) else { return nil }
     if seconds < 3600 { return "\(max(seconds / 60, 1)) 分钟前" }
     return seconds < 172_800 ? "\(seconds / 3600) 小时前" : "\(seconds / 86400) 天前"
-}
-
-/// Whether the host answers, which is all a row's dot says.
-func endpointConnectionColor(_ endpoint: EndpointRecord, isSnapshotFresh: Bool) -> Color {
-    guard isSnapshotFresh else { return DesignTokens.mutedInk }
-    if endpoint.monitorStatus == "ONLINE" { return DesignTokens.success }
-    return endpointNeedsAttention(endpoint) ? DesignTokens.danger : DesignTokens.mutedInk
 }
 
 /// Slurm's node words in the vocabulary the rest of the App uses.
@@ -569,10 +456,7 @@ func schedulerNodeStateLabel(_ state: String) -> String {
 }
 
 func secondsSince(_ timestamp: String?) -> Int? {
-    guard let timestamp else { return nil }
-    let parser = ISO8601DateFormatter()
-    parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    guard let date = parser.date(from: timestamp) ?? ISO8601DateFormatter().date(from: timestamp) else { return nil }
+    guard let date = JobRecord.date(timestamp) else { return nil }
     return max(0, Int(Date().timeIntervalSince(date)))
 }
 

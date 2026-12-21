@@ -1,43 +1,44 @@
 import AppKit
 import Foundation
 import SwiftUI
-#if canImport(Charts)
-import Charts
-#endif
 
 struct StableRecordSelection: Identifiable, Equatable {
     let id: String
 }
 
+enum DashboardSection: Hashable {
+    case servers, group(String), tasks, settings
+
+    var groupID: String? {
+        if case let .group(id) = self { return id }
+        return nil
+    }
+}
 
 struct NativeBrokerRoot: View {
     @ObservedObject var store: BrokerStore
     @ObservedObject private var contrast = ContrastState.shared
     @State private var showAddServer = false
     @State private var groupSheet: ServerGroupSheetMode?
-    @State private var selectedEndpointDetailID: String?
-    @State private var editingEndpointID: String?
-    @State private var selectedDashboardSection: DashboardSection = .overview
-    /// nil is every server; "" is the servers outside any group.
-    @State private var selectedGroupID: String?
-    @State private var resourceFilter: EndpointFilter = .all
+    @State private var selectedEndpoint: StableRecordSelection?
+    @State private var editingEndpoint: StableRecordSelection?
+    @State private var section: DashboardSection = .servers
 
-    init(store: BrokerStore) {
-        self.store = store
-    }
-
-    private var selectedEndpointSelection: Binding<StableRecordSelection?> {
-        Binding(
-            get: { selectedEndpointDetailID.map(StableRecordSelection.init(id:)) },
-            set: { selectedEndpointDetailID = $0?.id }
-        )
-    }
-
-    private var editingEndpointSelection: Binding<StableRecordSelection?> {
-        Binding(
-            get: { editingEndpointID.map(StableRecordSelection.init(id:)) },
-            set: { editingEndpointID = $0?.id }
-        )
+    @ViewBuilder
+    private var page: some View {
+        switch section {
+        case .servers, .group:
+            ResourcesDashboard(
+                store: store,
+                groupID: section.groupID,
+                manageGroups: { groupSheet = .list },
+                openEndpoint: { selectedEndpoint = StableRecordSelection(id: $0.id) }
+            )
+        case .tasks:
+            ResourceUsageDashboard(store: store)
+        case .settings:
+            SettingsDashboard(store: store)
+        }
     }
 
     var body: some View {
@@ -57,19 +58,9 @@ struct NativeBrokerRoot: View {
             NavigationSplitView(columnVisibility: .constant(.all)) {
                 AppSidebar(
                     store: store,
-                    selectedSection: selectedDashboardSection,
-                    selectedGroupID: selectedGroupID,
+                    selectedSection: section,
                     compact: compactNavigation,
-                    navigate: { section in
-                        selectedGroupID = nil
-                        resourceFilter = .all
-                        selectedDashboardSection = section
-                    },
-                    openGroup: { groupID in
-                        selectedGroupID = groupID
-                        resourceFilter = .all
-                        selectedDashboardSection = .resources
-                    },
+                    navigate: { section = $0 },
                     openGroupSheet: { groupSheet = $0 }
                 )
                 .toolbar(removing: .sidebarToggle)
@@ -78,22 +69,14 @@ struct NativeBrokerRoot: View {
                 VStack(spacing: 0) {
                     AppToolbar(
                         store: store,
-                        selectedSection: selectedDashboardSection,
+                        selectedSection: section,
                         addServer: { showAddServer = true },
                         refresh: store.reload
                     )
                     .fixedSize(horizontal: false, vertical: true)
-                    DashboardView(
-                        store: store,
-                        addServer: { showAddServer = true },
-                        manageGroups: { groupSheet = .list },
-                        openEndpoint: { endpoint in
-                            selectedEndpointDetailID = endpoint.id
-                        },
-                        selectedSection: $selectedDashboardSection,
-                        selectedGroupID: selectedGroupID,
-                        resourceFilter: $resourceFilter
-                    )
+                    FeedbackBanner(store: store)
+                    page.id(section)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipped()
@@ -111,37 +94,38 @@ struct NativeBrokerRoot: View {
         .sheet(item: $groupSheet) { opening in
             ManageServerGroupsSheet(store: store, opening: opening)
         }
-        .sheet(item: selectedEndpointSelection) { selection in
+        .sheet(item: $selectedEndpoint) { selection in
             ServerDetailSheet(
                 store: store,
                 endpointID: selection.id,
                 edit: {
-                    selectedEndpointDetailID = nil
+                    selectedEndpoint = nil
                     DispatchQueue.main.async {
-                        editingEndpointID = selection.id
+                        editingEndpoint = selection
                     }
                 }
             )
         }
-        .sheet(item: editingEndpointSelection) { selection in
+        .sheet(item: $editingEndpoint) { selection in
             if let endpoint = store.snapshot.endpoint(id: selection.id) {
                 EditServerSheet(store: store, endpoint: endpoint) {
-                    selectedEndpointDetailID = nil
-                    editingEndpointID = nil
+                    selectedEndpoint = nil
+                    editingEndpoint = nil
                 }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .serverPilotOpenSettings)) { _ in
-            selectedGroupID = nil
-            selectedDashboardSection = .settings
+            section = .settings
         }
-        .onChange(of: store.snapshot.endpoints.map(\.id)) { _, endpointIDs in
-            if let selectedEndpointDetailID, !endpointIDs.contains(selectedEndpointDetailID) {
-                self.selectedEndpointDetailID = nil
-            }
-            if let editingEndpointID, !endpointIDs.contains(editingEndpointID) {
-                self.editingEndpointID = nil
-            }
+        .onChange(of: store.snapshot.serverGroups.map(\.id)) { _, ids in
+            if let id = section.groupID, !id.isEmpty, !ids.contains(id) { section = .servers }
+        }
+        .onChange(of: store.snapshot.ungroupedEndpoints.isEmpty) { _, empty in
+            if empty && section == .group("") { section = .servers }
+        }
+        .onChange(of: store.snapshot.endpoints.map(\.id)) { _, ids in
+            if let selectedEndpoint, !ids.contains(selectedEndpoint.id) { self.selectedEndpoint = nil }
+            if let editingEndpoint, !ids.contains(editingEndpoint.id) { self.editingEndpoint = nil }
         }
     }
 }
@@ -150,68 +134,48 @@ struct NativeBrokerRoot: View {
 private struct AppSidebar: View {
     @ObservedObject var store: BrokerStore
     let selectedSection: DashboardSection
-    let selectedGroupID: String?
     let compact: Bool
     let navigate: (DashboardSection) -> Void
-    let openGroup: (String) -> Void
     let openGroupSheet: (ServerGroupSheetMode) -> Void
-
-    /// Every server group, one with no servers yet included so a group just
-    /// made can be found and filled; then the servers outside any group.
-    private var groupRows: [ServerFleet] {
-        let fleets = serverFleets(in: store.snapshot)
-        let groups = store.snapshot.serverGroups
-            .sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
-            .map { group in
-                fleets.first { $0.id == group.id } ?? ServerFleet(id: group.id, name: group.displayName, servers: [])
-            }
-        return groups + fleets.filter { $0.id.isEmpty }
-    }
 
     private var canMutateGroups: Bool {
         store.allowsMutations && store.supportsServerGroupCRUD
     }
 
-    private var activeTaskCount: Int {
-        let jobLeaseIDs = Set(store.snapshot.jobs.compactMap(\.leaseID))
-        let nonJobLeases = store.snapshot.leases.filter { !jobLeaseIDs.contains($0.id) && $0.queueServerID == nil }.count
-        let activeJobs = store.snapshot.jobs.filter { $0.isRunning || $0.isQueued }.count
-        return nonJobLeases + activeJobs
-    }
-
     private func fleetBadge(_ fleet: ServerFleet) -> (text: String?, dot: Color?, help: String) {
-        guard !fleet.servers.isEmpty else { return (nil, nil, fleet.name) }
-        let free = fleet.freeCardCount(in: store.snapshot)
-        let total = fleet.totalCardCount(in: store.snapshot)
-        let online = fleet.hasOnlineServer(in: store.snapshot)
-        if !online {
-            let text = total > 0 ? "0/\(total)" : "离线"
-            return (text, DesignTokens.danger, "\(fleet.name)：离线（共 \(total) 张卡）")
+        guard !fleet.servers.isEmpty else { return (nil, nil, "\(fleet.name) · 暂无服务器") }
+        guard store.freshness == .fresh else { return ("—", nil, "\(fleet.name) · 数据未更新") }
+        let online = fleet.servers.filter { $0.monitorStatus == "ONLINE" }
+        guard !online.isEmpty else {
+            let failed = fleet.servers.allSatisfy { $0.monitorStatus == "ERROR" }
+            return failed ? ("离线", DesignTokens.danger, "\(fleet.name) · 全部离线")
+                          : ("待更新", DesignTokens.warning, "\(fleet.name) · 暂无最新读数")
         }
-        if total > 0 {
-            let dot = free > 0 ? DesignTokens.success : DesignTokens.loadBlue
-            let state = free > 0 ? "空闲 \(free) / 共 \(total) 张卡" : "全部使用中（0/\(total) 空闲）"
-            return ("\(free)/\(total)", dot, "\(fleet.name)：\(state)")
+        let group = store.snapshot.serverGroup(id: fleet.id)
+        if group?.allocation == .delegated || online.contains(where: { $0.schedulerCapacity != nil }) {
+            let summary = endpointGroupCapacitySummary(fleet.servers, group: group, store: store)
+            return ("按需", nil, "\(fleet.name) · \(summary)")
         }
-        return ("\(free)", free > 0 ? DesignTokens.success : DesignTokens.mutedInk, "\(fleet.name)：空闲 \(free) 张卡")
+        let counts = endpointGPUAvailabilitySummary(fleet.servers, store: store)
+        guard counts.total > 0 else {
+            return ("\(online.count) 台", nil, "\(fleet.name) · \(online.count) 台在线")
+        }
+        let dot = counts.available > 0 ? DesignTokens.success : DesignTokens.loadBlue
+        return ("\(counts.available)/\(counts.total)", dot, "\(fleet.name) · 空闲 \(counts.available) / 共 \(counts.total) 张卡")
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             Color.clear.frame(height: 8)
 
-            SidebarSelection(title: "总览", systemImage: "square.grid.2x2", selected: selectedSection == .overview, compact: compact) {
-                navigate(.overview)
+            SidebarSelection(title: "服务器", systemImage: "server.rack", selected: selectedSection == .servers || (compact && selectedSection.groupID != nil), compact: compact) {
+                navigate(.servers)
             }
-            SidebarSelection(title: "服务器", systemImage: "server.rack", selected: selectedSection == .resources && selectedGroupID == nil, compact: compact) {
-                navigate(.resources)
-            }
-            SidebarSelection(title: "任务", systemImage: "list.bullet.rectangle", badge: activeTaskCount == 0 ? nil : "\(activeTaskCount)", selected: selectedSection == .leases, compact: compact) {
-                navigate(.leases)
+            let count = store.freshness == .fresh ? store.snapshot.activeTaskCount : 0
+            SidebarSelection(title: "任务", systemImage: "list.bullet.rectangle", badge: count == 0 ? nil : String(count), selected: selectedSection == .tasks, compact: compact) {
+                navigate(.tasks)
             }
 
-            // Server groups are the rooms of this house: go straight to one, or
-            // add one from the header, where the groups are.
             if !compact {
                 HStack(spacing: 4) {
                     Text("服务器组")
@@ -233,46 +197,36 @@ private struct AppSidebar: View {
                 .padding(.leading, 20)
                 .padding(.trailing, 12)
                 .padding(.top, 10)
-                ForEach(groupRows) { fleet in
-                    let indicator = fleetBadge(fleet)
-                    SidebarSelection(
-                        title: fleet.name,
-                        systemImage: nil,
-                        badge: indicator.text,
-                        badgeDot: indicator.dot,
-                        helpText: indicator.help,
-                        selected: selectedSection == .resources && selectedGroupID == fleet.id,
-                        compact: false
-                    ) {
-                        openGroup(fleet.id)
-                    }
-                    .contextMenu {
-                        if !fleet.id.isEmpty {
-                            Button("编辑服务器组…") { openGroupSheet(.edit(fleet.id)) }
-                                .disabled(!canMutateGroups)
+                ScrollView {
+                    VStack(spacing: 2) {
+                        ForEach(serverFleets(in: store.snapshot)) { fleet in
+                            let indicator = fleetBadge(fleet)
+                            SidebarSelection(
+                                title: fleet.name,
+                                systemImage: nil,
+                                badge: indicator.text,
+                                badgeDot: indicator.dot,
+                                helpText: indicator.help,
+                                selected: selectedSection == .group(fleet.id),
+                                compact: false
+                            ) {
+                                navigate(.group(fleet.id))
+                            }
+                            .contextMenu {
+                                if !fleet.id.isEmpty {
+                                    Button("编辑服务器组…") { openGroupSheet(.edit(fleet.id)) }
+                                        .disabled(!canMutateGroups)
+                                }
+                                Button("新建服务器组…") { openGroupSheet(.create) }
+                                    .disabled(!canMutateGroups)
+                                Divider()
+                                Button("管理服务器组…") { openGroupSheet(.list) }
+                            }
                         }
-                        Button("新建服务器组…") { openGroupSheet(.create) }
-                            .disabled(!canMutateGroups)
-                        Divider()
-                        Button("管理服务器组…") { openGroupSheet(.list) }
                     }
                 }
-            }
-
-            Spacer(minLength: 16)
-
-            if !store.isConnected, let error = store.errorMessage, !compact {
-                HStack(alignment: .firstTextBaseline, spacing: 7) {
-                    Circle()
-                        .fill(DesignTokens.danger)
-                        .frame(width: 7, height: 7)
-                    Text(error)
-                        .font(Typography.annotation)
-                        .foregroundStyle(DesignTokens.ink)
-                        .lineLimit(2)
-                }
-                .padding(.horizontal, 20)
-                .padding(.bottom, 8)
+            } else {
+                Spacer(minLength: 16)
             }
 
             SidebarSelection(title: "设置", systemImage: "gearshape", selected: selectedSection == .settings, compact: compact) {
@@ -360,23 +314,15 @@ private struct AppToolbar: View {
                 .font(Typography.screenTitle)
                 .foregroundStyle(DesignTokens.ink)
                 .lineLimit(1)
+                .truncationMode(.middle)
+                .help(title)
+            Text(statusText)
+                .font(Typography.annotation)
+                .foregroundStyle(store.freshness == .failed || store.freshness == .stale ? DesignTokens.danger : DesignTokens.mutedInk)
+                .lineLimit(1)
                 .fixedSize()
-            VStack(alignment: .leading, spacing: 1) {
-                Text(statusText)
-                    .font(Typography.annotation)
-                    .foregroundStyle(DesignTokens.mutedInk)
-                    .lineLimit(1)
-                if let error = store.errorMessage {
-                    Text(error)
-                        .font(Typography.annotation)
-                        .foregroundStyle(DesignTokens.danger)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .accessibilityLabel("当前刷新错误")
-                        .accessibilityValue(error)
-                }
-            }
-            .padding(.leading, 6)
+                .help(store.freshness == .fresh ? statusText : (store.errorMessage ?? statusText))
+                .padding(.leading, 6)
             Spacer(minLength: 14)
             Button(action: refresh) {
                 // Pulse refreshes every few seconds, so this must not react to
@@ -390,7 +336,7 @@ private struct AppToolbar: View {
             .help(store.canRefresh ? "更新资源数据" : "测试数据不能刷新")
             .accessibilityLabel("更新资源数据")
             .accessibilityValue(store.isRefreshing ? "正在更新" : (store.canRefresh ? "可以更新" : "测试数据"))
-            if selectedSection == .resources {
+            if selectedSection == .servers || selectedSection.groupID != nil {
                 Button(action: addServer) {
                     Text("添加服务器")
                 }
@@ -411,29 +357,19 @@ private struct AppToolbar: View {
     }
 
     private var statusText: String {
-        // A refused edit also sets errorMessage, and says nothing about the connection.
-        if store.freshness == .stale {
-            return "连接已中断 · 显示上次数据"
+        switch store.freshness {
+        case .waiting: return store.isConnected ? "正在读取资源" : "正在连接"
+        case .failed: return "本机服务未响应"
+        case .stale: return "连接已中断 · 显示上次数据"
+        case .fresh: return store.lastUpdated.map { "更新于 \(clock($0))" } ?? "已连接"
         }
-        if store.snapshot.snapshotRevision != nil {
-            return "更新于 \(lastUpdatedText)"
-        }
-        return store.isConnected ? "正在读取资源" : "正在连接"
-    }
-
-    private var lastUpdatedText: String {
-        guard let lastUpdated = store.lastUpdated else { return "—" }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = "HH:mm"
-        return formatter.string(from: lastUpdated)
     }
 
     private var title: String {
         switch selectedSection {
-        case .overview: return "总览"
-        case .resources: return "服务器"
-        case .leases: return "任务"
+        case .servers: return "服务器"
+        case .group(let id): return store.snapshot.serverGroup(id: id)?.displayName ?? "未分组"
+        case .tasks: return "任务"
         case .settings: return "设置"
         }
     }

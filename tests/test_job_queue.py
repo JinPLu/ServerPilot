@@ -9,7 +9,6 @@ which is how a test shows the queue going on while this Mac is away.
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 import shlex
 import time
@@ -24,7 +23,7 @@ from serverpilot import job_runner, queue_runner
 from serverpilot.adapters import RawSSHResult
 from serverpilot.models import Job, Lease, LeaseResource, ServerQueue
 from serverpilot.timeutil import utcnow
-from tests.helpers import observation
+from tests.helpers import observation, process_for_gpu
 
 HEADERS = {"X-ServerPilot-Actor": "claude-code"}
 HOUR = 3600
@@ -133,7 +132,7 @@ class FakeServers:
         if not host.installed:
             return RawSSHResult(0, '{"error": "needs_install"}', "")
         encoded = shlex.split(command.strip().splitlines()[-1])[-1]
-        payload = json.loads(base64.b64decode(encoded))
+        payload = queue_runner.decode_payload(encoded)
         for spec in payload.get("put", []):
             # The server's own paths, kept under this test's directory.
             spec["cwd"] = str(host.root / "fs" / (spec.get("cwd") or "home").lstrip("/"))
@@ -266,6 +265,55 @@ def test_cancelling_drops_a_waiting_job_and_stops_a_running_one(queue) -> None: 
     assert queue.fake.started("--run 1") == []
 
 
+def test_a_stale_cancel_cannot_stop_a_new_job_with_the_same_name(queue) -> None:  # type: ignore[no-untyped-def]
+    queue.cards(1)
+    first = queue.submit(*sweep(1))["jobs"][0]
+    route = "/api/v2/jobs/cancel"
+    body = {"project": "project-a", "task": first["task"], "job_id": first["job_id"]}
+    assert queue.rest.post(route, headers=HEADERS, json=body).json()["job"]["state"] == "cancelled"
+    ended = queue.rest.post(route, headers=HEADERS, json=body)
+    assert ended.status_code == 409 and ended.json()["error"]["code"] == "job_changed"
+    assert queue.cancel(first["task"])["error"]["code"] == "job_not_found"
+
+    current = queue.submit(*sweep(1))["jobs"][0]
+    assert current["job_id"] != first["job_id"]
+    queue.dispatch()
+    stale = queue.rest.post(route, headers=HEADERS, json=body)
+    assert stale.status_code == 409 and stale.json()["error"]["code"] == "job_changed"
+    queue.dispatch()
+    assert queue.jobs()[first["task"]]["state"] == "running"
+    assert queue.fake.host().signals == []
+    body["job_id"] = current["job_id"]
+    assert queue.rest.post(route, headers=HEADERS, json=body).json()["job"]["state"] == "stopping"
+    queue.dispatch()
+    assert queue.fake.host().signals == [(queue.fake.started()[0]["pid"], "TERM")]
+
+
+def test_operator_release_never_stops_processes_on_queue_cards(queue, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    queue.cards(2)
+    queue.submit(*sweep(1), {"task": "pair", "command": "python pair.py", "gpu_count": 2})
+    queue.dispatch()
+    leases = queue.leases()
+    assert {lease.owner_session_id.split(":")[0] for lease in leases} == {"job", "queue"}
+    gpus = queue.rest.get("/api/v2/state", headers=HEADERS).json()["data"]["current"]["gpus"]
+    queue.service.ingest_observation(observation(count=2, processes=[
+        process_for_gpu(gpu["gpu_uuid"], pid=4300 + i) for i, gpu in enumerate(gpus)
+    ]))
+
+    async def unexpected_stop(*args, **kwargs):  # type: ignore[no-untyped-def]
+        pytest.fail("a queue process must only be stopped by its runner")
+
+    monkeypatch.setattr("serverpilot.api.stop_processes", unexpected_stop)
+    for lease in leases:
+        refused = queue.rest.post(
+            f"/api/v2/operator/leases/{lease.id}/release", json={"reason": "desktop release"},
+            headers={"X-ServerPilot-Client": "desktop-app", "Idempotency-Key": lease.id},
+        )
+        assert refused.status_code == 409 and refused.json()["error"]["code"] == "held_by_queue"
+    assert queue.fake.host().signals == []
+    assert {lease.id for lease in queue.leases()} == {lease.id for lease in leases}
+
+
 def test_a_job_that_cannot_start_fails_and_its_cards_go_back(queue) -> None:  # type: ignore[no-untyped-def]
     queue.cards(1)
     queue.fake.host().refuse_launch = True
@@ -391,12 +439,51 @@ def test_projects_take_turns_in_the_queue(queue) -> None:  # type: ignore[no-unt
     assert positions == {"lr-0": 1, "b-0": 2, "lr-1": 3, "lr-2": 4}
 
 
+def test_capacity_skips_job_details_without_ignoring_the_queue(queue, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    queue.cards(2)
+    queue.submit(*sweep(2))
+    queue.cancel("lr-0")
+
+    def unexpected_views(*args, **kwargs):  # type: ignore[no-untyped-def]
+        pytest.fail("capacity should not materialize job views")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(queue.service, "_job_views", unexpected_views)
+        [capacity] = queue.rest.get("/api/v2/capacity", headers=HEADERS).json()["groups"]
+    assert capacity["free"] == 2 and capacity["largest_block"] == 1
+    snapshot = queue.rest.get("/api/v2/snapshot", headers=HEADERS).json()["data"]
+    current = queue.rest.get("/api/v2/state", headers=HEADERS).json()["data"]["current"]
+    for data in (snapshot, current):
+        assert [job["state"] for job in data["jobs"]] == ["cancelled", "queued"]
+
+
+def test_project_status_only_expands_its_live_jobs(queue, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    queue.cards(2)
+    queue.submit(*sweep(3))
+    queue.cancel("lr-0")
+    queue.submit({"task": "other", "command": "python other.py"}, project="project-b")
+    original = queue.service._job_views
+    expanded = []
+
+    def observe(session, now, *, jobs):  # type: ignore[no-untyped-def]
+        expanded.extend(job.task_ref for job in jobs)
+        return original(session, now, jobs=jobs)
+
+    monkeypatch.setattr(queue.service, "_job_views", observe)
+    mine = queue.rest.get("/api/v2/leases/mine", params={"project": "project-a"}, headers=HEADERS).json()
+    assert expanded == ["lr-1", "lr-2"]
+    assert mine["jobs"]["ended_today"] == {"cancelled": 1}
+    assert [entry["position"] for entry in mine["jobs"]["active"]] == [1, 3]
+
+
 def test_cards_a_server_queue_waits_for_are_kept_for_it(queue) -> None:  # type: ignore[no-untyped-def]
     queue.cards(2)
     held = queue.rest.post("/api/v2/leases", json={"project": "project-b", "task": "hour", "duration_seconds": HOUR},
                            headers=HEADERS).json()
     assert held["lease"]["state"] in {"HELD", "ACTIVE"}
     queue.submit({"task": "pair", "command": "python pair.py", "gpu_count": 2, "duration_seconds": HOUR})
+    [capacity] = queue.rest.get("/api/v2/capacity", headers=HEADERS).json()["groups"]
+    assert capacity["free"] == 1 and capacity["largest_block"] == 0
     for body in ({"project": "project-b", "task": "open"},
                  {"project": "project-b", "task": "short", "duration_seconds": 60}):
         refused = queue.rest.post("/api/v2/leases", json=body, headers=HEADERS).json()

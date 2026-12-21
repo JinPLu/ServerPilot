@@ -20,6 +20,7 @@ from serverpilot.models import (
 from serverpilot.schemas import (
     EndpointCreate,
     EndpointUpdate,
+    JobSpec,
     RequestCreate,
     ServerGroupCreate,
     ServerGroupUpdate,
@@ -456,6 +457,22 @@ def test_no_cross_group_allocation_and_within_group_best_fit(tmp_path: Path) -> 
     assert large["allocation"] == "direct"
     assert large["limits"]["max_gpus_per_lease"] == 8
     assert large["largest_allocatable_block"] == 0
+
+
+def test_largest_block_leaves_each_queue_only_the_cards_it_needs(tmp_path: Path) -> None:
+    service, admin = grouped_service(tmp_path)
+    service.ingest_observation(observation(endpoint_id="small-a", count=4))
+    service.ingest_observation(observation(endpoint_id="small-b", count=2))
+    service.submit_jobs(admin, project_id="project-a", jobs=[
+        JobSpec(task="triple", command="train", server_group_id="group-small", server_id="small-a", gpu_count=3)
+    ])
+    group = next(item for item in service.capacity_groups(admin) if item.get("server_group_id") == "group-small")
+    assert group["free"] == 6 and group["largest_block"] == 2
+    pinned = service.snapshot(admin, endpoint_id="small-a")["data"]
+    assert pinned["server_groups"][0]["largest_allocatable_block"] == 1
+    service.cancel_job(admin, project_id="project-a", task="triple")
+    freed = next(item for item in service.capacity_groups(admin) if item.get("server_group_id") == "group-small")
+    assert freed["largest_block"] == 4
 
 
 def test_snapshot_endpoint_id_omits_groups_without_a_visible_member(tmp_path: Path) -> None:

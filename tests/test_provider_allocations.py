@@ -12,7 +12,7 @@ from serverpilot import mcp_server
 from serverpilot.models import Endpoint, GPUDevice, Lease, ResourceAllocation
 from serverpilot.plugins import PluginError, PluginInfo
 from serverpilot.schemas import RequestCreate
-from serverpilot.service import BrokerError, _as_utc
+from serverpilot.service import ActorContext, BrokerError, _as_utc
 from serverpilot.timeutil import utcnow
 
 
@@ -153,10 +153,19 @@ def test_uncertain_apply_resolves_original_without_resubmitting(service, admin, 
     with pytest.raises(BrokerError, match="response lost"):
         claim(service, admin)
     assert record(service).state == "unconfirmed"
-    assert service.snapshot(admin)["data"]["pending_allocations"][0]["id"] == seen[0]
+    [pending] = service.snapshot(admin)["data"]["pending_allocations"]
+    assert pending["id"] == seen[0]
+    member = ActorContext("desktop", "allocator", frozenset({"project-a"}))
+    outsider = ActorContext("other", "allocator", frozenset({"project-b"}))
+    owner = ActorContext(admin.id, "allocator", frozenset())
+    for actor in (admin, member, owner):
+        assert service.control_plane_state(actor)["data"]["current"]["pending_allocations"] == [pending]
+    assert service.control_plane_state(outsider)["data"]["current"]["pending_allocations"] == []
+    assert service.snapshot(member, endpoint_id="endpoint-b")["data"]["pending_allocations"] == []
     monkeypatch.setattr("serverpilot.plugins.observe_plugin", lambda _: provider_snapshot([allocation_fact(seen[0])]))
     recovered = claim(service, admin, key="new-http-key")
     assert recovered["lease"]["allocations"][0]["id"] == seen[0]
+    assert service.control_plane_state(member)["data"]["current"]["pending_allocations"] == []
     assert len(seen) == 1
 
 
@@ -225,6 +234,23 @@ def test_local_lease_write_failure_keeps_remote_result(service, admin, provider,
     monkeypatch.setattr("serverpilot.plugins.observe_plugin", lambda _: provider_snapshot([allocation_fact(saved.id)]))
     assert claim(service, admin)["lease"]["allocations"][0]["id"] == saved.id
     assert len(provider) == 1
+
+
+def test_reusing_a_release_key_cannot_release_a_different_allocation(service, admin, provider, monkeypatch):
+    calls = []
+    monkeypatch.setattr("serverpilot.plugins.release_plugin", lambda _, allocation_ref: calls.append(allocation_ref))
+    first = claim(service, admin)["lease"]
+    original = service.release_lease(admin, first["id"], reason="done", idempotency_key="release")
+    assert service.release_lease(admin, first["id"], reason="done", idempotency_key="release") == original
+    monkeypatch.setattr("serverpilot.plugins.apply_plugin", lambda _, **kw: {
+        **allocation_fact(kw["request_id"]), "allocation_ref": "902",
+    })
+    second = claim(service, admin, key="new-request", data=request(task_ref="second"))["lease"]
+    with pytest.raises(BrokerError) as conflict:
+        service.release_lease(admin, second["id"], reason="done", idempotency_key="release")
+    assert conflict.value.code == "idempotency_conflict"
+    assert calls == ["901"]
+    assert service._read(lambda session: session.get(Lease, second["id"]).state) == "HELD"
 
 
 def test_release_failure_keeps_lease_and_remote_handle(service, admin, provider, monkeypatch):

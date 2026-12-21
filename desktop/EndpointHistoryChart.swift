@@ -70,8 +70,7 @@ struct EndpointTelemetryHistoryPanel: View {
             }
         }
         // History persists at a 60-second cadence. Refresh only while this
-        // selected detail is visible, so the overview never fans out into one
-        // request per endpoint and hidden charts cannot become a render driver.
+        // selected detail is visible. Hidden charts issue no requests.
         .task(id: "\(endpoint.id):\(range.rawValue)") {
             requestIfSupported()
             while !Task.isCancelled {

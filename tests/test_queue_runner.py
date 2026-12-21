@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import random
 from pathlib import Path
 
 import pytest
@@ -294,5 +295,22 @@ def test_the_mac_side_commands_carry_the_runner_and_the_payload() -> None:
     command = job_runner.sync_command("server-10-1-2-3-p22", payload)
     assert job_runner.RUNNER_VERSION in command
     encoded = command.rsplit(" ", 1)[1]
-    assert json.loads(base64.b64decode(encoded)) == payload
+    assert queue_runner.decode_payload(encoded) == payload
     assert job_runner.parse_reply('noise\n{"runner": "idle"}') == {"runner": "idle"}
+
+
+def test_full_queue_order_and_new_specs_fit_the_remote_command_together() -> None:
+    rng = random.Random(83)
+    order = {rng.randbytes(16).hex(): index for index in range(1, 1001)}
+    updates = []
+    for job, index in order.items():
+        record = spec(job, index)
+        record["command"] = "python train.py --label 训练 --run " + rng.randbytes(80).hex()
+        if len(json.dumps([*updates, record], separators=(",", ":"))) > job_runner.PAYLOAD_BUDGET_BYTES:
+            break
+        updates.append(record)
+    payload = {"order": order, "put": updates, "stop": ["previous"], "ack": 120}
+    assert len(base64.b64encode(json.dumps(payload).encode())) > 128 * 1024
+    command = job_runner.sync_command("training", payload)
+    assert len(command.encode()) < 128 * 1024
+    assert queue_runner.decode_payload(command.rsplit(" ", 1)[1]) == payload

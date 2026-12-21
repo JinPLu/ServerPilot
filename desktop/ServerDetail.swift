@@ -33,10 +33,7 @@ struct ServerDetailSheet: View {
     /// Leases holding at least one of this server's cards. Scope only: it says
     /// nothing about whether any of them may be cleared.
     private var endpointLeases: [LeaseRecord] {
-        store.snapshot.leases.filter { lease in
-            lease.gpuIDs.contains { gpuID in gpus.contains(where: { $0.id == gpuID }) }
-                || lease.allocations.contains { $0.endpointID == endpointID }
-        }
+        store.snapshot.leasesByEndpoint[endpointID] ?? []
     }
 
     private var conflictedLeases: [LeaseRecord] {
@@ -528,8 +525,7 @@ struct ServerDetailSheet: View {
             title: "服务器详情",
             subtitle: endpoint.sshCommand
         )
-        // The overview moved here from the sheet's root, where it collapsed
-        // everything below it into one element.
+        // Combine only the header so VoiceOver can still reach the controls.
         .accessibilityElement(children: .combine)
         .accessibilityValue(accessibilityValue)
     }

@@ -917,7 +917,7 @@ def test_macos_task_page_lists_leases_without_claiming_a_tasks_own_telemetry() -
     assert "LeaseReassignmentSheet" not in window_source
     # The page reads leases and the job queue, nothing older.
     assert "store.snapshot.leases" in usage_source
-    assert "store.snapshot.jobs" in usage_source
+    assert "store.snapshot.jobsByState" in usage_source
     assert "LaneTimeline(store: store" in usage_source
     assert "snapshot.requests" not in usage_source
     assert "snapshot.resourceClaims" not in usage_source
@@ -930,6 +930,18 @@ def test_macos_task_page_lists_leases_without_claiming_a_tasks_own_telemetry() -
     assert "endpoint.memoryFraction" not in usage_source
     assert "归还" in usage_source
     assert "改派" not in usage_source
+
+
+def test_macos_job_history_only_builds_the_current_page() -> None:
+    desktop = Path(__file__).resolve().parents[1] / "desktop"
+    usage = (desktop / "ResourceUsageDashboard.swift").read_text(encoding="utf-8")
+    history = (desktop / "JobHistoryViews.swift").read_text(encoding="utf-8")
+
+    assert "JobHistorySection(snapshot: store.snapshot)" in usage
+    assert "ForEach(page.rows)" in history
+    # A finished job needs no live progress, clock ticks, or per-row store subscription.
+    for live_only in ("ProgressBattery", "TimelineView", "@ObservedObject"):
+        assert live_only not in history
 
 
 def test_product_copy_is_anchored_on_one_user_with_projects_and_agents() -> None:
@@ -1054,15 +1066,14 @@ def test_a_stale_daemon_is_still_replaced(tmp_path: Path, monkeypatch: pytest.Mo
     assert [args[0] for args in manager.kicks] == ["kickstart"]
 
 
-def test_macos_overview_summary_stays_side_by_side() -> None:
-    project_root = Path(__file__).resolve().parents[1]
-    overview = (project_root / "desktop/OverviewScreen.swift").read_text(encoding="utf-8")
-
-    # Measuring whether the three cards fit read a long alert's full length,
-    # however it truncated, and stacked them into most of the window.
-    body = overview.split("var body: some View", maxsplit=1)[1].split("ForEach(fleets)", maxsplit=1)[0]
-    assert "ViewThatFits" not in body
-    assert "VStack(spacing: 12)" not in body
+def test_macos_opens_on_servers_and_uses_the_same_task_count_in_both_places() -> None:
+    desktop = Path(__file__).resolve().parents[1] / "desktop"
+    shell = (desktop / "AppShell.swift").read_text(encoding="utf-8")
+    menu = (desktop / "MenuBarAndBanner.swift").read_text(encoding="utf-8")
+    assert "section: DashboardSection = .servers" in shell
+    assert ".overview" not in shell
+    assert "case .servers, .group:" in shell
+    assert "store.snapshot.activeTaskCount" in shell and "store.snapshot.activeTaskCount" in menu
 
 
 def test_macos_interface_type_goes_through_typography() -> None:

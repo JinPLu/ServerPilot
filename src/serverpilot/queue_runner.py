@@ -41,6 +41,7 @@ import subprocess
 import sys
 import time
 import traceback
+import zlib
 
 TICK_SECONDS = 5
 #: How long a stopped job gets to save and exit before it is killed.
@@ -74,22 +75,21 @@ class Host:
             return handle.read().strip()
 
     def start_ticks(self, pid):
-        """When a live process started, in kernel ticks; None once it is gone or a zombie."""
+        """Return ticks, None for a dead process, or raise if we cannot tell."""
 
         try:
             with open(f"/proc/{int(pid)}/stat") as handle:
                 raw = handle.read()
-        except (OSError, ValueError, TypeError):
+        except (FileNotFoundError, ProcessLookupError):
             return None
         # The name in parentheses may hold spaces; the fields after it start
         # with the state (field 3) and reach the start time (field 22).
-        fields = raw[raw.rfind(")") + 2:].split()
-        if not fields or fields[0] in ("Z", "X"):
+        fields = raw.rpartition(")")[2].split()
+        if len(fields) <= 19 or ")" not in raw:
+            raise ValueError("incomplete process stat")
+        if fields[0] in ("Z", "X"):
             return None
-        try:
-            return int(fields[19])
-        except (IndexError, ValueError):
-            return None
+        return int(fields[19])
 
     def spawn(self, argv, cwd, env, log_path):
         with open(log_path, "ab") as log:
@@ -296,21 +296,41 @@ class Queue:
         record["announced"] = True
         _write_json(self.path("running", job + ".json"), record)
 
-    def _alive(self, record, boot):
-        if record.get("pid") is None or record.get("boot") != boot:
-            return False
-        ticks = self.host.start_ticks(record["pid"])
-        return ticks is not None and record.get("ticks") in (None, ticks)
+    def _process_state(self, record, boot):
+        """Only a match permits a signal. Only a known exit frees the cards."""
+
+        if boot and record.get("boot") and record["boot"] != boot:
+            return "gone"
+        pid = record.get("pid")
+        if not isinstance(pid, int) or pid <= 0:
+            return "unknown"
+        try:
+            ticks = self.host.start_ticks(pid)
+        except (OSError, ValueError):
+            return "unknown"
+        if ticks is None:
+            return "gone"
+        if not boot or not record.get("boot") or record.get("ticks") is None:
+            # Never learn a missing launch identity from a possibly reused PID.
+            return "unknown"
+        return "match" if ticks == record["ticks"] else "gone"
 
     def _watch(self, job, record, boot, now):
         exit_path = os.path.join(self.run_dir(record["run"]), "exit")
-        if not os.path.exists(exit_path) and self._alive(record, boot):
+        if not os.path.exists(exit_path):
+            identity = self._process_state(record, boot)
             stop = record.get("stop")
-            if stop is not None and not record.get("killed") and now - stop >= TERM_GRACE_SECONDS:
+            if identity == "match" and stop is None and record.get("cancel_requested"):
+                self.host.signal_group(record["pid"], "TERM")
+                record["stop"] = now
+                _write_json(self.path("running", job + ".json"), record)
+                identity = self._process_state(record, boot)
+            if identity == "match" and stop is not None and not record.get("killed") and now - stop >= TERM_GRACE_SECONDS:
                 self.host.signal_group(record["pid"], "KILL")
                 record["killed"] = True
                 _write_json(self.path("running", job + ".json"), record)
-            return
+            if identity != "gone":
+                return
         # Looked at again after the process, which writes it just before it exits.
         code = None
         ended = now
@@ -329,6 +349,8 @@ class Queue:
             reason = "its process ended without leaving an exit code"
         if record.get("stop") is not None:
             state, reason = "cancelled", "stopped on request"
+        elif record.get("cancel_requested"):
+            state, reason = "cancelled", "ended before a stop signal could be sent"
         elif code == 0:
             state = "succeeded"
         elif code is not None:
@@ -422,9 +444,14 @@ class Queue:
             _remove(self.path("pending", job + ".json"))
             self._end(job, record, "failed", None, now, f"it could not be started: {exc}")
             return False, os.path.exists(self.path("pending", job + ".json"))
+        # Once spawned, even a process we cannot inspect needs a running record.
+        try:
+            ticks = self.host.start_ticks(pid)
+        except (OSError, ValueError):
+            ticks = None
         record = dict(spec)
         record.update(
-            run=run, pid=pid, boot=boot, ticks=self.host.start_ticks(pid),
+            run=run, pid=pid, boot=boot, ticks=ticks,
             cards=[card["uuid"] for card in cards], log=log_path, started=now, stop=None,
         )
         _write_json(self.path("running", job + ".json"), record)
@@ -508,11 +535,10 @@ def sync(root, payload, host):
                 _remove(queue.path("pending", job + ".json"))
             elif job in running:
                 record = running[job]
-                if record.get("stop") is None:
-                    record["stop"] = now
+                if record.get("stop") is None and not record.get("cancel_requested"):
+                    # Start the grace period only when watch() can send TERM.
+                    record["cancel_requested"] = True
                     _write_json(queue.path("running", job + ".json"), record)
-                    if queue._alive(record, boot):
-                        host.signal_group(record["pid"], "TERM")
             elif queue.done_state(job) is None:
                 # Never handed over, or taken back: there is nothing here to stop.
                 unknown.append(job)
@@ -583,9 +609,13 @@ def run(root, host):
         time.sleep(TICK_SECONDS)
 
 
+def decode_payload(encoded):
+    return json.loads(zlib.decompress(base64.b64decode(encoded)).decode("utf-8"))
+
+
 def main(argv):
     if len(argv) == 4 and argv[1] == "sync":
-        payload = json.loads(base64.b64decode(argv[3]).decode("utf-8"))
+        payload = decode_payload(argv[3])
         sys.stdout.write(json.dumps(sync(argv[2], payload, Host()), sort_keys=True))
         return 0
     if len(argv) == 3 and argv[1] == "run":

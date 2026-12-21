@@ -48,24 +48,19 @@
 
 *以下截图均由原生 macOS App 基于脱敏演示数据直接渲染。*
 
-### 总览 — 全局空闲容量环、24 小时利用率趋势与分组卡片
+### 服务器 — 分组比较空闲卡数与 GPU、显存、CPU、内存负载
 <p align="center">
-  <img src="docs/assets/screenshot-overview.png" width="960" alt="ServerPilot 总览页：空闲 GPU 容量环、24 小时利用率趋势与分组卡片">
-</p>
-
-### 服务器 — 逐卡负载圆点与 GPU / 显存 / CPU / 内存实时指标条
-<p align="center">
-  <img src="docs/assets/screenshot-servers.png" width="960" alt="ServerPilot 服务器页：逐卡负载圆点与实时 GPU、显存、CPU、内存指标条">
+  <img src="docs/assets/screenshot-servers.png" width="960" alt="ServerPilot 服务器页：分组比较空闲卡数与 GPU、显存、CPU、内存负载">
 </p>
 
 ### 任务 — 按服务器分组的甘特图、实时进度上报与无人值守队列
 <p align="center">
-  <img src="docs/assets/screenshot-tasks.png" width="960" alt="ServerPilot 任务页：按服务器分组的甘特图、运行中作业进度、排队与今日已完成列表">
+  <img src="docs/assets/screenshot-tasks.png" width="960" alt="ServerPilot 任务页的服务器甘特图、运行进度、排队作业和近期结果">
 </p>
 
 ## ✨ 核心功能
 
-### 🛰️ 人类实时监控：多台服务器，一张图
+### 🛰️ 人类实时监控：多台服务器，一张表
 
 按设置的采集间隔更新服务器状态；GPU 空闲、占用、任务归属和采集异常，都在 App 里直接看。服务器可以放进一等分组：分组携带共享工作目录、环境说明和数据/权重说明；成员继承该工作目录，或按服务器覆盖。环境说明只供阅读，不会被执行或注入。可申请容量按 组 → 服务器 → SKU 展示，不是逐张空闲卡菜单。
 
@@ -78,7 +73,9 @@ MCP 正好四个工具：
 - 📋 `gpu_queue`：一次交给 ServerPilot 一批命令，轮到就启动，不用 Agent 盯着
 - 🧹 `gpu_release`：归还任务的全部或部分卡，或取消、停止排队的作业
 
-有排队作业的服务器各自运行一个小队列（ServerPilot 装在 `~/.serverpilot/queue/` 下，只在有活时运行，需要服务器有 `python3`），按顺序以 SSH 登录账号启动作业：设好 `CUDA_VISIBLE_DEVICES` 和 `SERVERPILOT_GPU_COUNT`，日志写到工作目录下的 `serverpilot-logs/`，进程退出后按退出码记成功或失败，再启动下一个。Mac 合盖或离开内网时照常运行，Mac 回来后按服务器记下的时间补上进度。作业可以写 `after` 等前面的任务成功再开始、写 `retries` 失败后重跑；互不依赖的单卡实验会同时铺到所有空卡上；写了 `max_gpus` 的作业在一台服务器上尽量多拿卡；一台服务器排空时会接走别台上还在等、它也能跑的作业。App 的任务页按服务器画出甘特图：运行中的作业带进度，排队的作业画在预计开始的位置。
+有排队作业的服务器各自运行一个小队列（ServerPilot 装在 `~/.serverpilot/queue/` 下，只在有活时运行，需要服务器有 `python3`），按顺序以 SSH 登录账号启动作业：设好 `CUDA_VISIBLE_DEVICES` 和 `SERVERPILOT_GPU_COUNT`，日志写到工作目录下的 `serverpilot-logs/`，进程退出后按退出码记成功或失败，再启动下一个。Mac 合盖或离开内网时照常运行，Mac 回来后按服务器记下的时间补上进度。作业可以写 `after` 等前面的任务成功再开始、写 `retries` 失败后重跑；互不依赖的单卡实验会同时铺到所有空卡上；写了 `max_gpus` 的作业在一台服务器上尽量多拿卡；一台服务器排空时会接走别台上还在等、它也能跑的作业。
+
+App 启动后直接显示服务器表。任务页按服务器显示运行进度和预计开始时间，每台服务器最多预览 5 个排队作业，下方保留完整队列。取消时会核对作业编号，避免停掉同名的新作业。近 24 小时结束的作业可按结果筛选、按作业名或项目搜索，点开一行查看命令、退出码和日志路径。
 
 申请成功后，Agent 会拿到 SSH 连接、远端工作目录、CUDA selector 和 `lease_id`，不用再猜服务器、目录或 GPU 编号。删除服务器只在 App 和 REST，不是 MCP 工具；该服务器还有进行中租约时会拒绝。
 

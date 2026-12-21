@@ -4,6 +4,14 @@
 
 This changelog records user-visible changes; implementation details belong in Git history.
 
+## 6.2.1 - 2026-12-21
+
+- The Tasks page opens and refreshes faster when many jobs have finished. Browse results from the last 24 hours, 15 at a time. Filter by outcome or search by job or project name. Expand a row to see the exit code, command and log path.
+- ServerPilot opens on Servers. The separate Overview page is gone. Search, filters and totals cover the same servers, with clearer labels for offline hosts and on-demand clusters. Settings load on demand and can be retried in place.
+- The sidebar and menu bar now agree on task counts. The timeline shows all running jobs and previews up to five scheduled starts per server. The full queue remains below. Overdue jobs no longer show an estimated 100%.
+- Cancelling a job requires confirmation and targets its ID, so a stale window cannot stop a newer job with the same name. The app checks returns before stopping processes. The queue withholds stop signals when it cannot verify process identity.
+- Single-host capacity now accounts for cards reserved for the queue. Pending cluster allocations are visible again. Large queues take less work to query and sync.
+
 ## 6.2.0 - 2026-12-20
 
 **Upgrade notes:** Restart each MCP client and run `serverpilot mcp policy --install` after upgrading; the daemon applies the database migration automatically on startup. Servers need `python3` (3.6 or later); jobs the previous version started and that are still running are handed to the server's queue automatically.

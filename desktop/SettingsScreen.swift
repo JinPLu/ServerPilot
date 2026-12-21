@@ -1,161 +1,168 @@
 import AppKit
-import Foundation
 import SwiftUI
-#if canImport(Charts)
-import Charts
-#endif
 
-struct DashboardView: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @ObservedObject var store: BrokerStore
-    let addServer: () -> Void
-    let manageGroups: () -> Void
-    let openEndpoint: (EndpointRecord) -> Void
-    @Binding var selectedSection: DashboardSection
-    let selectedGroupID: String?
-    @Binding var resourceFilter: EndpointFilter
-
-    var body: some View {
-        VStack(spacing: 0) {
-            FeedbackBanner(store: store)
-            if store.freshness == .stale {
-                NoticeBanner(message: "本机服务响应中断，显示上次数据。", color: DesignTokens.danger, icon: "wifi.exclamationmark")
-                    .padding(.horizontal, 24)
-                    .padding(.top, 12)
-            }
-
-            Group {
-                switch selectedSection {
-                case .overview:
-                    OverviewDashboard(store: store, openEndpoint: openEndpoint) { section, filter in
-                        resourceFilter = filter
-                        selectedSection = section
-                    }
-                case .resources:
-                    ResourcesDashboard(
-                        store: store,
-                        groupID: selectedGroupID,
-                        filter: $resourceFilter,
-                        manageGroups: manageGroups,
-                        openEndpoint: openEndpoint
-                    )
-                case .leases:
-                    ResourceUsageDashboard(store: store)
-                case .settings:
-                    SettingsDashboard(store: store)
-                }
-            }
-            .id(selectedSection)
-            .transition(.opacity.combined(with: .offset(y: reduceMotion ? 0 : 6)))
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: selectedSection)
-        }
-        .background(Color.clear)
-    }
-}
-
-
-private struct SettingsDashboard: View {
+struct SettingsDashboard: View {
     @ObservedObject var store: BrokerStore
 
     var body: some View {
         ScrollView {
-            // The sidebar item and the page title already say "设置"; a third
-            // section header repeats one piece of information three times,
-            // which DESIGN_SYSTEM 4 forbids.
             VStack(alignment: .leading, spacing: 16) {
-                HomeCard {
-                    VStack(alignment: .leading, spacing: 14) {
-                        CardSectionLabel(text: "本机服务")
-                        SettingsFact(label: "服务地址", value: store.serviceAddress, icon: "network")
-                        Divider().opacity(DesignTokens.Alpha.strong)
-                        SettingsFact(label: "版本", value: store.serviceInfo?.version ?? "未知", icon: "number")
-                    }
-                }
-
-                HomeCard {
-                    VStack(alignment: .leading, spacing: 14) {
-                        CardSectionLabel(text: "数据状态")
-                        SettingsFact(label: "连接", value: connectionValue, icon: "bolt.horizontal.circle")
-                        Divider().opacity(DesignTokens.Alpha.strong)
-                        SettingsFact(label: "快照", value: snapshotValue, icon: "clock")
-                        Divider().opacity(DesignTokens.Alpha.strong)
-                        SettingsFact(label: "清单", value: inventoryValue, icon: "server.rack")
-                        Divider().opacity(DesignTokens.Alpha.strong)
-                        SettingsFact(label: "资源变更", value: store.allowsMutations ? "可执行" : store.mutationUnavailableReason, icon: "hand.raised")
-                    }
-                }
-
                 if store.supportsCollectorSettings {
-                    HomeCard {
-                        VStack(alignment: .leading, spacing: 14) {
-                            CardSectionLabel(text: "数据采集")
-                            HStack(spacing: 12) {
-                                SettingsIcon(icon: "clock.arrow.circlepath")
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("采集间隔")
-                                        .font(Typography.identity)
-                                        .foregroundStyle(DesignTokens.ink)
-                                    Text("每台服务器的只读探针执行频率。")
-                                        .font(Typography.annotation)
-                                        .foregroundStyle(DesignTokens.mutedInk)
-                                }
-                                Spacer(minLength: 16)
-                                Picker(
-                                    "数据采集间隔",
-                                    selection: Binding(
-                                        get: { store.collectorSettings?.intervalSeconds ?? 10 },
-                                        set: { store.updateCollectorInterval($0) { _, _ in } }
-                                    )
-                                ) {
-                                    ForEach(store.collectorSettings?.allowedIntervals ?? [5, 10, 30], id: \.self) { seconds in
-                                        Text("\(seconds) 秒").tag(seconds)
-                                    }
-                                }
-                                .pickerStyle(.segmented)
-                                .labelsHidden()
-                                .frame(width: 210)
-                                .accessibilityLabel("数据采集间隔")
-                                .accessibilityValue("\(store.collectorSettings?.intervalSeconds ?? 10) 秒")
-                                .disabled(
-                                    store.collectorSettingsLoading
-                                        || store.collectorSettings == nil
-                                        || !store.canUpdateCollectorSettings
-                                )
-                            }
-                        }
-                    }
+                    section("数据采集") { intervalControl }
                 }
-
                 if store.supportsMcpEntry {
-                    MCPEntryPanel(entry: store.mcpEntry, loading: store.mcpEntryLoading)
+                    section("Agent MCP") { mcpEntry }
+                }
+                section("本机服务") {
+                    fact("连接", connectionValue)
+                    Divider()
+                    fact("服务地址", store.serviceAddress)
+                    Divider()
+                    fact("版本", store.serviceInfo?.version ?? "—")
+                }
+                section("数据状态") {
+                    fact("快照", snapshotValue)
+                    Divider()
+                    fact("清单", inventoryValue)
+                    Divider()
+                    fact("资源变更", mutationValue)
                 }
             }
             .padding(.horizontal, 24)
-            .padding(.top, 20)
-            .padding(.bottom, 24)
-            .frame(maxWidth: 680, alignment: .leading)
-            // Without this the ScrollView centres the capped column, which put
-            // the settings cards in the middle of a wide window while every
-            // other page starts at the left margin.
+            .padding(.vertical, 20)
+            .frame(maxWidth: 720, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(DesignTokens.page)
+        .task(id: store.serviceInfo) {
+            guard store.canRefresh else { return }
+            store.requestCollectorSettings()
+            store.requestMcpEntry()
+        }
+    }
+
+    private func section<Content: View>(_ title: String, @ViewBuilder content: @escaping () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(Typography.sectionTitle)
+                .foregroundStyle(DesignTokens.ink)
+                .accessibilityAddTraits(.isHeader)
+            HomeCard(padding: 14) {
+                VStack(alignment: .leading, spacing: 10, content: content)
+                    .font(Typography.body)
+                    .foregroundStyle(DesignTokens.ink)
+            }
+        }
+    }
+
+    private func fact(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 16) {
+            Text(label).fixedSize()
+            Spacer(minLength: 0)
+            Text(value)
+                .monospacedDigit()
+                .foregroundStyle(DesignTokens.mutedInk)
+                .multilineTextAlignment(.trailing)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private var intervalControl: some View {
+        HStack {
+            Text("服务器采集间隔")
+            Spacer()
+            if let settings = store.collectorSettings {
+                // Keep showing the confirmed value while the change is in flight.
+                Picker(
+                    "数据采集间隔",
+                    selection: Binding(
+                        get: { settings.intervalSeconds },
+                        set: { store.updateCollectorInterval($0) { _, _ in } }
+                    )
+                ) {
+                    ForEach(settings.allowedIntervals, id: \.self) { seconds in
+                        Text("\(seconds) 秒").tag(seconds)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 210)
+                .accessibilityLabel("数据采集间隔")
+                .accessibilityValue("\(settings.intervalSeconds) 秒")
+                .disabled(store.collectorSettingsLoading || !store.canUpdateCollectorSettings)
+                .help("在各台服务器上运行只读探针的间隔")
+            } else if store.collectorSettingsLoading {
+                Text("正在读取…").foregroundStyle(DesignTokens.mutedInk)
+            } else {
+                retry("无法读取采集间隔", action: store.requestCollectorSettings)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var mcpEntry: some View {
+        if let command = store.mcpEntry?.command, let config = store.mcpEntry?.configJSON {
+            HStack(spacing: 12) {
+                Text("入口路径").fixedSize()
+                Spacer(minLength: 0)
+                Text(command)
+                    .font(Typography.command)
+                    .foregroundStyle(DesignTokens.mutedInk)
+                    .textSelection(.enabled)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(command)
+                CopyTextButton(text: command, label: "复制入口路径")
+            }
+            Divider()
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                DisclosureGroup("mcpServers 配置") {
+                    Text(config)
+                        .font(Typography.command)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Spacer(minLength: 0)
+                CopyTextButton(text: config, label: "复制 mcpServers 配置")
+            }
+        } else if store.mcpEntryLoading {
+            Text("正在读取 MCP 入口…").foregroundStyle(DesignTokens.mutedInk)
+        } else if store.mcpEntry?.available == false {
+            retry("未找到 serverpilot-mcp，请在项目目录安装后重试。", action: store.requestMcpEntry)
+            Text("uv tool install --force .")
+                .font(Typography.command)
+                .textSelection(.enabled)
+        } else {
+            retry("无法读取 MCP 入口", action: store.requestMcpEntry)
+        }
+    }
+
+    private func retry(_ message: String, action: @escaping () -> Void) -> some View {
+        HStack(spacing: 12) {
+            Text(message).foregroundStyle(DesignTokens.danger)
+            Spacer(minLength: 0)
+            Button("重试", action: action)
+                .buttonStyle(SecondaryActionButtonStyle())
+                .disabled(!store.canRefresh)
+                .accessibilityHint(message)
+        }
     }
 
     private var connectionValue: String {
-        // The fixture provider reports connected, so the read-only case has to
-        // be tested first or it claims a live local service that is not there.
-        guard store.canRefresh else { return "只读测试夹具" }
-        guard store.isConnected else { return "未连接" }
-        let address = store.serviceAddress
-        return address.isEmpty || address == "—" ? "已连接" : "已连接 \(address)"
+        // A fixture is connected to an in-memory snapshot, never to a live service.
+        guard store.canRefresh else { return store.isConnected ? "只读测试数据" : "正在连接" }
+        if store.freshness == .waiting { return "正在连接" }
+        return store.isConnected ? "已连接" : "未连接"
     }
 
     private var snapshotValue: String {
         let state = switch store.freshness {
         case .fresh: "最新"
-        case .stale: "已过期"
+        case .stale: "上次数据"
         case .failed: "获取失败"
         case .waiting: "等待中"
         }
@@ -164,136 +171,12 @@ private struct SettingsDashboard: View {
     }
 
     private var inventoryValue: String {
-        let endpoints = store.snapshot.endpoints.count
-        let gpus = store.snapshot.gpus.count
-        let leases = store.snapshot.leases.count
-        return "\(endpoints) 台服务器 · \(gpus) 张 GPU · \(leases) 个租约"
+        guard let snapshot = store.lastGoodSnapshot else { return "—" }
+        return "\(snapshot.endpoints.count) 台服务器 · \(snapshot.gpus.count) 张 GPU · \(snapshot.leases.count) 个租约"
+    }
+
+    private var mutationValue: String {
+        guard store.canRefresh else { return store.isConnected ? "测试数据只读" : "正在连接" }
+        return store.allowsMutations ? "可执行" : store.mutationUnavailableReason
     }
 }
-
-/// Tinted square that carries a settings row's symbol.
-
-private struct SettingsIcon: View {
-    let icon: String
-
-    var body: some View {
-        Image(systemName: icon)
-            .font(Typography.identity.weight(.semibold))
-            .foregroundStyle(DesignTokens.interaction)
-            .frame(width: 30, height: 30)
-            .background(
-                DesignTokens.interaction.opacity(DesignTokens.Alpha.fill),
-                in: RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
-            )
-            .accessibilityHidden(true)
-    }
-}
-
-
-private struct SettingsFact: View {
-    let label: String
-    let value: String
-    let icon: String
-
-    var body: some View {
-        HStack(spacing: 12) {
-            SettingsIcon(icon: icon)
-            Text(label)
-                .font(Typography.identity)
-                .foregroundStyle(DesignTokens.ink)
-            Spacer(minLength: 16)
-            Text(value)
-                .font(Typography.identity.weight(.semibold))
-                .foregroundStyle(DesignTokens.ink)
-                .textSelection(.enabled)
-                .lineLimit(1)
-                .truncationMode(.middle)
-        }
-        .accessibilityElement(children: .combine)
-    }
-}
-
-
-private struct MCPEntryPanel: View {
-    let entry: MCPEntryRecord?
-    let loading: Bool
-    @State private var copiedToken: String?
-
-    var body: some View {
-        HomeCard {
-            VStack(alignment: .leading, spacing: 14) {
-                CardSectionLabel(text: "Agent MCP")
-                if let entry, entry.available, let command = entry.command, let configJSON = entry.configJSON {
-                    copyRow(label: "入口路径", value: command, token: "path")
-                    Divider().opacity(DesignTokens.Alpha.strong)
-                    copyBlock(label: "mcpServers 配置", value: configJSON, token: "config")
-                } else if loading && entry == nil {
-                    Text("正在读取 MCP 入口。")
-                        .font(Typography.identity)
-                        .foregroundStyle(DesignTokens.mutedInk)
-                } else {
-                    Text("未找到 MCP 入口。")
-                        .font(Typography.identity)
-                        .foregroundStyle(DesignTokens.ink)
-                    if let hint = entry?.hint, !hint.isEmpty {
-                        Text(hint)
-                            .font(Typography.command)
-                            .foregroundStyle(DesignTokens.mutedInk)
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-        }
-    }
-
-    private func copyRow(label: String, value: String, token: String) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 12) {
-                SettingsIcon(icon: "terminal")
-                Text(label)
-                    .font(Typography.identity)
-                    .foregroundStyle(DesignTokens.ink)
-                Spacer(minLength: 16)
-                copyButton(value: value, token: token, accessibilityLabel: "复制\(label)")
-            }
-            Text(value)
-                .font(Typography.command)
-                .foregroundStyle(DesignTokens.ink)
-                .textSelection(.enabled)
-                .lineLimit(2)
-                .truncationMode(.middle)
-        }
-    }
-
-    private func copyBlock(label: String, value: String, token: String) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 12) {
-                SettingsIcon(icon: "doc.on.clipboard")
-                Text(label)
-                    .font(Typography.identity)
-                    .foregroundStyle(DesignTokens.ink)
-                Spacer(minLength: 16)
-                copyButton(value: value, token: token, accessibilityLabel: "复制\(label)")
-            }
-            Text(value)
-                .font(Typography.command)
-                .foregroundStyle(DesignTokens.ink)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    private func copyButton(value: String, token: String, accessibilityLabel: String) -> some View {
-        Button(copiedToken == token ? "已复制" : "复制") {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(value, forType: .string)
-            copiedToken = token
-        }
-        .font(Typography.identity)
-        .foregroundStyle(DesignTokens.interaction)
-        .buttonStyle(.plain)
-        .accessibilityLabel(accessibilityLabel)
-    }
-}
-

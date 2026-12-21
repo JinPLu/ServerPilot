@@ -1,170 +1,244 @@
 import AppKit
 import SwiftUI
 
-/// Slurm node facts share the existing table's columns; no SSH endpoint is invented.
-struct SchedulerNodeTableRow: View {
-    let openEndpoint: (EndpointRecord) -> Void
+/// One pass through the selected group supplies the filters, sections,
+/// bulk selection and footer. A scheduler still counts as one server.
+struct ServerTable {
+    private(set) var counts: [EndpointFilter: Int] = [:]
+    private(set) var endpoints: [EndpointRecord] = []
+    private(set) var scopeCount = 0
+    private(set) var sections: [Section] = []
+
+    struct Section: Identifiable {
+        let group: ServerGroupRecord?
+        let showsHeader: Bool
+        var endpoints: [EndpointRecord] = []
+        var rows: [ServerRow] = []
+        var id: String { group?.id ?? "" }
+    }
+
+    init(snapshot: BrokerSnapshot, fresh: Bool, groupID: String?, grouped: Bool, selecting: Bool,
+         search: String, filter: EndpointFilter, sort: EndpointSort, direction: EndpointSortDirection) {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let groups = Dictionary(snapshot.serverGroups.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let showGroups = grouped && !groups.isEmpty
+        var buckets: [String: Section] = [:]
+        for endpoint in snapshot.operationalEndpoints {
+            let group = endpoint.serverGroupID.flatMap { groups[$0] }
+            if let groupID, (group?.id ?? "") != groupID { continue }
+            scopeCount += 1
+            let server = ServerRow(
+                endpoint: endpoint, group: group, gpus: snapshot.gpusByEndpoint[endpoint.id] ?? [],
+                leases: snapshot.leasesByEndpoint[endpoint.id] ?? [], externalJobs: endpoint.externalAllocations,
+                node: nil, reading: endpoint.resourceNodes.first { $0.id == "self" }, fresh: fresh
+            )
+            let matchesServer = query.isEmpty || [
+                endpoint.id, endpoint.connectionAddress, endpoint.displayName, endpoint.sshCommand,
+                endpoint.workspacePath, group?.displayName
+            ].contains { $0?.localizedStandardContains(query) == true }
+            var visible: [ServerRow] = []
+            var filters = Set<EndpointFilter>()
+            for candidate in server.expandedRows() where matchesServer || candidate.matches(query) {
+                let matches = candidate.filters
+                filters.formUnion(matches)
+                if matches.contains(filter) { visible.append(candidate) }
+            }
+            for item in filters { counts[item, default: 0] += 1 }
+            guard !visible.isEmpty else { continue }
+            endpoints.append(endpoint)
+            // Removal always targets the server behind the matching nodes.
+            let key = showGroups ? group?.id ?? "" : ""
+            buckets[key, default: Section(group: showGroups ? group : nil, showsHeader: showGroups)]
+                .endpoints.append(endpoint)
+            buckets[key]?.rows.append(contentsOf: selecting ? [server] : visible)
+        }
+
+        sections = buckets.values.sorted { left, right in
+            guard let lhs = left.group else { return false }
+            guard let rhs = right.group else { return true }
+            return lhs.displayName.localizedStandardCompare(rhs.displayName) == .orderedAscending
+        }
+        // Sort on the displayed values once per row, without constructing
+        // SwiftUI views in the comparison function.
+        for index in sections.indices {
+            let keyed = sections[index].rows.map { (row: $0, key: $0.sortValue(for: sort), address: $0.address) }
+            sections[index].rows = keyed.sorted {
+                ResourceTableOrder.precedes(
+                    $0.key, $1.key, leftAddress: $0.address, rightAddress: $1.address,
+                    ascending: direction == .ascending
+                )
+            }.map(\.row)
+        }
+    }
+}
+
+/// Direct servers and scheduler nodes use the same columns and the same
+/// readings for sorting and display. Only a direct server can offer a card
+/// from its local inventory.
+struct ServerRow: Identifiable {
     let endpoint: EndpointRecord
-    let node: SchedulerNodeRecord
-    let gpuName: String
-    let tier: EndpointTableLayout.Tier
-    @Environment(\.endpointColumnPlan) private var plan
-    let columns: Set<EndpointColumn>
-    let isSnapshotFresh: Bool
+    let group: ServerGroupRecord?
+    let gpus: [GPURecord]
     let leases: [LeaseRecord]
-    @ObservedObject var store: BrokerStore
-    @State private var showDetails = false
-    @State private var hovering = false
+    let externalJobs: [ExternalAllocationRecord]
+    let node: SchedulerNodeRecord?
+    let reading: ResourceNodeRecord?
+    let fresh: Bool
 
-    private var assignment: String? {
-        let tasks = leases.filter { $0.allocations.contains { $0.locations.contains { $0.node == node.name } } }
-            .map { "\($0.projectID) · \($0.taskReference ?? "未标注任务")" }
-        if !tasks.isEmpty { return tasks.joined(separator: "；") }
-        let external = endpoint.externalAllocations.filter { $0.locations.contains { $0.node == node.name } }
-        return external.isEmpty ? nil : "外部作业 " + external.map(\.reference).joined(separator: "、")
+    /// A lease may touch more than one node or list that node more than once.
+    /// Index locations once per scheduler before filtering or sorting any rows.
+    func expandedRows() -> [Self] {
+        guard !endpoint.nodes.isEmpty else { return [self] }
+        let readings = Dictionary(endpoint.resourceNodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let cards = Dictionary(grouping: gpus, by: \.nodeID)
+        var tasks: [String: [LeaseRecord]] = [:]
+        for lease in leases {
+            let local = lease.allocations.filter { $0.endpointID == endpoint.id }
+            for name in Set(local.flatMap(\.locations).map(\.node)) { tasks[name, default: []].append(lease) }
+        }
+        var jobs: [String: [ExternalAllocationRecord]] = [:]
+        for job in externalJobs {
+            for name in Set(job.locations.map(\.node)) { jobs[name, default: []].append(job) }
+        }
+        return endpoint.nodes.map { node in
+            Self(endpoint: endpoint, group: group, gpus: cards[node.name] ?? [], leases: tasks[node.name] ?? [],
+                 externalJobs: jobs[node.name] ?? [], node: node, reading: readings[node.name], fresh: fresh)
+        }
     }
 
-    private var usage: ResourceNodeRecord? {
-        isSnapshotFresh ? endpoint.resourceNodes.first(where: { $0.id == node.name }) : nil
+    var id: String { node.map { "node:\(endpoint.id):\($0.name)" } ?? "endpoint:\(endpoint.id)" }
+    var address: String { node.map { "\(endpoint.connectionAddress) / \($0.name)" } ?? endpoint.connectionAddress }
+    var online: Bool { fresh && endpoint.monitorStatus == "ONLINE" }
+    var delegated: Bool { node != nil || endpoint.schedulerCapacity != nil || group?.allocation == .delegated }
+    var nodeObserved: Bool { online && endpoint.schedulerCapacity != nil }
+    var current: ResourceNodeRecord? {
+        (node == nil ? online : nodeObserved) && reading?.fresh == true ? reading : nil
+    }
+    var lastUsage: ResourceNodeUsage? { current == nil ? reading?.lastUsage : nil }
+    var peakTemperature: Int? { current == nil ? nil : gpus.compactMap(\.temperature).max() }
+    var gpuReadingsAreQuiet: Bool {
+        node == nil && gpus.contains { $0.state == "KEEPALIVE" }
+            && gpus.allSatisfy { ["KEEPALIVE", "AVAILABLE"].contains($0.state) }
+    }
+    var highPressure: Bool {
+        [current?.cpuUtilizationFraction, current?.memoryFraction].contains { ($0 ?? 0) >= ResourceMetric.nearlyFull }
     }
 
-    /// A node reports one reading for all its cards, and only once its compute
-    /// node can be observed; until then an allocation is a scheduling fact.
-    private func nodeCardLoad(allocated: Bool) -> CardLoad {
-        guard isSnapshotFresh else { return .stale }
-        return CardLoad(
-            state: allocated ? "RUNNING_MANAGED" : "AVAILABLE",
-            utilization: usage?.gpuUtilizationFraction,
-            memory: usage?.gpuMemoryFraction
-        )
+    var free: Int? {
+        guard online else { return nil }
+        if let node { return nodeObserved && node.schedulable ? node.freeGPUs : nil }
+        guard !delegated, !gpus.isEmpty else { return nil }
+        return gpus.filter(\.isPubliclyAvailable).count
     }
 
-    /// What the row can still show once the node stops answering, greyed.
-    private var lastUsage: ResourceNodeUsage? {
-        guard usage?.fresh != true else { return nil }
-        return endpoint.resourceNodes.first(where: { $0.id == node.name })?.lastUsage
+    private var hasCapacity: Bool {
+        guard delegated else { return online && gpus.contains(where: \.isPubliclyAvailable) }
+        guard online, (endpoint.schedulerCapacity?.freeGPUCount ?? 0) > 0 else { return false }
+        return node == nil || (free ?? 0) > 0
     }
 
-    private var peakTemperature: Int? {
-        guard let usage, usage.fresh else { return nil }
-        return usage.gpuIDs.compactMap { store.snapshot.gpu(id: $0)?.temperature }.max()
+    var filters: Set<EndpointFilter> {
+        var result: Set<EndpointFilter> = [.all]
+        if endpointNeedsAttention(endpoint) { result.insert(.connectionFailed) }
+        if endpoint.keepalive.isActive || endpoint.keepalive.isTransitioning { result.insert(.keepalive) }
+        if hasCapacity { result.insert(.available) }
+        if (node?.allocatedGPUs ?? 0) > 0 || gpus.contains(where: { $0.isTaskOccupancy || $0.state == "CONFLICT" }) {
+            result.insert(.taskOccupied)
+        }
+        return result
     }
 
-    private var statusColor: Color {
-        if !isSnapshotFresh || !node.schedulable { return DesignTokens.warning }
-        return node.freeGPUs > 0 ? DesignTokens.success : DesignTokens.mutedInk
+    func matches(_ query: String) -> Bool {
+        let gpuName = node?.gpuName ?? endpoint.schedulerCapacity?.gpuName
+        if node?.name.localizedStandardContains(query) == true || gpuName?.localizedStandardContains(query) == true {
+            return true
+        }
+        return gpus.contains { $0.name.localizedStandardContains(query) || $0.taskReference?.localizedStandardContains(query) == true }
+            || leases.contains { lease in
+                [lease.projectID, lease.taskReference, lease.purpose, lease.holderLabel]
+                    .contains { $0?.localizedStandardContains(query) == true }
+            }
+            || externalJobs.contains { $0.reference.localizedStandardContains(query) }
     }
 
-    private var address: String { "\(endpoint.connectionAddress) / \(node.name)" }
-    private var modelLabel: String { "\(gpuName) × \(node.totalGPUs)" }
+    var model: String {
+        if let node { return "\((node.gpuName ?? endpoint.schedulerCapacity?.gpuName).map(shortGPUModel) ?? "GPU") × \(node.totalGPUs)" }
+        if delegated { return endpoint.schedulerCapacity.map { shortGPUModel($0.gpuName) } ?? "—" }
+        if !gpus.isEmpty { return "\(shortGPUModel(endpointGPUModelSummary(gpus))) × \(gpus.count)" }
+        return hostFacts.isEmpty ? "—" : hostFacts.joined(separator: " · ")
+    }
+
+    var hostFacts: [String] {
+        var parts: [String] = []
+        if let cores = endpoint.cpuCores {
+            parts.append(scopedFact(ResourceText.cores(cores), note: endpoint.cpuScopeNote))
+        }
+        if let total = endpoint.memoryTotalMiB, total > 0 {
+            parts.append(scopedFact("\(ResourceText.memory(total)) 内存", note: endpoint.memoryScopeNote))
+        }
+        return parts
+    }
+
+    var assignment: (title: String, detail: String?) {
+        if let main = leases.first(where: { $0.runtimeState == "RUNNING" && $0.queueServerID == nil })
+            ?? leases.first(where: { $0.queueServerID == nil }) {
+            let extras = leases.filter { $0.queueServerID == nil }.count - 1
+            let name = main.taskReference ?? main.purpose ?? "未命名任务"
+            return (extras > 0 ? "\(name) · 另 \(extras) 项" : name, "\(main.holderLabel) · \(main.projectID)")
+        }
+        if leases.contains(where: { $0.queueServerID != nil }) { return ("排队作业预留", nil) }
+        if delegated {
+            if !externalJobs.isEmpty { return ("外部作业", externalJobs.map(\.reference).joined(separator: "、")) }
+            return ("—", nil)
+        }
+        guard fresh else { return ("任务未确认", "显示上次数据") }
+        let keeper = endpoint.keepalive
+        if online && keeper.hasError { return ("占卡异常", keeper.message ?? "\(max(keeper.errorGPUCount, 1)) 张 GPU 占卡失败") }
+        if gpus.contains(where: { ["BUSY_UNMANAGED", "CONFLICT", "ORPHANED_BUSY"].contains($0.state) }) {
+            return ("外部进程", nil)
+        }
+        if keeper.isActive { return ("占卡中", "\(keeper.activeGPUCount) 张 GPU") }
+        if keeper.isTransitioning { return ("正在切换占卡", nil) }
+        if keeper.isInCooldown { return ("占卡冷却中", "约 \(keeper.cooldownMinutes) 分钟后自动占卡") }
+        return ("—", nil)
+    }
+
+    var assignmentHelp: String {
+        var lines = leases.map { lease in
+            if lease.queueServerID != nil { return "排队作业预留 · \(lease.gpuCount) GPU" }
+            return "\(lease.projectID) · \(lease.taskReference ?? lease.purpose ?? "未命名任务") · \(lease.gpuCount) GPU"
+        }
+        if !externalJobs.isEmpty { lines.append("外部作业 · " + externalJobs.map(\.reference).joined(separator: "、")) }
+        if online && endpoint.keepalive.hasError { lines.append("占卡异常 · \(endpoint.keepalive.message ?? "请查看服务器详情")") }
+        if lines.isEmpty {
+            let task = assignment
+            return [task.title, task.detail].compactMap { $0 }.joined(separator: " · ")
+        }
+        return lines.joined(separator: "\n")
+    }
 
     func sortValue(for field: EndpointSort) -> ResourceTableSortValue? {
         switch field {
         case .id: return .text(address)
-        case .gpuModel: return .text(modelLabel)
-        case .availableGPU:
-            return isSnapshotFresh && node.schedulable ? .number(Double(node.freeGPUs)) : nil
-        case .attention: return .number(!isSnapshotFresh ? 3 : node.schedulable ? 0 : 1)
-        case .assignment: return assignment.map(ResourceTableSortValue.text)
-        case .gpuUtilization: return usage?.gpuUtilizationFraction.map(ResourceTableSortValue.number)
-        case .gpuMemory: return usage?.gpuMemoryFraction.map(ResourceTableSortValue.number)
-        case .cpuLoad: return usage?.cpuUtilizationFraction.map(ResourceTableSortValue.number)
-        case .memory: return usage?.memoryFraction.map(ResourceTableSortValue.number)
+        case .assignment, .gpuModel:
+            let text = field == .assignment ? assignment.title : model
+            return text == "—" ? nil : .text(text)
+        case .availableGPU: return free.map { .number(Double($0)) }
+        case .gpuUtilization: return current?.gpuUtilizationFraction.map(ResourceTableSortValue.number)
+        case .gpuMemory: return current?.gpuMemoryFraction.map(ResourceTableSortValue.number)
+        case .cpuLoad: return current?.cpuUtilizationFraction.map(ResourceTableSortValue.number)
+        case .memory: return current?.memoryFraction.map(ResourceTableSortValue.number)
         case .temperature: return peakTemperature.map { .number(Double($0)) }
+        case .attention:
+            let rank = (endpointNeedsAttention(endpoint) ? 3 : 0)
+                + (gpus.contains(where: gpuNeedsAttention) || node?.schedulable == false ? 2 : 0)
+                + (highPressure ? 1 : 0)
+            return .number(Double(rank))
         }
-    }
-
-    private var stateWord: String {
-        isSnapshotFresh ? schedulerNodeStateLabel(node.state) : "观测已过期"
-    }
-
-    var body: some View {
-        Button { showDetails = true } label: {
-        HStack(spacing: tier.columnSpacing) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(address)
-                    .font(Typography.rowPrimary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .textSelection(.enabled)
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(statusColor)
-                        .frame(width: 7, height: 7)
-                        .accessibilityHidden(true)
-                    Text(stateWord)
-                        .font(Typography.annotation)
-                        .foregroundStyle(DesignTokens.mutedInk)
-                        .lineLimit(1)
-                }
-            }
-            .frame(minWidth: plan.address, maxWidth: plan.addressFills ? .infinity : plan.address, alignment: .leading)
-            if tier.showsAssignment, columns.contains(.assignment) {
-                Text(assignment ?? "—")
-                    .font(Typography.rowPrimary)
-                    .lineLimit(1)
-                    .foregroundStyle(assignment == nil ? DesignTokens.mutedInk : DesignTokens.ink)
-                    .frame(minWidth: plan.assignment, maxWidth: .infinity, alignment: .leading)
-            }
-            if tier.showsGPUModel, columns.contains(.cards) {
-                VStack(alignment: .center, spacing: 4) {
-                    HStack(spacing: 3) {
-                        ForEach(0..<node.totalGPUs, id: \.self) { index in
-                            CardPip(load: nodeCardLoad(allocated: index < node.allocatedGPUs), size: 11)
-                        }
-                    }
-                    .fixedSize()
-                    .accessibilityHidden(true)
-                    Text(modelLabel)
-                        .font(Typography.annotation)
-                        .foregroundStyle(DesignTokens.mutedInk)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-                .frame(width: tier.gpuModelWidth)
-            }
-            HStack(alignment: .firstTextBaseline, spacing: 1) {
-                Text(isSnapshotFresh && node.schedulable ? "\(node.freeGPUs)" : "—")
-                    .font(Typography.rowValue.weight(.semibold))
-                    .foregroundStyle(node.freeGPUs > 0 ? DesignTokens.ink : DesignTokens.mutedInk)
-                Text("/\(node.totalGPUs)")
-                    .font(Typography.annotation)
-                    .foregroundStyle(DesignTokens.mutedInk)
-            }
-            .frame(width: tier.availabilityWidth)
-            if columns.contains(.gpuUtilization) {
-                TablePressureCell(label: "GPU 利用率", metric: .gpuUtilization, fraction: usage?.gpuUtilizationFraction ?? lastUsage?.gpuUtilization, muted: usage?.gpuUtilizationFraction == nil, width: plan.pressure)
-            }
-            if columns.contains(.gpuMemory) {
-                TablePressureCell(label: "显存占用率", metric: .gpuMemory, fraction: usage?.gpuMemoryFraction ?? lastUsage?.gpuMemory, muted: usage?.gpuMemoryFraction == nil, width: plan.pressure)
-            }
-            if columns.contains(.cpu) {
-                TablePressureCell(label: "CPU 负载", metric: .cpu, fraction: usage?.cpuUtilizationFraction ?? lastUsage?.cpu, muted: usage?.cpuUtilizationFraction == nil, width: plan.pressure)
-            }
-            if columns.contains(.memory) {
-                TablePressureCell(label: "内存占用率", metric: .memory, fraction: usage?.memoryFraction ?? lastUsage?.memory, muted: usage?.memoryFraction == nil, width: plan.pressure)
-            }
-            if columns.contains(.temperature) {
-                TableTemperatureCell(celsius: peakTemperature, width: tier.temperatureWidth)
-            }
-        }
-        .foregroundStyle(DesignTokens.ink)
-        .padding(.horizontal, EndpointTableLayout.cardPadding)
-        .frame(height: EndpointTableLayout.rowHeight)
-        .background(DesignTokens.ink.opacity(hovering ? DesignTokens.Alpha.hairline : 0))
-        .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering = $0 }
-        .help("\(node.name) · \(stateWord) · 已分配 \(node.allocatedGPUs)/\(node.totalGPUs) GPU。指标来自与普通服务器相同的节点探针。未分配量不保证立即可申请，仍由 Slurm 校验 CPU、内存与调度条件。")
-        .sheet(isPresented: $showDetails) { NodeAllocationSheet(store: store, endpoint: endpoint, node: node) { openEndpoint(endpoint) } }
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("scheduler-node-\(node.name)")
     }
 }
 
-
-/// Keep group scrollbars visible; the table header reserves the same two native gutters.
+/// Reserve the same gutter beside the header and the scrolling rows.
 struct TableScrollStyle: NSViewRepresentable {
     var hideWhenUnused = false
 

@@ -76,7 +76,7 @@ struct NodeAllocationSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     private var leases: [LeaseRecord] {
-        store.snapshot.leases.filter { lease in
+        (store.snapshot.leasesByEndpoint[endpoint.id] ?? []).filter { lease in
             lease.allocations.contains { $0.endpointID == endpoint.id && $0.locations.contains { $0.node == node.name } }
         }
     }

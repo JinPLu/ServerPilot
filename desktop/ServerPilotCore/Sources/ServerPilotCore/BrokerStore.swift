@@ -181,7 +181,6 @@ public final class BrokerStore: ObservableObject {
     private var pendingRefresh = false
     private var pulseTask: Task<Void, Never>?
     private var lastPulse: PulseRecord?
-    private var lastTrendsFetch: Date?
     private var lastRefreshStartedAt: Date?
     private var consecutiveRefreshFailures = 0
     /// True while `errorMessage` describes a refresh, the one kind of error a
@@ -200,7 +199,6 @@ public final class BrokerStore: ObservableObject {
     private static let pulseIntervalHiddenSeconds: TimeInterval = 15
     private static let refreshSpacingHiddenSeconds: TimeInterval = 60
     /// The lines move a bucket at a time, every few minutes at the finest.
-    private static let trendsIntervalSeconds: TimeInterval = 60
     private static let endpointTelemetryHistoryCacheMaximumAge: TimeInterval = 30
     private static let endpointTelemetryHistoryCacheLimit = 12
 
@@ -308,9 +306,6 @@ public final class BrokerStore: ObservableObject {
             serviceInfo: serviceInfo,
             startPeriodicRefresh: true
         )
-        requestCollectorSettings()
-        requestMcpEntry()
-        requestObservationProfiles()
     }
 
     public func connectForTesting(
@@ -421,6 +416,7 @@ public final class BrokerStore: ObservableObject {
     }
 
     public func requestCollectorSettings() {
+        guard !collectorSettingsLoading else { return }
         guard supportsCollectorSettings else {
             collectorSettings = nil
             collectorSettingsLoading = false
@@ -447,7 +443,7 @@ public final class BrokerStore: ObservableObject {
                       let raw = self.apiPayload(from: data),
                       let settings = CollectorSettingsRecord(raw: raw)
                 else {
-                    self.errorMessage = "无法读取数据更新设置。"
+                    self.collectorSettings = nil
                     return
                 }
                 self.collectorSettings = settings
@@ -456,6 +452,7 @@ public final class BrokerStore: ObservableObject {
     }
 
     public func requestMcpEntry() {
+        guard !mcpEntryLoading else { return }
         guard supportsMcpEntry else {
             mcpEntry = nil
             mcpEntryLoading = false
@@ -480,7 +477,6 @@ public final class BrokerStore: ObservableObject {
                       let entry = MCPEntryRecord(raw: raw)
                 else {
                     self.mcpEntry = nil
-                    self.errorMessage = "无法读取 MCP 入口。"
                     return
                 }
                 self.mcpEntry = entry
@@ -1102,50 +1098,37 @@ public final class BrokerStore: ObservableObject {
     /// Take a job out of the queue, or have its running command stopped:
     /// TERM to its process group, KILL ten seconds later if it is still there.
     public func cancelJob(_ job: JobRecord, completion: @escaping @MainActor @Sendable (Bool, String?) -> Void) {
-        guard allowsMutations else {
-            let message = mutationUnavailableMessage
-            errorMessage = message
-            completion(false, message)
-            return
-        }
-        guard let url = baseURL?.appendingPathComponent("api/v2/jobs/cancel"),
-              let body = try? JSONSerialization.data(withJSONObject: ["project": job.projectID, "task": job.task])
-        else {
-            let message = "本机服务尚未连接。"
-            errorMessage = message
-            completion(false, message)
-            return
-        }
-        guard !cancellingJobIDs.contains(job.id) else {
+        guard cancellingJobIDs.insert(job.id).inserted else {
             completion(false, "这个作业正在取消，请稍候。")
             return
         }
-        cancellingJobIDs.insert(job.id)
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.httpBody = body
-        request.timeoutInterval = 30
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue(actorID, forHTTPHeaderField: "X-ServerPilot-Actor")
-        request.setValue("desktop-app", forHTTPHeaderField: "X-ServerPilot-Client")
-        mutationSession.dataTask(with: request) { [weak self] data, response, error in
-            Task { @MainActor in
-                guard let self else { return }
-                self.cancellingJobIDs.remove(job.id)
-                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-                guard error == nil, (200..<300).contains(status) else {
-                    let reason = error?.localizedDescription ?? self.apiErrorMessage(from: data) ?? "服务拒绝了此操作。"
-                    let message = "取消失败：\(reason)"
-                    self.errorMessage = message
-                    completion(false, message)
-                    return
-                }
-                self.notice = job.isQueued ? "已从队列中取消 \(job.task)。" : "正在停止 \(job.task)。"
-                self.errorMessage = nil
-                self.reload()
-                completion(true, nil)
+        performMutationWithPayload(
+            path: "api/v2/jobs/cancel",
+            payload: ["project": job.projectID, "task": job.task, "job_id": job.id],
+            desktopClient: true
+        ) { [weak self] payload, error in
+            guard let self else { return }
+            self.cancellingJobIDs.remove(job.id)
+            defer { self.reload() }
+            if let error {
+                completion(false, error)
+                return
             }
-        }.resume()
+            guard let result = payload?["job"] as? [String: Any], result.string("job_id") == job.id,
+                  let state = result.string("state"), ["cancelled", "stopping"].contains(state) else {
+                let message = "尚未确认取消结果，请查看最新作业状态。"
+                self.feedback = Feedback(.pending, message)
+                completion(false, message)
+                return
+            }
+            self.errorMessage = nil
+            if state == "cancelled" {
+                self.notice = "已从队列中取消 \(job.task)。"
+            } else {
+                self.feedback = Feedback(.pending, "已请求停止 \(job.task)，等待服务器确认。")
+            }
+            completion(true, nil)
+        }
     }
 
     /// What returning a task did to its processes, in one line: how many
@@ -1418,7 +1401,7 @@ public final class BrokerStore: ObservableObject {
                     if shouldPublishSnapshot {
                         self.snapshot = snapshot
                     }
-                    if lastGoodSnapshot?.isSemanticallyEquivalentForRefresh(to: snapshot) != true {
+                    if shouldPublishSnapshot || lastGoodSnapshot == nil {
                         self.lastGoodSnapshot = snapshot
                     }
                     // A successful state response means the local control
@@ -1495,39 +1478,30 @@ public final class BrokerStore: ObservableObject {
     public func checkPulse() async {
         guard let payload = await requestJSON(path: "api/v2/pulse"),
               let pulse = PulseRecord(payload) else { return }
-        await reloadUtilizationTrendsIfDue()
         let previous = lastPulse
         lastPulse = pulse
         guard pulse != previous, previous?.revision != pulse.revision else { return }
         _ = requestRefreshIfDue()
     }
 
-    private func reloadUtilizationTrendsIfDue() async {
-        guard windowVisible else { return }
-        let now = dateProvider()
-        if let last = lastTrendsFetch, now.timeIntervalSince(last) < Self.trendsIntervalSeconds { return }
-        lastTrendsFetch = now
-        guard let envelope = await requestJSON(path: "api/v2/utilization-trends"),
-              let payload = envelope["data"] as? [String: Any],
-              let trends = UtilizationTrends(payload: payload) else { return }
-        if utilizationTrends != trends {
-            utilizationTrends = trends
+    /// Owned by the task page. A slow history query cannot delay a pulse.
+    func followTaskTrends() async {
+        guard baseURL != nil else { return }
+        while !Task.isCancelled {
+            let envelope = await requestJSON(path: "api/v2/utilization-trends")
+            guard !Task.isCancelled else { return }
+            let data = envelope?["data"] as? [String: Any]
+            let trends = data.flatMap(UtilizationTrends.init(payload:)) ?? .empty
+            if utilizationTrends != trends { utilizationTrends = trends }
+            do { try await Task.sleep(for: .seconds(60)) } catch { return }
         }
     }
 
-    private func requestJSON(path: String, query: String? = nil, body: [String: Any]? = nil) async -> [String: Any]? {
-        guard let baseURL else { return nil }
-        var components = URLComponents(url: baseURL.appendingPathComponent(path), resolvingAgainstBaseURL: false)
-        components?.query = query
-        guard let url = components?.url else { return nil }
+    private func requestJSON(path: String) async -> [String: Any]? {
+        guard let url = baseURL?.appendingPathComponent(path) else { return nil }
         var request = URLRequest(url: url)
         request.timeoutInterval = refreshTimeoutSeconds
         request.setValue(actorID, forHTTPHeaderField: "X-ServerPilot-Actor")
-        if let body, let data = try? JSONSerialization.data(withJSONObject: body) {
-            request.httpMethod = "POST"
-            request.httpBody = data
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        }
         guard let (data, response) = try? await mutationSession.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
         return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -1610,6 +1584,7 @@ public final class BrokerStore: ObservableObject {
         ("/connection", true, 70),
         // One fresh collection of the host before the proof.
         ("/release-empty", true, 60),
+        ("api/v2/jobs/cancel", false, 30),
     ]
 
     static func mutationTimeout(forPath path: String) -> TimeInterval {
@@ -1781,6 +1756,10 @@ public final class BrokerStore: ObservableObject {
             return "这个分组下还有服务器，请先移出后再删除。"
         case "keepalive_endpoint_connection_in_use":
             return "这台服务器正在占卡，改连接设置或工作路径前要先停掉占卡。"
+        case "idempotency_conflict":
+            return "该请求标识已用于另一次操作，请核对最新状态后重试。"
+        case "job_changed":
+            return "所选作业已结束或已被替换，未取消同名作业。"
         case "idempotency_key_required":
             return "本次操作缺少防重复标识，请重试。"
         case "validation_error":

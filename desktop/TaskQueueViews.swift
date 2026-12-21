@@ -22,32 +22,26 @@ struct LaneTimeline: View {
     private var start: Date { now.addingTimeInterval(-Self.past) }
     private var span: TimeInterval { Self.past + Self.future }
 
-    private var lanes: [TaskLane] {
-        TaskLane.lanes(
-            gpus: store.snapshot.gpus, leases: store.snapshot.leases, jobs: store.snapshot.jobs,
-            now: now, horizon: Self.future
-        )
-    }
-
-    private var unscheduledQueuedCount: Int {
-        store.snapshot.jobs.filter { $0.isQueued && $0.expectedStart == nil }.count
-    }
-
-    private var subtitle: String {
-        let base = "按服务器排开，过去 1 小时到未来 7 小时"
-        guard unscheduledQueuedCount > 0 else { return base }
-        return "\(base) · 另有 \(unscheduledQueuedCount) 个排队作业未声明前置时长，见下方列表"
+    private func subtitle(omitted: Int) -> String {
+        let base = "过去 1 小时至未来 7 小时"
+        return omitted > 0 ? "\(base) · 另有 \(omitted) 个排队作业见下方列表" : base
     }
 
     var body: some View {
+        let jobs = store.snapshot.jobsByState
+        let lanes = TaskLane.lanes(
+            gpus: store.snapshot.gpus, leases: store.snapshot.leases, jobs: jobs.running + jobs.queued,
+            now: now, horizon: Self.future
+        )
         if !lanes.isEmpty {
+            let shown = lanes.reduce(0) { count, lane in count + lane.blocks.lazy.filter { $0.kind == .queued }.count }
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text("线路")
+                    Text("时间线")
                         .font(Typography.sectionTitle)
                         .foregroundStyle(DesignTokens.ink)
                         .accessibilityAddTraits(.isHeader)
-                    Text(subtitle)
+                    Text(subtitle(omitted: jobs.queued.count - shown))
                         .font(Typography.annotation)
                         .foregroundStyle(DesignTokens.mutedInk)
                         .lineLimit(1)
@@ -159,11 +153,11 @@ struct LaneTimeline: View {
         let cards = store.snapshot.gpus.filter { $0.endpointID == lane.id }
         let model = cards.first.map { shortModel($0.name, vramMiB: $0.totalVRAMMiB) } ?? "GPU"
         let address = store.snapshot.endpoint(id: lane.id)?.connectionAddress ?? lane.id
-        let busy = Set(lane.blocks.filter { $0.kind != .queued && $0.start <= now }.flatMap(\.rows)).count
-        let waiting = lane.blocks.filter { $0.kind == .queued }.count
+        let busy = Set(lane.blocks.flatMap(\.gpuIDs)).count
+        let waiting = lane.queuedCount
         let rows = lane.blocks.sorted { order($0) < order($1) }
         let bounds = lane.blocks.map(\.start).min().map { first in
-            (first, lane.blocks.map { $0.end ?? now }.max() ?? first)
+            (first, lane.blocks.map { $0.end ?? max($0.start, now) }.max() ?? first)
         }
         return HStack(alignment: .top, spacing: 0) {
             VStack(alignment: .leading, spacing: 0) {
@@ -177,7 +171,7 @@ struct LaneTimeline: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                             .help(address)
-                        Text(waiting > 0 ? "\(model) × \(lane.cardCount) · 在用 \(busy) · 排队 \(waiting)" : "\(model) × \(lane.cardCount) · 在用 \(busy)")
+                        Text(waiting > 0 ? "在用 \(busy)/\(lane.cardCount) · 排队 \(waiting) · \(model)" : "在用 \(busy)/\(lane.cardCount) · \(model)")
                             .font(Typography.annotation)
                             .monospacedDigit()
                             .foregroundStyle(DesignTokens.mutedInk)
@@ -186,7 +180,7 @@ struct LaneTimeline: View {
                 }
                 .frame(height: Self.groupHeight)
                 ForEach(rows) { block in
-                    rowLabel(block, color: color)
+                    rowLabel(block)
                         .frame(height: Self.rowHeight)
                 }
             }
@@ -222,14 +216,13 @@ struct LaneTimeline: View {
     }
 
     private func job(_ block: TaskLane.Block) -> JobRecord? {
-        block.jobID.flatMap { id in store.snapshot.jobs.first { $0.id == id } }
+        block.jobID.flatMap { store.snapshot.jobsByState.activeByID[$0] }
     }
 
-    private func rowLabel(_ block: TaskLane.Block, color: Color) -> some View {
+    private func rowLabel(_ block: TaskLane.Block) -> some View {
         let record = job(block)
-        let queued = record.flatMap { job in
-            job.waitingFor.isEmpty ? job.position.map { "排队 #\($0)" } : "等 \(job.waitingFor.joined(separator: "、"))"
-        }
+        let position = record?.position.map { "#\($0)" }
+        let count = block.kind == .queued ? record?.gpuCountLabel : "\(block.gpuIDs.count) 张卡"
         return HStack(spacing: 6) {
             // A name is a name whatever the task's state: the dashed bar and
             // the note beside it say it is waiting.
@@ -238,7 +231,7 @@ struct LaneTimeline: View {
                 .foregroundStyle(DesignTokens.ink)
                 .lineLimit(1)
                 .truncationMode(.middle)
-            Text([queued, "\(block.rows.count) 卡"].compactMap { $0 }.joined(separator: " · "))
+            Text([position, count].compactMap { $0 }.joined(separator: " · "))
                 .font(Typography.annotation)
                 .monospacedDigit()
                 .foregroundStyle(DesignTokens.mutedInk)
@@ -305,34 +298,34 @@ struct LaneTimeline: View {
     private func caption(_ block: TaskLane.Block, progress: Double?) -> String? {
         switch block.kind {
         case .running:
-            if let job = job(block), job.isOverdue(at: now) { return "超时" }
-            if let progress { return "\(Int((progress * 100).rounded()))%" }
-            if block.end == nil { return "未声明时长" }
+            if let job = job(block), job.isOverdue(at: now) { return "超出预计时长" }
+            if let progress { return progressText(progress, estimated: job(block)?.reportedProgress == nil) }
+            if block.end == nil { return "结束时间待定" }
             return nil
         case .queued:
-            return job(block)?.expectedStart.map { "\(clock($0)) 开始" }
+            return "预计 \(clock(block.start)) 开始"
         case .task:
-            return block.end == nil ? "未声明时长" : nil
+            return block.end == nil ? "结束时间待定" : nil
         }
     }
 
     private func tooltip(_ block: TaskLane.Block) -> String {
         guard let job = job(block) else {
-            return block.end.map { "\(block.title) · 预计 \(clock($0)) 结束" } ?? "\(block.title) · 未声明时长"
+            return block.end.map { "\(block.title) · 预计 \(clock($0)) 结束" } ?? "\(block.title) · 结束时间待定"
         }
         var lines = [job.task, job.stateLabel, job.gpuCountLabel]
         if let label = job.progressLabel {
             lines.append("进度 \(label)")
         } else if let pct = job.progress(at: now) {
-            lines.append("进度 \(Int((pct * 100).rounded()))%")
+            lines.append("进度 \(progressText(pct, estimated: job.reportedProgress == nil))")
         }
         if job.isQueued, let start = job.expectedStart {
             lines.append("预计 \(clock(start)) 开始")
         }
-        if let end = job.expectedEnd {
+        if let end = block.end {
             lines.append("预计 \(clock(end)) 结束")
         } else if job.isRunning {
-            lines.append("未声明时长")
+            lines.append(job.isOverdue(at: now) ? "超出预计时长" : "结束时间待定")
         }
         return lines.joined(separator: " · ")
     }
@@ -475,12 +468,12 @@ struct JobListSection: View {
                         .foregroundStyle(DesignTokens.mutedInk)
                 }
                 HomeCard(padding: 0) {
-                    VStack(spacing: 0) {
-                        ForEach(Array(jobs.enumerated()), id: \.element.id) { index, job in
-                            if index > 0 {
-                                Divider().opacity(0.6)
-                            }
+                    LazyVStack(spacing: 0) {
+                        ForEach(jobs) { job in
                             JobRow(store: store, job: job, now: now)
+                                .overlay(alignment: .top) {
+                                    if job.id != jobs.first?.id { Divider().opacity(0.6) }
+                                }
                         }
                     }
                 }
@@ -494,34 +487,14 @@ private struct JobRow: View {
     let job: JobRecord
     let now: Date
 
-    private var server: String {
-        if let id = job.serverID {
-            return store.snapshot.endpoint(id: id)?.connectionAddress ?? id
-        }
-        if let groupID = job.serverGroupID {
-            let groupName = store.snapshot.serverGroup(id: groupID)?.displayName ?? groupID
-            return "\(groupName) · 待分配"
-        }
-        return "待分配"
-    }
-
-    /// Status is a coloured dot beside neutral words: blue runs, red failed.
-    private var dotColor: Color {
-        switch job.state {
-        case "running", "starting", "stopping": return DesignTokens.loadBlue
-        case "failed", "lost": return DesignTokens.danger
-        case "queued": return DesignTokens.mutedInk.opacity(0.5)
-        default: return DesignTokens.mutedInk
-        }
-    }
-
-    /// The one line that says what happens next, or how it ended.
+    /// The next scheduled event, or elapsed time for a running job.
     private var timing: String {
         if job.isQueued {
             if !job.waitingFor.isEmpty { return "等待 \(job.waitingFor.joined(separator: "、")) 完成" + attemptNote }
-            guard let start = job.expectedStart else { return "开始时间未知：前面的任务没有声明时长" }
-            return (start <= now ? "即将开始" : "预计 \(clock(start)) 开始") + attemptNote
+            guard let start = job.expectedStart, start > now else { return "开始时间待定" + attemptNote }
+            return "预计 \(clock(start)) 开始" + attemptNote
         }
+        if job.state == "stopping" { return "等待服务器确认" }
         if job.isRunning, let startedAt = job.startedAt {
             let ran = elapsedLabel(Int(now.timeIntervalSince(startedAt)))
             let prefix = job.progressLabel.map { "\($0) · " } ?? ""
@@ -529,16 +502,7 @@ private struct JobRow: View {
             if job.isOverdue(at: now) { return "\(prefix)已运行 \(ran) · 超出声明的 \(durationLabel(declared))" + attemptNote }
             return "\(prefix)已运行 \(ran) / \(durationLabel(declared))" + attemptNote
         }
-        var endedParts: [String] = []
-        if let startedAt = job.startedAt, let endedAt = job.endedAt {
-            endedParts.append("耗时 \(elapsedLabel(max(Int(endedAt.timeIntervalSince(startedAt)), 0)))")
-        }
-        if let code = job.exitCode {
-            endedParts.append(code == 0 ? "退出码 0" : "退出码 \(code)")
-        } else if let reason = job.endReason, !reason.isEmpty {
-            endedParts.append(reason)
-        }
-        return endedParts.joined(separator: " · ")
+        return "等待启动" + attemptNote
     }
 
     /// A rerun says which run it is; a first run says nothing.
@@ -547,6 +511,9 @@ private struct JobRow: View {
     }
 
     var body: some View {
+        let cancelling = store.cancellingJobIDs.contains(job.id) || job.state == "stopping"
+        let action = job.isQueued || (job.state == "stopping" && job.startedAt == nil) ? "取消" : "停止"
+        let detail = timing
         HStack(alignment: .center, spacing: 16) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(job.task)
@@ -554,41 +521,35 @@ private struct JobRow: View {
                     .foregroundStyle(DesignTokens.ink)
                     .lineLimit(1)
                     .help(job.command)
-                Text("\(job.projectID) · \(server) · \(job.gpuCountLabel)")
+                Text("\(job.projectID) · \(job.serverLabel(in: store.snapshot)) · \(job.gpuCountLabel)")
                     .font(Typography.annotation)
                     .foregroundStyle(DesignTokens.mutedInk)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
-            .frame(minWidth: 180, maxWidth: .infinity, alignment: .leading)
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(dotColor)
-                    .frame(width: 7, height: 7)
-                    .accessibilityHidden(true)
-                Text(job.stateLabel)
-                    .font(Typography.annotation)
-                    .foregroundStyle(job.state == "failed" || job.state == "lost" ? DesignTokens.danger : DesignTokens.mutedInk)
-            }
-            .frame(width: 86, alignment: .leading)
-            ProgressBattery(fraction: job.progress(at: now), finished: job.hasEnded, failed: ["failed", "lost"].contains(job.state))
+            .frame(minWidth: 140, maxWidth: .infinity, alignment: .leading)
+            JobStatusLabel(job: job)
+                .frame(width: 86, alignment: .leading)
+            if job.isRunning {
+                ZStack {
+                    if let progress = job.progress(at: now) {
+                        ProgressBattery(fraction: progress, estimated: job.reportedProgress == nil)
+                    }
+                }
                 .frame(width: 160)
-            Text(timing)
+            }
+            Text(detail)
                 .font(Typography.annotation)
                 .monospacedDigit()
                 .foregroundStyle(DesignTokens.mutedInk)
                 .lineLimit(1)
                 .frame(width: 230, alignment: .leading)
-                .help(job.endReason ?? job.logPath.map { "日志：\($0)" } ?? timing)
-            if !job.hasEnded {
-                Button(store.cancellingJobIDs.contains(job.id) || job.state == "stopping" ? "停止中" : job.isQueued ? "取消" : "停止", action: cancel)
-                    .buttonStyle(SecondaryActionButtonStyle())
-                    .disabled(!store.allowsMutations || store.cancellingJobIDs.contains(job.id) || job.state == "stopping")
-                    .help(store.allowsMutations ? (job.isQueued ? "从队列中取消" : "结束这个作业的进程并归还它的卡") : store.mutationUnavailableReason)
-                    .frame(width: 64)
-            } else {
-                Color.clear.frame(width: 64, height: 1)
-            }
+                .help([detail, job.endReason, job.logPath.map { "日志  \($0)" }].compactMap { $0 }.joined(separator: "\n"))
+            Button(cancelling ? "\(action)中" : action, action: cancel)
+                .buttonStyle(SecondaryActionButtonStyle())
+                .disabled(!store.allowsMutations || cancelling)
+                .help(store.allowsMutations ? (job.isQueued ? "取消作业。如果已经启动，将停止其进程。" : "停止作业并归还它的卡") : store.mutationUnavailableReason)
+                .frame(width: 64)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
@@ -596,52 +557,86 @@ private struct JobRow: View {
     }
 
     private func cancel() {
-        if job.isRunning {
-            let alert = NSAlert()
-            alert.messageText = "停止 \(job.task)？"
-            alert.informativeText = "ServerPilot 会向它的进程组发送 SIGTERM，10 秒后仍在运行的发送 SIGKILL，然后归还它的卡。"
-            alert.addButton(withTitle: "停止")
-            alert.addButton(withTitle: "取消")
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
-        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = job.isQueued ? "取消作业「\(job.task)」？" : "停止作业「\(job.task)」？"
+        let scope = "\(job.projectID) · \(job.serverLabel(in: store.snapshot))"
+        let warning = job.isQueued ? "服务器可能已启动这个作业。如果已启动，取消会停止它的进程。" : "停止后将归还这个作业的卡。"
+        alert.informativeText = "\(scope)\n\n\(warning)\n服务器会向作业进程组发送 SIGTERM，10 秒后强制结束仍在运行的进程。"
+        alert.addButton(withTitle: "返回").keyEquivalent = "\r"
+        alert.addButton(withTitle: job.isQueued ? "取消作业" : "停止作业").hasDestructiveAction = true
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
         store.cancelJob(job) { _, _ in }
     }
 }
 
+private func progressText(_ fraction: Double, estimated: Bool) -> String {
+    (estimated ? "约 " : "") + "\(Int((fraction * 100).rounded()))%"
+}
+
 /// A job's progress as a short bar, with the share written beside it.
-struct ProgressBattery: View {
-    let fraction: Double?
-    let finished: Bool
-    let failed: Bool
+private struct ProgressBattery: View {
+    let fraction: Double
+    let estimated: Bool
 
     var body: some View {
+        let label = progressText(fraction, estimated: estimated)
         HStack(spacing: 8) {
             GeometryReader { geometry in
                 ZStack(alignment: .leading) {
                     Capsule().fill(DesignTokens.mutedInk.opacity(0.12))
-                    if let fraction {
-                        Capsule()
-                            .fill(failed ? DesignTokens.danger : finished ? DesignTokens.mutedInk.opacity(0.45) : DesignTokens.interaction)
-                            .frame(width: max(geometry.size.width * fraction, fraction > 0 ? 4 : 0))
-                    }
+                    Capsule()
+                        .fill(DesignTokens.interaction)
+                        .frame(width: max(geometry.size.width * fraction, fraction > 0 ? 4 : 0))
                 }
             }
             .frame(height: 8)
-            Text(fraction.map { "\(Int(($0 * 100).rounded()))%" } ?? "—")
+            Text(label)
                 .font(Typography.annotation)
                 .monospacedDigit()
                 .foregroundStyle(DesignTokens.mutedInk)
-                .frame(width: 36, alignment: .trailing)
+                .frame(width: 54, alignment: .trailing)
         }
+        .help(estimated ? "按已运行时间和预计时长估算" : "作业上报的进度")
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("进度")
-        .accessibilityValue(fraction.map { "\(Int(($0 * 100).rounded()))%" } ?? "未知")
+        .accessibilityLabel(estimated ? "预计进度" : "进度")
+        .accessibilityValue(label)
+    }
+}
+
+extension JobRecord {
+    func serverLabel(in snapshot: BrokerSnapshot) -> String {
+        if let serverID {
+            return snapshot.endpoint(id: serverID)?.connectionAddress ?? serverID
+        }
+        let assignment = hasEnded ? "未分配" : "待分配"
+        guard let serverGroupID else { return assignment }
+        let name = snapshot.serverGroup(id: serverGroupID)?.displayName ?? serverGroupID
+        return "\(name) · \(assignment)"
+    }
+}
+
+struct JobStatusLabel: View {
+    let job: JobRecord
+
+    var body: some View {
+        let failed = JobHistory.Filter(state: job.state) == .failed
+        let tint = failed ? DesignTokens.danger : DesignTokens.mutedInk
+        HStack(spacing: 6) {
+            Circle()
+                .fill(job.isRunning ? DesignTokens.loadBlue : tint.opacity(job.isQueued ? 0.5 : 1))
+                .frame(width: 7, height: 7)
+                .accessibilityHidden(true)
+            Text(job.stateLabel)
+                .font(Typography.annotation)
+                .foregroundStyle(tint)
+        }
     }
 }
 
 func clock(_ date: Date, hourOnly: Bool = false) -> String {
-    let formatter = DateFormatter()
-    formatter.locale = Locale(identifier: "zh_CN")
-    formatter.dateFormat = hourOnly ? "HH:00" : Calendar.current.isDateInToday(date) ? "HH:mm" : "M 月 d 日 HH:mm"
-    return formatter.string(from: date)
+    let time = Date.FormatStyle().locale(Locale(identifier: "zh_CN"))
+        .hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)
+    if hourOnly || Calendar.current.isDateInToday(date) { return date.formatted(time) }
+    return date.formatted(time.month(.defaultDigits).day(.defaultDigits))
 }

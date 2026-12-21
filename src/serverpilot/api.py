@@ -14,6 +14,7 @@ from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Annotated, Any
+from weakref import WeakValueDictionary
 
 from fastapi import Depends, FastAPI, Header, Request
 from fastapi.encoders import jsonable_encoder
@@ -1669,7 +1670,7 @@ def create_app(
 
     @app.post("/api/v2/jobs/cancel")
     def cancel_job(body: JobCancelBody, actor: ApiActor) -> dict[str, Any]:
-        return {"job": service.cancel_job(actor, project_id=body.project, task=body.task)}
+        return {"job": service.cancel_job(actor, project_id=body.project, task=body.task, job_id=body.job_id)}
 
     @app.post("/api/v2/leases/heartbeat")
     def heartbeat(body: HeartbeatBody, actor: ApiActor) -> dict[str, Any]:
@@ -1696,6 +1697,10 @@ def create_app(
             actor, lease_id, reason=RELEASE_REASONS[body.outcome], idempotency_key=None
         )
 
+    # Stop plans can run for seconds before the release is recorded. Serialize
+    # retries of the same key or lease without delaying unrelated returns.
+    operator_returns: WeakValueDictionary[tuple[str, ...], asyncio.Lock] = WeakValueDictionary()
+
     @app.post("/api/v2/operator/leases/{lease_id}/release")
     async def operator_release_lease(
         request: Request,
@@ -1721,7 +1726,16 @@ def create_app(
         local = await service.in_domain(service.local_actor, label)
         actor = ActorContext(id=local.id, role="operator", project_ids=local.project_ids)
         key = _idempotency_key(idempotency_key)
-        targets = await service.in_domain(service.lease_process_targets, lease_id)
+        async with (
+            operator_returns.setdefault((actor.id, key), asyncio.Lock()),
+            operator_returns.setdefault((lease_id,), asyncio.Lock()),
+        ):
+            return await return_task(actor, lease_id, reason=body.get("reason", ""), key=key)
+
+    async def return_task(actor: ActorContext, lease_id: str, *, reason: str, key: str) -> dict[str, Any]:
+        targets = await service.in_domain(
+            service.lease_process_targets, actor, lease_id, reason=reason, idempotency_key=key,
+        )
         run = sealed_runner(shared_collector.control_dir)
         stopped: list[dict[str, Any]] = []
         endpoints = []
@@ -1756,14 +1770,15 @@ def create_app(
             service.release_lease,
             actor,
             lease_id,
-            reason=body.get("reason", ""),
+            reason=reason,
             idempotency_key=key,
             operator_override=True,
+            stopped_processes=stopped,
         )
         if endpoints:
             # So the App sees the cards free now, not at the next cycle.
             await shared_collector.collect_selected(service, endpoints)
-        return {**released, "stopped_processes": stopped}
+        return released
 
     @app.post("/api/v2/endpoints/{endpoint_id}/leases/{lease_id}/release-empty")
     async def release_empty_conflicted_lease(

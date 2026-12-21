@@ -26,12 +26,14 @@ import hashlib
 import json
 import re
 import shlex
+import zlib
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
 from serverpilot.adapters import RawSSHResult, run_sealed_ssh
 from serverpilot.config import SSH_BUDGETS, EndpointConfig
+from serverpilot.timeutil import json_dump
 
 Runner = Callable[[EndpointConfig, str], Awaitable[RawSSHResult]]
 
@@ -78,8 +80,10 @@ def install_command(server_id: str) -> str:
 
 
 def sync_command(server_id: str, payload: dict[str, Any]) -> str:
-    encoded = base64.b64encode(json.dumps(payload, sort_keys=True).encode()).decode()
-    return "\n".join((
+    # Every pass carries the full order as well as the bounded batch of specs.
+    # Compress both together, including the repeated job IDs, before base64.
+    encoded = base64.b64encode(zlib.compress(json_dump(payload).encode())).decode()
+    command = "\n".join((
         f"d={queue_directory(server_id)}",
         'mkdir -p "$d"',
         _PYTHON,
@@ -88,6 +92,9 @@ def sync_command(server_id: str, payload: dict[str, Any]) -> str:
         """printf '{"error": "needs_install"}'; exit 0; fi""",
         f'exec "$PY" "$d/runner.py" sync "$d" {shlex.quote(encoded)}',
     ))
+    if len(command.encode()) >= 128 * 1024:
+        raise JobRunnerError("the encoded queue update exceeds the remote command limit")
+    return command
 
 
 def parse_reply(stdout: str) -> dict[str, Any]:

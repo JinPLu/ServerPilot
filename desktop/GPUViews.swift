@@ -316,3 +316,85 @@ struct GPUDetailSheet: View {
         }
     }
 }
+
+/// One GPU as one square, the same on every page.  A free card is an outline so
+/// a fleet at rest stays quiet; a filled square means something is on the card.
+struct CardPip: View {
+    let load: CardLoad
+    var size: CGFloat
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: DesignTokens.Radius.pip, style: .continuous)
+        Group {
+            switch load {
+            case .free:
+                shape.strokeBorder(DesignTokens.freeCardStroke, lineWidth: 1.5)
+            case .nearFull:
+                // Yellow is too light to hold its own edge on white.
+                shape.fill(pressureColor(.warning))
+                    .overlay(shape.strokeBorder(DesignTokens.nearFullCardEdge, lineWidth: 1))
+            case .low:
+                shape.fill(pressureColor(.normal))
+            case .full:
+                shape.fill(pressureColor(.critical))
+            case .unmeasured:
+                shape.fill(DesignTokens.unmeasuredCard)
+            case .fault:
+                shape.fill(DesignTokens.danger)
+            case .stale:
+                shape.fill(DesignTokens.staleCard)
+            }
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+/// Every card of a server, in index order.
+struct CardSquares: View {
+    let gpus: [GPURecord]
+    var size: CGFloat
+
+    var body: some View {
+        HStack(spacing: 3) {
+            ForEach(gpus) { gpu in
+                CardPip(load: gpu.load, size: size)
+                    .help("GPU \(gpu.index) · \(gpuPresentationLabel(gpu)) · \(cardLoadDetail(gpu))")
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(cardSquaresSummary(gpus))
+    }
+}
+
+/// The readings behind a square's colour, where there are any.
+private func cardLoadDetail(_ gpu: GPURecord) -> String {
+    guard gpu.load.pressure != nil, let average = gpu.shortTelemetryAverage else { return gpu.load.label }
+    let utilization = average.utilizationFraction.map(percentageLabel) ?? "—"
+    let memory = average.memoryFraction.map(percentageLabel) ?? "—"
+    return "\(gpu.load.label)（最近 \(average.windowSeconds) 秒平均：利用率 \(utilization)，显存 \(memory)）"
+}
+
+/// "6 张利用率低，2 张空闲" rather than one element per square.
+func cardSquaresSummary(_ gpus: [GPURecord]) -> String {
+    CardLoad.allCases.compactMap { load in
+        let count = gpus.filter { $0.load == load }.count
+        return count > 0 ? "\(count) 张\(load.label)" : nil
+    }
+    .joined(separator: "，")
+}
+
+/// The same vocabulary as the individual card tooltips.
+struct CardLegend: View {
+    var body: some View {
+        HStack(spacing: 10) {
+            ForEach(CardLoad.allCases, id: \.self) { load in
+                HStack(spacing: 4) {
+                    CardPip(load: load, size: 9)
+                    Text(load.label).lineLimit(1)
+                }
+                .fixedSize()
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+}

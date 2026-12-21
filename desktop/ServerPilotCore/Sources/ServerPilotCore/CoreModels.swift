@@ -756,6 +756,8 @@ public struct EndpointRecord: Identifiable, Equatable, Sendable {
     public let memoryUsedMiB: Int?
     public let memoryAvailableMiB: Int?
     public let recentTelemetryAverage: HostTelemetryRecentAverage?
+    /// Direct claims must leave cards for jobs already waiting on this host.
+    public let largestAllocatableBlock: Int?
     public let schedulerCapacity: SchedulerCapacity?
     public let resourceNodes: [ResourceNodeRecord]
     public let nodes: [SchedulerNodeRecord]
@@ -807,6 +809,7 @@ public struct EndpointRecord: Identifiable, Equatable, Sendable {
         self.nodes = (raw["nodes"] as? [[String: Any]] ?? []).compactMap(SchedulerNodeRecord.init).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         self.connection = ProviderConnectionRecord(raw: raw["connection"] as? [String: Any] ?? [:])
         self.externalAllocations = (raw["external_allocations"] as? [[String: Any]] ?? []).compactMap(ExternalAllocationRecord.init)
+        largestAllocatableBlock = raw.optionalInt("largest_allocatable_block")
         if let payload = raw["scheduler_capacity"] as? [String: Any] {
             self.schedulerCapacity = SchedulerCapacity(raw: payload)
         } else {
@@ -1256,11 +1259,38 @@ public struct BrokerSnapshot: Equatable, Sendable {
     public var summary: ResourceSummary
     public var endpoints: [EndpointRecord]
     public var serverGroups: [ServerGroupRecord]
-    public var gpus: [GPURecord]
-    public var leases: [LeaseRecord]
+    public var gpus: [GPURecord] { didSet { indexResources() } }
+    public var leases: [LeaseRecord] { didSet { indexResources() } }
+    private(set) var gpusByEndpoint: [String: [GPURecord]] = [:]
+    private(set) var leasesByEndpoint: [String: [LeaseRecord]] = [:]
+    private var gpuByID: [String: GPURecord] = [:]
+
+    // A queue reservation holds cards but is not itself a task. A job with
+    // a lease already has a row in the queue and counts only once.
+    var taskLeases: [LeaseRecord] {
+        leases.filter { $0.isCurrentWorkload && $0.queueServerID == nil && !jobsByState.leaseIDs.contains($0.id) }
+    }
+
+    var activeTaskCount: Int { taskLeases.count + jobsByState.activeByID.count }
+
+    private mutating func indexResources() {
+        gpusByEndpoint = Dictionary(grouping: gpus, by: \.endpointID)
+        gpuByID = Dictionary(gpus.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        leasesByEndpoint = [:]
+        for lease in leases where lease.isCurrentWorkload {
+            var ids = Set(lease.gpuIDs.compactMap { gpuByID[$0]?.endpointID })
+            ids.formUnion(lease.allocations.map(\.endpointID))
+            for id in ids { leasesByEndpoint[id, default: []].append(lease) }
+        }
+    }
+
     public var pendingAllocations: [ResourceAllocationRecord] = []
-    /// The job queue: what waits, what runs, and what ended today.
-    public var jobs: [JobRecord] = []
+    private(set) var jobsByState = JobSections([])
+    /// The job queue and the last 24 hours of results, in submission order.
+    public var jobs: [JobRecord] {
+        get { jobsByState.records }
+        set { jobsByState = JobSections(newValue) }
+    }
     public var reservations: [ReservationRecord]
     public var history: BrokerStateHistory
     public var dataAgeSeconds: Double?
@@ -1332,11 +1362,12 @@ public struct BrokerSnapshot: Equatable, Sendable {
         }.count
         summary.attentionResources = max(summary.attentionResources, endpointAttention + gpuAttention)
         leases = (payload["leases"] as? [[String: Any]] ?? []).compactMap(LeaseRecord.init)
-        jobs = (payload["jobs"] as? [[String: Any]] ?? []).compactMap(JobRecord.init)
+        jobsByState = JobSections((payload["jobs"] as? [[String: Any]] ?? []).compactMap(JobRecord.init))
         reservations = (payload["reservations"] as? [[String: Any]] ?? []).compactMap(ReservationRecord.init)
         dataAgeSeconds = payload.optionalDouble("data_age_seconds")
         freshnessSeconds = payload.optionalDouble("freshness_seconds")
         admissionBoundary = payload.string("admission_boundary") ?? BrokerSnapshot.empty.admissionBoundary
+        indexResources()
     }
 
     public init(
@@ -1367,6 +1398,7 @@ public struct BrokerSnapshot: Equatable, Sendable {
         self.dataAgeSeconds = dataAgeSeconds
         self.freshnessSeconds = freshnessSeconds
         self.admissionBoundary = admissionBoundary
+        indexResources()
     }
 
     /// Compares the data that drives the desktop UI while intentionally ignoring
@@ -1380,6 +1412,7 @@ public struct BrokerSnapshot: Equatable, Sendable {
             && serverGroups == other.serverGroups
             && gpus == other.gpus
             && leases == other.leases
+            && pendingAllocations == other.pendingAllocations
             && jobs == other.jobs
             && reservations == other.reservations
             && history == other.history
@@ -1389,11 +1422,9 @@ public struct BrokerSnapshot: Equatable, Sendable {
     }
 
     public func gpus(for endpoint: EndpointRecord) -> [GPURecord] {
-        gpus.filter { $0.endpointID == endpoint.id }
+        gpusByEndpoint[endpoint.id] ?? []
     }
 
-    /// The processes last seen on a task's cards: what returning it in the
-    /// App will end.  One process on two cards is one process.
     /// The processes on a task's cards, split the way returning it treats
     /// them: the SSH login account's own (and those the collector could not
     /// name, which the server looks for itself) are ended; another account's,
@@ -1443,7 +1474,7 @@ public struct BrokerSnapshot: Equatable, Sendable {
     }
 
     public func gpu(id: String) -> GPURecord? {
-        gpus.first { $0.id == id }
+        gpuByID[id]
     }
 
     public func stableEndpointSelection(currentID: String) -> String {
@@ -1542,6 +1573,10 @@ public struct LeaseRecord: Identifiable, Equatable, Sendable {
     /// The server whose job queue holds these cards to start its next jobs
     /// on; such a hold is drawn with the queue, never as somebody's task.
     public let queueServerID: String?
+
+    var isCurrentWorkload: Bool {
+        state != "RELEASED" && state != "EXPIRED_EMPTY"
+    }
 
     public init?(raw: [String: Any]) {
         guard let id = raw.string("id"), let actorID = raw.string("actor_id"), let projectID = raw.string("project_id") else {

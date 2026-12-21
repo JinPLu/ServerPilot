@@ -43,7 +43,7 @@ struct JobQueueTests {
         return LeaseRecord(raw: raw)!
     }
 
-    @Test func aQueuesIdleHoldIsWhereItsWaitingJobsAreDrawn() {
+    @Test func aQueuesIdleHoldDoesNotCountAsARunningTask() {
         let hold = LeaseRecord(raw: [
             "id": "q", "actor_id": "serverpilot-system", "project_id": "serverpilot-queue",
             "task_ref": "queue:a", "queue_server_id": "a", "gpu_ids": ["a:0", "a:1"], "issued_at": iso(-5),
@@ -58,7 +58,8 @@ struct JobQueueTests {
         let waiting = job("next", state: "queued", count: 2, expected: 0)
         let lanes = TaskLane.lanes(gpus: gpus(2), leases: [hold], jobs: [waiting], now: now, horizon: 3_600)
         #expect(lanes.first?.blocks.map(\.id) == ["job-next"])
-        #expect(lanes.first?.blocks.first?.rows == [0, 1])
+        #expect(lanes.first?.queuedCount == 1)
+        #expect(lanes.first?.blocks.first?.gpuIDs == [])
         #expect(JobRecord(raw: ["job_id": "s", "task": "t", "project_id": "p", "synced_at": iso(-3)])?.syncedAt != nil)
     }
 
@@ -67,15 +68,18 @@ struct JobQueueTests {
         #expect(job("open", state: "running", started: -30, duration: nil).progress(at: now) == nil)
         #expect(job("waiting", state: "queued", expected: 20).progress(at: now) == nil)
         #expect(job("done", state: "succeeded", started: -90).progress(at: now) == 1)
-        #expect(job("late", state: "running", started: -90).isOverdue(at: now))
+        let late = job("late", state: "running", started: -90)
+        #expect(late.isOverdue(at: now))
+        #expect(late.progress(at: now) == nil)
     }
 
     @Test func reportedProgressAndFlexibleQueuedRangeDisplayHonestly() {
         let reported = JobRecord(raw: [
             "job_id": "r1", "task": "eval", "project_id": "vision", "state": "running",
-            "gpu_count": 8, "gpu_min": 4, "gpu_max": 8, "started_at": iso(-20),
+            "gpu_count": 8, "gpu_min": 4, "gpu_max": 8, "started_at": iso(-20), "duration_seconds": 600,
             "reported_progress": 0.9465, "progress_label": "1893/2000",
         ])!
+        #expect(reported.isOverdue(at: now))
         #expect(reported.progress(at: now) == 0.9465)
         #expect(reported.progressLabel == "1893/2000")
         #expect(reported.gpuCountLabel == "8 张卡")
@@ -104,7 +108,61 @@ struct JobQueueTests {
         #expect(snapshot.jobs.first?.stateLabel == "排队 #2")
     }
 
-    @Test func aStartedJobSitsOnItsOwnCardsAndAWaitingOneOnCardsFreeThroughItsWindow() {
+    @Test func queueTimestampsAcceptServerAndFixtureFormats() throws {
+        let whole = try #require(JobRecord.date("2026-12-21T00:00:00+00:00"))
+        #expect(JobRecord.date("2026-12-21T00:00:00Z") == whole)
+        #expect(JobRecord.date("2026-12-21T08:00:00.125+08:00") == whole.addingTimeInterval(0.125))
+        #expect(JobRecord.date("2026-12-21T00:00:00.125000Z") == whole.addingTimeInterval(0.125))
+        #expect(JobRecord.date("invalid") == nil)
+        #expect(JobRecord.date(nil) == nil)
+    }
+
+    @Test func historyKeepsEveryResultButOnlyReturnsOnePage() {
+        let rows: [[String: Any]] = (0..<1_385).map { index in
+            let state = index < 16 ? "failed" : index < 40 ? "cancelled" : "succeeded"
+            return [
+                "job_id": String(index), "task": "run-\(index)", "project_id": "vision", "state": state,
+                "ended_at": now.addingTimeInterval(Double(index)).ISO8601Format()
+            ]
+        }
+        var snapshot = BrokerSnapshot(payload: ["jobs": rows])
+        let history = snapshot.jobsByState.history
+        #expect(history.count(.all) == 1_385)
+        #expect(history.count(.succeeded) == 1_345)
+        #expect(history.count(.failed) == 16)
+        #expect(history.count(.other) == 24)
+        let first = history.page(1, filter: .all, search: "")
+        #expect(first.rows.count == 15 && first.pageCount == 93)
+        #expect(first.rows.first?.id == "1384")
+        let ids = (1...first.pageCount).flatMap { history.page($0, filter: .all, search: "").rows.map(\.id) }
+        #expect(ids == (0..<1_385).reversed().map(String.init))
+        let failures = history.page(93, filter: .failed, search: "")
+        #expect(failures.number == 2 && failures.rows.map(\.id) == ["0"])
+        snapshot.jobs = Array(snapshot.jobs.prefix(1))
+        let refreshed = snapshot.jobsByState.history.page(93, filter: .all, search: "")
+        #expect(refreshed.number == 1 && refreshed.rows.count == 1)
+    }
+
+    @Test func queueAndHistoryStaySeparateWhenSearchingAndFiltering() {
+        let snapshot = BrokerSnapshot(payload: ["jobs": [
+            ["job_id": "1", "task": "live", "project_id": "vision", "state": "running", "lease_id": "a"],
+            ["job_id": "2", "task": "later", "project_id": "vision", "state": "queued", "position": 2],
+            ["job_id": "3", "task": "next", "project_id": "vision", "state": "queued", "position": 1],
+            ["job_id": "4", "task": "train", "project_id": "vision", "state": "lost", "ended_at": iso(-2)],
+            ["job_id": "5", "task": "eval", "project_id": "vision", "state": "skipped", "ended_at": iso(-1)],
+        ]])
+        let jobs = snapshot.jobsByState
+        #expect(jobs.running.map(\.id) == ["1"] && jobs.leaseIDs == ["a"])
+        #expect(jobs.queued.map(\.id) == ["3", "2"])
+        #expect(jobs.activeByID.count == 3)
+        let history = jobs.history
+        #expect(history.count(.failed) == 1 && history.count(.other) == 1)
+        #expect(history.page(1, filter: .failed, search: " TRAIN ").rows.map(\.id) == ["4"])
+        #expect(history.page(1, filter: .all, search: "Vis").rows.map(\.id) == ["5", "4"])
+        #expect(history.page(1, filter: .other, search: "train").rows.isEmpty)
+    }
+
+    @Test func onlyStartedWorkShowsActualCards() {
         let running = job("sweep", state: "running", count: 2, started: -30, lease: "lease-sweep")
         let waiting = job("ddp", state: "queued", count: 5, expected: 10)
         let lanes = TaskLane.lanes(
@@ -116,8 +174,52 @@ struct JobQueueTests {
         )
         let blocks = Dictionary(uniqueKeysWithValues: lanes[0].blocks.map { ($0.title, $0) })
         #expect(lanes[0].cardCount == 8)
-        #expect(blocks["sweep"]?.kind == .running && blocks["sweep"]?.rows == [0, 1])
+        #expect(blocks["sweep"]?.kind == .running && blocks["sweep"]?.gpuIDs == ["a:0", "a:1"])
         #expect(blocks["agent"]?.kind == .task && blocks["agent"]?.end == nil)
-        #expect(blocks["ddp"]?.kind == .queued && blocks["ddp"]?.rows == [3, 4, 5, 6, 7])
+        #expect(blocks["ddp"]?.kind == .queued && blocks["ddp"]?.gpuIDs == [])
+        #expect(blocks["ddp"]?.start == waiting.expectedStart && blocks["ddp"]?.end == waiting.expectedEnd)
+    }
+
+    @Test func queuePreviewIsBoundedPerServerAndKeepsEveryRunningJob() throws {
+        let start = iso(20)
+        let backlog = (1...1_000).reversed().map { index in
+            JobRecord(raw: [
+                "job_id": "a-\(index)", "task": "train-\(index)", "project_id": "vision",
+                "server_id": "a", "state": "queued", "expected_start": start, "position": index,
+            ])!
+        }
+        let other = JobRecord(raw: [
+            "job_id": "b-1", "task": "test", "project_id": "vision", "server_id": "b",
+            "state": "queued", "expected_start": start,
+        ])!
+        let leases = (0..<8).map { lease("run-\($0)", cards: [$0], started: -90, duration: 3_600) }
+        let running = leases.map { job($0.id, state: "running", started: -90, lease: $0.id) }
+        let jobs = JobSections(backlog + running + [other])
+        let lanes = TaskLane.lanes(
+            gpus: gpus(8), leases: leases, jobs: jobs.running + jobs.queued, now: now, horizon: 3_600
+        )
+        #expect(jobs.queued.count == 1_001)
+        let a = try #require(lanes.first { $0.id == "a" })
+        #expect(a.queuedCount == 1_000)
+        #expect(a.blocks.filter { $0.kind == .queued }.map(\.id) == ["a-1", "a-2", "a-3", "a-4", "a-5"])
+        #expect(a.blocks.filter { $0.kind == .running && $0.end == nil }.count == 8)
+        let b = try #require(lanes.first { $0.id == "b" })
+        #expect(b.queuedCount == 1 && b.blocks.map(\.id) == ["b-1"])
+    }
+
+    @Test func aMissingExpiredOrDistantEstimateStillCountsTowardTheQueue() throws {
+        let jobs = [
+            job("unknown", state: "queued"), job("stale", state: "queued", expected: -10),
+            job("later", state: "queued", expected: 60), job("soon", state: "queued", expected: 10),
+        ]
+        let lanes = TaskLane.lanes(gpus: gpus(1), leases: [], jobs: jobs, now: now, horizon: 3_600)
+        let lane = try #require(lanes.first)
+        #expect(lane.queuedCount == 4)
+        #expect(lane.blocks.map(\.id) == ["job-soon"])
+    }
+
+    @Test func aCancellationCanBePendingBeforeTheJobHasStarted() {
+        #expect(job("pending", state: "stopping").stateLabel == "取消中")
+        #expect(job("started", state: "stopping", started: -1).stateLabel == "正在停止")
     }
 }

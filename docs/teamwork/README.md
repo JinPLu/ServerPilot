@@ -6,6 +6,9 @@ Read this index when a new session depends on what the project already decided, 
 
 ## Current state
 
+- **Desktop and core workflows (2026-12-21, 6.2.1).** Servers is the default. See the [review](records/core-workflow-review.md) for the navigation decision, queue and return boundaries, and remaining risks.
+
+- **Tasks page (2026-12-21, 6.2.1).** Large queues made the page slow to open and refresh. See the [display decision](plans/task-queue-and-lanes.md) and [measurements](../IMPLEMENTATION_STATUS_zh.md).
 - **Language (2026-12-20).** The user asked that everything not meant for people be native English, and agent-facing text clean and concise: "当前项目除了给人类看的，其他部分都要保证用native English，特别是给agent看的要保证上下文干净简洁". The rule is in `AGENTS.md`. REST and MCP messages are English. The App turns error codes into Chinese in `localizedAPIError`. Text only the App shows, such as card status labels, return outcomes and plugin connection status, stays Chinese.
 - **Server-side queue (2026-12-20, 6.2.0).** The user was away for about three hours and the Mac was asleep and off the internal network. The queue stalled for that time, and job end times were recorded as the moment the Mac reconnected. The user asked that queueing work offline: "本地可以定时同步信息，但不能依赖". They also asked twice for something simpler.
   - Each server now runs a small loop that starts its jobs in order, and only while it has work. The Mac only places jobs, claims cards and syncs.
@@ -62,6 +65,8 @@ Read this index when a new session depends on what the project already decided, 
 - [Open-source readiness](plans/open-source-readiness-overhaul.md): turning a personal tool into a maintainable open-source project.
 
 ### records/
+
+- [Core workflow review](records/core-workflow-review.md) covers server data, task ownership, queue dispatch and safe returns.
 
 - [Keepalive targets per server](records/keepalive-target-utilization.md): user-set GPU, VRAM, memory and CPU targets.
 - [Return ends processes](records/return-ends-processes-and-agent-cleanup.md): the user decisions that let ServerPilot stop processes.

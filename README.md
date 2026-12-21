@@ -54,12 +54,7 @@ plane.
 
 *All screenshots below are rendered from the native macOS app using sanitized demo data.*
 
-### Overview — fleet capacity, 24h utilization trend, and per-group cards
-<p align="center">
-  <img src="docs/assets/screenshot-overview.png" width="960" alt="ServerPilot Overview showing free GPU ring, 24h utilization trend, and server groups">
-</p>
-
-### Servers — per-card load dots and real-time GPU / VRAM / CPU / memory bars
+### Servers — grouped hosts, per-card load and resource usage
 <p align="center">
   <img src="docs/assets/screenshot-servers.png" width="960" alt="ServerPilot Servers table showing per-card load indicators and utilization bars">
 </p>
@@ -71,9 +66,9 @@ plane.
 
 ## ✨ What it does
 
-### 🛰️ One picture of every server
+### 🛰️ Compare servers side by side
 
-Server state refreshes on the collection interval you set. Free cards, busy
+The app opens on the Servers table. Server state refreshes on the collection interval you set. Free cards, busy
 cards, which task owns what, and collector failures are all visible in the app.
 Servers can sit in a first-class group that carries a shared workspace plus
 environment and data/weight notes; a member inherits that workspace or
@@ -101,7 +96,9 @@ Independent single-card runs spread over every free card at once; a job
 with `max_gpus` takes as many cards as one server has free; a server that runs
 out of work takes a job still waiting on another server it may run.
 The app's Tasks page draws each server as a Gantt chart, with progress on
-running jobs and waiting jobs where the plan puts them.
+running jobs and waiting jobs where the plan puts them. Search jobs that ended
+in the last 24 hours by name or project, filter by outcome, and expand a row
+to see the command, exit code and log path.
 
 A successful request returns the SSH connection, the remote working directory,
 a CUDA selector, and a `lease_id`, so an agent never has to guess a server, a

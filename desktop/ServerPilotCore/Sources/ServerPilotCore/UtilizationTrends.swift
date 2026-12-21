@@ -32,56 +32,20 @@ public struct UtilizationSeries: Equatable, Sendable {
     public var current: Double? {
         points.suffix(2).last(where: { $0 != nil }) ?? nil
     }
-
-    /// A stretch with no collection between two readings. Readings on only one
-    /// side have nothing to join, so they are not a gap.
-    public struct Gap: Equatable, Sendable {
-        public let beforeIndex: Int
-        public let afterIndex: Int
-        public let before: Double
-        public let after: Double
-        public let seconds: Int
-    }
-
-    public var gaps: [Gap] {
-        let bucketSeconds = points.isEmpty ? 0 : windowSeconds / points.count
-        var answer: [Gap] = []
-        var previous: (index: Int, value: Double)?
-        for (index, point) in points.enumerated() {
-            guard let point else { continue }
-            if let previous, index - previous.index > 1 {
-                answer.append(Gap(
-                    beforeIndex: previous.index,
-                    afterIndex: index,
-                    before: previous.value,
-                    after: point,
-                    seconds: (index - previous.index - 1) * bucketSeconds
-                ))
-            }
-            previous = (index, point)
-        }
-        return answer
-    }
 }
 
-/// The fleet line for the overview and one short line per server, from one read.
+/// Only the server lines are shown beside tasks. Fleet history stays on the server.
 public struct UtilizationTrends: Equatable, Sendable {
-    public let fleet: UtilizationSeries?
     public let servers: [String: UtilizationSeries]
 
-    public static let empty = UtilizationTrends(fleet: nil, servers: [:])
+    public static let empty = UtilizationTrends(servers: [:])
 
-    public init(fleet: UtilizationSeries?, servers: [String: UtilizationSeries]) {
-        self.fleet = fleet
+    public init(servers: [String: UtilizationSeries]) {
         self.servers = servers
     }
 
-    /// `payload` is the envelope's `data`.
     public init?(payload: [String: Any]) {
-        guard let fleetRaw = payload["fleet"] as? [String: Any],
-              let fleet = UtilizationSeries(raw: fleetRaw),
-              let serversRaw = payload["servers"] as? [String: [String: Any]] else { return nil }
-        self.fleet = fleet
-        servers = serversRaw.compactMapValues(UtilizationSeries.init(raw:))
+        guard let rows = payload["servers"] as? [String: [String: Any]] else { return nil }
+        servers = rows.compactMapValues(UtilizationSeries.init(raw:))
     }
 }
