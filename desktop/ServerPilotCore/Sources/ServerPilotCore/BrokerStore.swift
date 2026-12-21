@@ -50,7 +50,9 @@ public final class URLSessionBrokerSnapshotClient: BrokerSnapshotClient {
     }
 
     public func snapshot(actorID: String) async throws -> BrokerSnapshot {
-        var request = URLRequest(url: baseURL.appendingPathComponent("api/v2/state"))
+        let stateURL = baseURL.appendingPathComponent("api/v2/state")
+            .appending(queryItems: [URLQueryItem(name: "include_history", value: "false")])
+        var request = URLRequest(url: stateURL)
         request.timeoutInterval = 6
         request.setValue(actorID, forHTTPHeaderField: "X-ServerPilot-Actor")
         let (data, response) = try await session.data(for: request)
@@ -1044,10 +1046,8 @@ public final class BrokerStore: ObservableObject {
             completion(false, message)
             return
         }
-        // A return takes up to a minute and a half; a second one would stop
-        // the same processes again and then report the finished task as an
-        // error.
-        guard !releasingLeaseIDs.contains(lease.id) else {
+        // A timeout and an App restart must identify the same return.
+        guard !lease.returnPending, !releasingLeaseIDs.contains(lease.id) else {
             completion(false, "这个任务正在归还，请稍候。")
             return
         }
@@ -1062,7 +1062,7 @@ public final class BrokerStore: ObservableObject {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(actorID, forHTTPHeaderField: "X-ServerPilot-Actor")
         request.setValue("desktop-app", forHTTPHeaderField: "X-ServerPilot-Client")
-        request.setValue(UUID().uuidString, forHTTPHeaderField: "Idempotency-Key")
+        request.setValue("return-\(lease.id)", forHTTPHeaderField: "Idempotency-Key")
         mutationSession.dataTask(with: request) { [weak self] data, response, error in
             Task { @MainActor in
                 guard let self else { return }
@@ -1497,8 +1497,22 @@ public final class BrokerStore: ObservableObject {
         }
     }
 
-    private func requestJSON(path: String) async -> [String: Any]? {
-        guard let url = baseURL?.appendingPathComponent(path) else { return nil }
+    func jobHistory(_ query: JobHistory.Query) async -> JobHistory.Page? {
+        guard let payload = await requestJSON(path: "api/v2/jobs/history", items: query.items) else { return nil }
+        return JobHistory.Page(payload: payload)
+    }
+
+    private func requestJSON(path: String, items: [URLQueryItem] = []) async -> [String: Any]? {
+        guard var url = baseURL?.appendingPathComponent(path) else { return nil }
+        if !items.isEmpty {
+            var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            components?.queryItems = items
+            // The server decodes form-style queries, where a literal '+' means a space.
+            let query = components?.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+            components?.percentEncodedQuery = query
+            guard let endpoint = components?.url else { return nil }
+            url = endpoint
+        }
         var request = URLRequest(url: url)
         request.timeoutInterval = refreshTimeoutSeconds
         request.setValue(actorID, forHTTPHeaderField: "X-ServerPilot-Actor")
@@ -1800,6 +1814,8 @@ public final class BrokerStore: ObservableObject {
             return "找不到这个任务的租约。"
         case "lease_forbidden":
             return "不能操作其他 Agent 的任务。"
+        case "lease_return_pending":
+            return "任务正在归还，等待服务器确认空闲。不会重复停止进程。"
         case "lease_already_released", "lease_ended":
             return "这个任务已经结束。"
         case "release_reason_required":

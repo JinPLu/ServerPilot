@@ -1286,7 +1286,7 @@ public struct BrokerSnapshot: Equatable, Sendable {
 
     public var pendingAllocations: [ResourceAllocationRecord] = []
     private(set) var jobsByState = JobSections([])
-    /// The job queue and the last 24 hours of results, in submission order.
+    /// Live jobs in submission order. The task page requests results separately.
     public var jobs: [JobRecord] {
         get { jobsByState.records }
         set { jobsByState = JobSections(newValue) }
@@ -1565,6 +1565,7 @@ public struct LeaseRecord: Identifiable, Equatable, Sendable {
     /// it never gates a release, it only lets a person tell a job between two
     /// batches from one that has ended.
     public let lastProcessObservedAt: String?
+    public let returnPending: Bool
     public let manualRelease: ManualRelease
     public let taskReference: String?
     public let purpose: String?
@@ -1600,6 +1601,7 @@ public struct LeaseRecord: Identifiable, Equatable, Sendable {
         self.issuedAt = raw.string("issued_at")
         self.expiresAt = raw.string("expires_at")
         self.lastProcessObservedAt = raw.string("last_process_observed_at")
+        self.returnPending = raw.bool("return_pending", default: false)
         self.manualRelease = ManualRelease(raw: raw["manual_release"])
         self.taskReference = raw.string("task_ref")
         self.purpose = raw.string("purpose")

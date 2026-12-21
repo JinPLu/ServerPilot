@@ -4,6 +4,12 @@
 
 This changelog records user-visible changes; implementation details belong in Git history.
 
+## 6.2.2 - 2026-12-21
+
+- Tasks loads one page of results at a time. Opening the page, searching and refreshing no longer download a full day of job details. Failed requests can be retried in place.
+- If a manual return is interrupted, ServerPilot keeps the cards assigned until the server confirms they are idle. It never repeats the stop attempt. Both stop signals target the same process, and the app explains when identity cannot be verified.
+- Large queues and long commands sync without hitting the SSH argument limit. Interrupted transfers can be retried, and cancellations take effect before jobs in the same update can start.
+
 ## 6.2.1 - 2026-12-21
 
 - The Tasks page opens and refreshes faster when many jobs have finished. Browse results from the last 24 hours, 15 at a time. Filter by outcome or search by job or project name. Expand a row to see the exit code, command and log path.

@@ -117,49 +117,87 @@ struct JobQueueTests {
         #expect(JobRecord.date(nil) == nil)
     }
 
-    @Test func historyKeepsEveryResultButOnlyReturnsOnePage() {
-        let rows: [[String: Any]] = (0..<1_385).map { index in
-            let state = index < 16 ? "failed" : index < 40 ? "cancelled" : "succeeded"
-            return [
-                "job_id": String(index), "task": "run-\(index)", "project_id": "vision", "state": state,
-                "ended_at": now.addingTimeInterval(Double(index)).ISO8601Format()
-            ]
+    private func historyPage(number: Int, total: Int) throws -> JobHistory.Page {
+        let offset = (number - 1) * 15
+        let rows: [[String: Any]] = (offset..<min(offset + 15, total)).map { index in
+            ["job_id": String(index), "task": "run-\(index)", "project_id": "vision",
+             "state": "succeeded", "ended_at": iso(-Double(index))]
         }
-        var snapshot = BrokerSnapshot(payload: ["jobs": rows])
-        let history = snapshot.jobsByState.history
-        #expect(history.count(.all) == 1_385)
-        #expect(history.count(.succeeded) == 1_345)
-        #expect(history.count(.failed) == 16)
-        #expect(history.count(.other) == 24)
-        let first = history.page(1, filter: .all, search: "")
-        #expect(first.rows.count == 15 && first.pageCount == 93)
-        #expect(first.rows.first?.id == "1384")
-        let ids = (1...first.pageCount).flatMap { history.page($0, filter: .all, search: "").rows.map(\.id) }
-        #expect(ids == (0..<1_385).reversed().map(String.init))
-        let failures = history.page(93, filter: .failed, search: "")
-        #expect(failures.number == 2 && failures.rows.map(\.id) == ["0"])
-        snapshot.jobs = Array(snapshot.jobs.prefix(1))
-        let refreshed = snapshot.jobsByState.history.page(93, filter: .all, search: "")
-        #expect(refreshed.number == 1 && refreshed.rows.count == 1)
+        return try #require(JobHistory.Page(payload: [
+            "counts": ["all": 10_000, "succeeded": 9_960, "failed": 16, "other": 24],
+            "page": number, "page_size": 15, "total": total, "jobs": rows,
+        ]))
     }
 
-    @Test func queueAndHistoryStaySeparateWhenSearchingAndFiltering() {
+    @Test func historyNeedsOnlyOnePageEvenForTenThousandResults() throws {
+        let first = try historyPage(number: 1, total: 10_000)
+        #expect(first.count(.all) == 10_000)
+        #expect(first.count(.failed) == 16)
+        #expect(first.rows.map(\.id) == (0..<15).map(String.init))
+        #expect(first.pageCount == 667)
+        let last = try historyPage(number: 667, total: 10_000)
+        #expect(last.rows.count == 10 && last.rows.last?.id == "9999")
+        let empty = try historyPage(number: 1, total: 0)
+        #expect(empty.pageCount == 1 && empty.rows.isEmpty && empty.count(.all) == 10_000)
+        #expect(JobHistory.Page(payload: [:]) == nil)
+    }
+
+    @Test func queryChangesDiscardLateResponsesAndAdoptClampedPages() throws {
+        var history = JobHistory()
+        #expect(history.request(refreshedAt: nil) == nil)
+        history.query.number = 667
+        let original = try #require(history.request(refreshedAt: now))
+        history.query.filter = .failed
+        #expect(history.query.number == 1)
+        history.receive(try historyPage(number: 667, total: 10_000), for: original)
+        #expect(history.page == nil)
+        history.query.number = 2
+        history.query.search = "vision"
+        #expect(history.query.number == 1 && history.needsDebounce)
+        let previousSearch = try #require(history.request(refreshedAt: now))
+        history.query.search = "vision-2"
+        history.receive(nil, for: previousSearch)
+        #expect(!history.failed)
+        let filtered = try #require(history.request(refreshedAt: now))
+        history.receive(try historyPage(number: 1, total: 16), for: filtered)
+        #expect(!history.needsDebounce && history.matchesQuery)
+        history.query.number = 2
+        let next = try #require(history.request(refreshedAt: now))
+        #expect(!history.matchesQuery)
+        history.receive(try historyPage(number: 1, total: 1), for: next)
+        #expect(history.query.number == 1 && history.matchesQuery)
+        #expect(history.request(refreshedAt: now) == nil)
+    }
+
+    @Test func aFailedRefreshKeepsTheLastGoodPageAndAllowsRetry() throws {
+        var history = JobHistory()
+        let first = try #require(history.request(refreshedAt: now))
+        let page = try historyPage(number: 1, total: 1)
+        history.receive(page, for: first)
+        let later = now.addingTimeInterval(12)
+        let refresh = try #require(history.request(refreshedAt: later))
+        history.receive(nil, for: refresh)
+        #expect(history.failed && history.page == page && history.matchesQuery)
+        history.retryPage()
+        let retry = try #require(history.request(refreshedAt: later))
+        #expect(retry != refresh && !history.failed)
+        history.receive(nil, for: refresh)
+        #expect(!history.failed)
+        history.receive(try historyPage(number: 1, total: 2), for: retry)
+        #expect(history.page?.total == 2 && history.request(refreshedAt: later) == nil)
+    }
+
+    @Test func previousResultsCannotHideOrCountAsLiveWork() {
         let snapshot = BrokerSnapshot(payload: ["jobs": [
             ["job_id": "1", "task": "live", "project_id": "vision", "state": "running", "lease_id": "a"],
             ["job_id": "2", "task": "later", "project_id": "vision", "state": "queued", "position": 2],
             ["job_id": "3", "task": "next", "project_id": "vision", "state": "queued", "position": 1],
-            ["job_id": "4", "task": "train", "project_id": "vision", "state": "lost", "ended_at": iso(-2)],
-            ["job_id": "5", "task": "eval", "project_id": "vision", "state": "skipped", "ended_at": iso(-1)],
+            ["job_id": "4", "task": "train", "project_id": "vision", "state": "lost", "ended_at": iso(-2), "lease_id": "b"],
         ]])
         let jobs = snapshot.jobsByState
         #expect(jobs.running.map(\.id) == ["1"] && jobs.leaseIDs == ["a"])
         #expect(jobs.queued.map(\.id) == ["3", "2"])
-        #expect(jobs.activeByID.count == 3)
-        let history = jobs.history
-        #expect(history.count(.failed) == 1 && history.count(.other) == 1)
-        #expect(history.page(1, filter: .failed, search: " TRAIN ").rows.map(\.id) == ["4"])
-        #expect(history.page(1, filter: .all, search: "Vis").rows.map(\.id) == ["5", "4"])
-        #expect(history.page(1, filter: .other, search: "train").rows.isEmpty)
+        #expect(jobs.activeByID.count == 3 && snapshot.jobs.count == 3)
     }
 
     @Test func onlyStartedWorkShowsActualCards() {

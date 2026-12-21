@@ -257,39 +257,38 @@ async def run_sealed_ssh(
     control_dir: Path,
     deadline_seconds: float,
     what: str,
+    stdin_data: bytes | None = None,
+    max_stdout_bytes: int = MAX_RAW_SSH_STDOUT_BYTES,
 ) -> RawSSHResult:
-    """Run one fixed command over the endpoint's sealed SSH options.
-
-    Output is bounded and the whole call has a wall clock. Observation and
-    stopping a returned task's processes are the two callers, and both go
-    through here so neither can drift to an unbounded or differently
-    configured connection.
-    """
+    """Run a fixed command with bounded output and one deadline for all three pipes."""
 
     process = await asyncio.create_subprocess_exec(
         *endpoint_ssh_argv(endpoint, control_dir=control_dir, remote_command=remote_command),
-        stdin=asyncio.subprocess.DEVNULL,
+        stdin=asyncio.subprocess.PIPE if stdin_data is not None else asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
 
+    async def write_input() -> None:
+        if stdin_data is None:
+            return
+        assert process.stdin is not None
+        try:
+            for offset in range(0, len(stdin_data), 65_536):
+                process.stdin.write(stdin_data[offset:offset + 65_536])
+                await process.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError):
+            # A server that needs an install answers without reading the job data.
+            pass
+        finally:
+            process.stdin.close()
+
     async def read_result() -> tuple[bytes, bytes, bool, bool]:
-        if getattr(process, "stdout", None) is None or getattr(process, "stderr", None) is None:
-            # Compatibility path for a deliberately minimal fake process. The
-            # production subprocess always supplies pipes, which takes the
-            # bounded streaming path below.
-            stdout, stderr = await process.communicate()
-            stdout_truncated = len(stdout) > MAX_RAW_SSH_STDOUT_BYTES
-            stderr_truncated = len(stderr) > MAX_RAW_SSH_STDERR_BYTES
-            return (
-                stdout[:MAX_RAW_SSH_STDOUT_BYTES],
-                stderr[:MAX_RAW_SSH_STDERR_BYTES],
-                stdout_truncated,
-                stderr_truncated,
-            )
-        (stdout, stdout_truncated), (stderr, stderr_truncated) = await asyncio.gather(
-            _read_bounded_stream(process.stdout, maximum_bytes=MAX_RAW_SSH_STDOUT_BYTES),
+        assert process.stdout is not None and process.stderr is not None
+        (stdout, stdout_truncated), (stderr, stderr_truncated), _ = await asyncio.gather(
+            _read_bounded_stream(process.stdout, maximum_bytes=max_stdout_bytes),
             _read_bounded_stream(process.stderr, maximum_bytes=MAX_RAW_SSH_STDERR_BYTES),
+            write_input(),
         )
         await process.wait()
         return stdout, stderr, stdout_truncated, stderr_truncated
@@ -298,7 +297,7 @@ async def run_sealed_ssh(
         stdout, stderr, stdout_truncated, stderr_truncated = await asyncio.wait_for(
             read_result(), timeout=deadline_seconds
         )
-    except TimeoutError as exc:
+    except (TimeoutError, asyncio.CancelledError) as exc:
         # OpenSSH enforces ConnectTimeout on connection setup alone, so a
         # session that connected can still hang on the remote work.  This is
         # the whole call's wall clock, and because it is strictly longer than
@@ -307,6 +306,8 @@ async def run_sealed_ssh(
         with contextlib.suppress(ProcessLookupError):
             process.kill()
         await process.wait()
+        if isinstance(exc, asyncio.CancelledError):
+            raise
         raise TimeoutError(
             f"SSH {what} timed out after {deadline_seconds} seconds for {endpoint.id}"
         ) from exc

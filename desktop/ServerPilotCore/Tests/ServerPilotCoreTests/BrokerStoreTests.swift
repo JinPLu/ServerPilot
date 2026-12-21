@@ -318,9 +318,41 @@ import Testing
         let snapshot = try await client.snapshot(actorID: "tester")
 
         #expect(StateRouteURLProtocol.lastRequest?.url?.path == "/api/v2/state")
+        #expect(StateRouteURLProtocol.lastRequest?.url?.query == "include_history=false")
         #expect(StateRouteURLProtocol.lastRequest?.value(forHTTPHeaderField: "X-ServerPilot-Actor") == "tester")
         #expect(snapshot.snapshotRevision == 101)
         #expect(snapshot.summary.totalGPUs == 1)
+    }
+
+    @Test func historyLoadsOnDemandAndEncodesSearchLiterally() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StateRouteURLProtocol.self]
+        let store = BrokerStore(actorID: "tester", refreshIntervalSeconds: 0,
+                                mutationSession: URLSession(configuration: configuration))
+        defer { StateRouteURLProtocol.reset() }
+        let snapshot = try Self.snapshot(named: "1")
+        store.connectForTesting(snapshotClient: RepeatingClient(snapshot), baseURL: URL(string: "http://broker.test/")!)
+        try await waitUntil { store.freshness == .fresh && !store.isRefreshing }
+        #expect(!StateRouteURLProtocol.requests.contains { $0.url?.path == "/api/v2/jobs/history" })
+        StateRouteURLProtocol.responseData = try JSONSerialization.data(withJSONObject: [
+            "counts": ["all": 10_000, "succeeded": 9_984, "failed": 16, "other": 0],
+            "page": 2, "page_size": 15, "total": 16,
+            "jobs": [["job_id": "last", "task": "c++ & 训练", "project_id": "demo", "state": "failed",
+                      "command": "python train.py", "log_path": "out.log", "exit_code": 2,
+                      "ended_at": "2026-12-21T00:00:00Z"]],
+        ])
+        let query = JobHistory.Query(filter: .failed, search: " c++ & 训练 ", number: 2)
+        let result = await store.jobHistory(query)
+        let page = try #require(result)
+        #expect(page.rows.first?.command == "python train.py" && page.rows.first?.exitCode == 2)
+        #expect(page.number == 2 && page.pageCount == 2)
+        let observed = StateRouteURLProtocol.requests.last { $0.url?.path == "/api/v2/jobs/history" }
+        let request = try #require(observed)
+        #expect(request.url?.query == "page=2&page_size=15&filter=failed&search=c%2B%2B%20%26%20%E8%AE%AD%E7%BB%83")
+        #expect(request.value(forHTTPHeaderField: "X-ServerPilot-Actor") == "tester")
+        StateRouteURLProtocol.statusCode = 500
+        let failed = await store.jobHistory(query)
+        #expect(failed == nil && store.errorMessage == nil && store.freshness == .fresh)
     }
 
     @Test func testURLSessionEndpointTelemetryHistoryClientUsesSeparateOptionalRoute() async throws {
@@ -841,6 +873,7 @@ import Testing
         #expect(recorder.success == true)
         #expect(StateRouteURLProtocol.lastRequest?.httpMethod == "POST")
         #expect(StateRouteURLProtocol.lastRequest?.url?.path == "/api/v2/operator/leases/lease-owned-by-agent/release")
+        #expect(StateRouteURLProtocol.lastRequest?.value(forHTTPHeaderField: "Idempotency-Key") == "return-lease-owned-by-agent")
         #expect(StateRouteURLProtocol.lastRequest?.value(forHTTPHeaderField: "X-ServerPilot-Actor") == "human")
         #expect(StateRouteURLProtocol.lastRequest?.value(forHTTPHeaderField: "X-ServerPilot-Client") == "desktop-app")
     }
@@ -1657,6 +1690,7 @@ import Testing
             "state": "HELD",
             "gpu_ids": ["fixture-1:GPU-a"],
         ]))
+        #expect(!silent.returnPending)
         #expect(silent.manualRelease.allowed == false)
         #expect(silent.manualRelease.blockedReason == nil)
 
@@ -1671,6 +1705,12 @@ import Testing
         ]))
         #expect(allowed.manualRelease.allowed)
         #expect(allowed.manualRelease.blockedReason == nil)
+
+        let pending = try #require(LeaseRecord(raw: [
+            "id": "lease-pending", "state": "ACTIVE", "actor_id": "agent-a", "project_id": "project-a",
+            "gpu_ids": ["fixture-1:GPU-a"], "return_pending": true,
+        ]))
+        #expect(pending.returnPending)
 
         let refused = try #require(LeaseRecord(raw: [
             "id": "lease-refused",

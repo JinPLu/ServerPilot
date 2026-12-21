@@ -23,7 +23,8 @@ instead, and one is stopped only when all of this holds:
   device file, so the device files alone cannot say whose it is);
 * it has not been running longer than the task has existed.
 
-Each is checked again by its kernel start time before every signal. SIGTERM
+One remote call opens a Linux pidfd before checking the process identity and
+uses that handle for both signals. A recycled PID cannot redirect either. SIGTERM
 first, so the program can save and exit, and SIGKILL only for what is still
 there ``TERM_GRACE_SECONDS`` later. Every target is answered by name, and a
 process that could not be found is never reported as gone. Agents never reach
@@ -32,15 +33,17 @@ this: they return their own tasks when the work has already ended.
 
 from __future__ import annotations
 
-import asyncio
+import inspect
+import json
+import shlex
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import cache
 from pathlib import Path
 from typing import Any
 
 from serverpilot.adapters import RawSSHResult, run_sealed_ssh
-from serverpilot.collector import parse_ps_output
 from serverpilot.config import SSH_BUDGETS, EndpointConfig
 
 TERM_GRACE_SECONDS = 10
@@ -87,14 +90,6 @@ class ProcessStopError(RuntimeError):
 
 
 @dataclass(frozen=True)
-class _Seen:
-    boot_id: str
-    login_uid: int
-    #: PID to (uid, start time) for the targets still running.
-    alive: dict[int, tuple[int, datetime]]
-
-
-@dataclass(frozen=True)
 class _GpuProcess:
     """A process of the server's own namespace with a GPU device open."""
 
@@ -122,27 +117,11 @@ def sealed_runner(control_dir: Path) -> Runner:
     return run
 
 
-def _pid_list(pids: list[int]) -> list[str]:
-    # Only integers ever reach the remote command.
-    return [str(int(pid)) for pid in pids if int(pid) > 0]
-
-
-def _identity_command(pids: list[int]) -> str:
-    joined = ",".join(_pid_list(pids))
-    return (
-        "cat /proc/sys/kernel/random/boot_id; "
-        f"printf '%s\\n' {_SECTION}; id -u; "
-        f"printf '%s\\n' {_SECTION}; ps -o pid=,uid= -p {joined} 2>/dev/null; "
-        f"printf '%s\\n' {_SECTION}; TZ=UTC LC_ALL=C ps -o pid=,user=,lstart=,comm= -p {joined} 2>/dev/null; "
-        "true"
-    )
-
-
 # One line per process with a GPU device open: pid, uid, start ticks, elapsed
 # seconds, then CUDA_VISIBLE_DEVICES|CUDA_DEVICE_ORDER|comm.  Fixed text: nothing
 # from the task reaches it.
 _GPU_PROCESSES_COMMAND = (
-    "id -u; "
+    "cat /proc/sys/kernel/random/boot_id; id -u; "
     f"printf '%s\\n' {_SECTION}; "
     "for d in /proc/[0-9]*; do "
     "ls -l \"$d/fd\" 2>/dev/null | grep -q '/dev/nvidia[0-9]' || continue; "
@@ -156,36 +135,13 @@ _GPU_PROCESSES_COMMAND = (
 )
 
 
-def _signal_command(signal: str, pids: list[int]) -> str:
-    assert signal in {"TERM", "KILL"}
-    return f"kill -{signal} {' '.join(_pid_list(pids))} 2>/dev/null; true"
-
-
-def _parse(stdout: str) -> _Seen:
-    parts = stdout.split(f"{_SECTION}\n")
-    if len(parts) != 4:
-        raise ProcessStopError("服务器没有按预期回答进程查询")
-    boot_id = parts[0].strip()
-    try:
-        login_uid = int(parts[1].strip())
-    except ValueError as exc:
-        raise ProcessStopError("服务器没有回答登录账号的 uid") from exc
-    uids: dict[int, int] = {}
-    for line in parts[2].splitlines():
-        fields = line.split()
-        if len(fields) == 2 and fields[0].isdigit() and fields[1].isdigit():
-            uids[int(fields[0])] = int(fields[1])
-    starts = parse_ps_output(parts[3])
-    alive = {pid: (uid, starts[pid][1]) for pid, uid in uids.items() if pid in starts}
-    return _Seen(boot_id=boot_id, login_uid=login_uid, alive=alive)
-
-
-def _parse_gpu_processes(stdout: str) -> tuple[int, list[_GpuProcess]]:
+def _parse_gpu_processes(stdout: str) -> tuple[str, int, list[_GpuProcess]]:
     parts = stdout.split(f"{_SECTION}\n")
     if len(parts) != 2:
         raise ProcessStopError("服务器没有按预期回答显卡进程查询")
     try:
-        login_uid = int(parts[0].strip())
+        boot, uid = parts[0].split()
+        login_uid = int(uid)
     except ValueError as exc:
         raise ProcessStopError("服务器没有回答登录账号的 uid") from exc
     found: list[_GpuProcess] = []
@@ -199,7 +155,7 @@ def _parse_gpu_processes(stdout: str) -> tuple[int, list[_GpuProcess]]:
             pid=int(fields[0]), uid=int(fields[1]), start_ticks=int(fields[2]),
             elapsed_seconds=int(fields[3]), visible_devices=fields[4], device_order=order, comm=comm,
         ))
-    return login_uid, found
+    return boot, login_uid, found
 
 
 def _whose(process: _GpuProcess, cards: list[Card]) -> tuple[str, str | None]:
@@ -230,60 +186,145 @@ async def _ask(run: Runner, endpoint: EndpointConfig, command: str) -> str:
     return result.stdout
 
 
-def _still_running(seen: _Seen, targets: list[StopTarget]) -> list[StopTarget]:
-    return [
-        target
-        for target in targets
-        if seen.boot_id == target.boot_id and seen.alive.get(target.pid, (None, None))[1] == target.started_at
-    ]
+# Executed once per server. Keep the two signals in one process so a lost SSH
+# response cannot cause escalation against a fresh incarnation of a PID. The
+# interpreter closes the pidfds on exit. Only fixed code and identity data cross
+# this boundary, never a process name or a task command.
+_SIGNAL_PROGRAM = r"""
+def has_gpu(pid):
+    for fd in Path("/proc/%d/fd" % pid).iterdir():
+        try:
+            device = os.readlink(fd)
+        except FileNotFoundError:
+            continue
+        if device.startswith("/dev/nvidia") and device[len("/dev/nvidia"):].isdigit():
+            return True
+    return False
 
 
-async def _stop_seen(
-    endpoint: EndpointConfig, targets: list[StopTarget], run: Runner, sleep: Callable[[float], Awaitable[Any]],
-) -> dict[int, tuple[str, str | None]]:
-    outcomes: dict[int, tuple[str, str | None]] = {}
-    seen = _parse(await _ask(run, endpoint, _identity_command([t.pid for t in targets])))
-    verified: list[StopTarget] = []
-    for target in targets:
-        if seen.boot_id != target.boot_id:
-            outcomes[target.pid] = ("skipped", "服务器重启过，这个 PID 已不是原来的进程")
-        elif target.pid not in seen.alive:
-            outcomes[target.pid] = ("already_gone", None)
-        elif seen.alive[target.pid][1] != target.started_at:
-            outcomes[target.pid] = ("skipped", "这个 PID 已属于另一个进程")
-        elif seen.alive[target.pid][0] != seen.login_uid:
-            outcomes[target.pid] = ("skipped", "不属于 ServerPilot 登录的账号")
+def check(pid, started, ticks):
+    fields = subprocess.check_output(
+        ["ps", "-o", "uid=,lstart=", "-p", str(pid)],
+        env=dict(os.environ, TZ="UTC", LC_ALL="C"),
+    ).split()
+    if int(fields[0]) != os.geteuid():
+        return "foreign"
+    if ticks is None:
+        observed = time.strptime(b" ".join(fields[1:]).decode("ascii"), "%a %b %d %H:%M:%S %Y")
+        if calendar.timegm(observed) != started:
+            return "reused"
+    else:
+        stat = Path("/proc/%d/stat" % pid).read_bytes()
+        if int(stat.rsplit(b") ", 1)[1].split()[19]) != ticks:
+            return "reused"
+        if not has_gpu(pid):
+            return "detached"
+    return None
+
+
+def stop(targets, grace):
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    results = {}
+    live = {}
+    for pid, expected_boot, started, ticks in targets:
+        if not boot or boot != expected_boot:
+            results[pid] = "reboot"
+            continue
+        try:
+            fd = _pidfd_open(pid)
+        except ProcessLookupError:
+            results[pid] = "already_gone"
+        except (NotImplementedError, OSError):
+            results[pid] = "unsafe"
         else:
-            verified.append(target)
-    if not verified:
-        return outcomes
-    await _ask(run, endpoint, _signal_command("TERM", [t.pid for t in verified]))
-    await sleep(TERM_GRACE_SECONDS)
-    seen = _parse(await _ask(run, endpoint, _identity_command([t.pid for t in verified])))
-    stubborn = _still_running(seen, verified)
-    for target in verified:
-        if target not in stubborn:
-            outcomes[target.pid] = ("stopped", None)
-    if stubborn:
-        await _ask(run, endpoint, _signal_command("KILL", [t.pid for t in stubborn]))
-        await sleep(1)
-        seen = _parse(await _ask(run, endpoint, _identity_command([t.pid for t in stubborn])))
-        left = _still_running(seen, stubborn)
-        for target in stubborn:
-            outcomes[target.pid] = ("failed", "收到 SIGKILL 后仍在运行") if target in left else ("killed", None)
-    return outcomes
+            live[fd] = (pid, started, ticks)
+
+    for sig, delay, outcome in ((signal.SIGTERM, grace, "stopped"), (signal.SIGKILL, 1, "killed")):
+        poll = select.poll()
+        for fd, (pid, started, ticks) in list(live.items()):
+            try:
+                reason = check(pid, started, ticks)
+                if reason is None:
+                    _pidfd_send_signal(fd, sig)
+                    poll.register(fd, select.POLLIN)
+                    continue
+            except ProcessLookupError:
+                reason = "already_gone" if sig == signal.SIGTERM else "stopped"
+            except (subprocess.CalledProcessError, ValueError, IndexError, FileNotFoundError):
+                reason = "unverified"
+            except (NotImplementedError, OSError):
+                reason = "unsafe"
+            results[pid] = reason
+            del live[fd]
+        if not live:
+            break
+        time.sleep(delay)
+        for fd, events in poll.poll(0):
+            pid = live.pop(fd)[0]
+            results[pid] = outcome if events & select.POLLIN else "unsafe"
+    for pid, _, _ in live.values():
+        results[pid] = "survived"
+    return results
+"""
 
 
-async def _stop_unseen(
-    endpoint: EndpointConfig, plan: StopPlan, run: Runner, sleep: Callable[[float], Awaitable[Any]],
-) -> list[dict[str, Any]]:
-    """Find, by its cards, the work the driver PIDs stand for, and stop that."""
+@cache
+def _remote_program() -> str:
+    # Reuse the keepalive helper's native and pre-Python-3.9 pidfd paths without
+    # requiring the helper or this package to be installed on a direct server.
+    from serverpilot import server_keepalive as helper
 
-    login_uid, found = _parse_gpu_processes(await _ask(run, endpoint, _GPU_PROCESSES_COMMAND))
+    return "\n".join((
+        "import calendar, ctypes, errno, json, os, select, signal, subprocess, sys, time",
+        "from pathlib import Path",
+        f"LINUX_PIDFD_SYSCALL_MACHINES = {sorted(helper.LINUX_PIDFD_SYSCALL_MACHINES)!r}",
+        f"LINUX_PIDFD_OPEN_SYSCALL = {helper.LINUX_PIDFD_OPEN_SYSCALL}",
+        f"LINUX_PIDFD_SEND_SIGNAL_SYSCALL = {helper.LINUX_PIDFD_SEND_SIGNAL_SYSCALL}",
+        inspect.getsource(helper._pidfd_open),
+        inspect.getsource(helper._pidfd_send_signal),
+        _SIGNAL_PROGRAM,
+        "print(json.dumps(stop(*json.loads(sys.argv[1]))))",
+    ))
+
+
+_OUTCOMES = {
+    "already_gone": ("already_gone", None),
+    "stopped": ("stopped", None),
+    "killed": ("killed", None),
+    "foreign": ("skipped", "不属于 ServerPilot 登录的账号"),
+    "reused": ("skipped", "这个 PID 已属于另一个进程"),
+    "reboot": ("skipped", "服务器重启过，这个 PID 已不是原来的进程"),
+    "detached": ("skipped", "容器内进程已不再使用显卡"),
+    "unverified": ("skipped", "无法确认进程身份"),
+    "unsafe": ("failed", "服务器无法使用 pidfd 安全地向这个进程发送信号"),
+    "survived": ("failed", "收到 SIGKILL 后仍在运行"),
+}
+
+
+async def _signal(
+    endpoint: EndpointConfig,
+    targets: list[tuple[int, str, int | None, int | None]],
+    run: Runner,
+) -> dict[int, tuple[str, str | None]]:
+    payload = json.dumps([targets, TERM_GRACE_SECONDS], separators=(",", ":"))
+    command = shlex.join(["python3", "-I", "-S", "-c", _remote_program(), payload])
+    output = await _ask(run, endpoint, command)
+    try:
+        reply = json.loads(output)
+        return {pid: _OUTCOMES[reply[str(pid)]] for pid, *_ in targets}
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ProcessStopError("服务器没有按预期回答进程停止结果") from exc
+
+
+def _container_targets(
+    plan: StopPlan, login_uid: int, found: list[_GpuProcess],
+) -> tuple[list[_GpuProcess], list[dict[str, Any]]]:
+    """Find, by its cards, the work the driver PIDs stand for."""
     chosen: list[_GpuProcess] = []
     passed_over: list[dict[str, Any]] = []
+    named = {target.pid for target in plan.seen}
     for process in found:
-        if process.uid != login_uid:
+        if process.uid != login_uid or process.pid in named:
             continue
         verdict, why = _whose(process, plan.cards)
         if verdict == "other":
@@ -299,34 +340,13 @@ async def _stop_unseen(
             continue
         chosen.append(process)
     if not chosen:
-        return passed_over + [
+        passed_over += [
             {"pid": pid, "executable": executable, "result": "skipped",
              "detail": "服务器上看不到这个 PID（容器里 nvidia-smi 报的是宿主机 PID），也没有找到用这些卡的本账号进程"}
             for pid, executable in plan.unseen
         ]
 
-    def same(now: list[_GpuProcess], wanted: list[_GpuProcess]) -> list[_GpuProcess]:
-        current = {(item.pid, item.start_ticks) for item in now}
-        return [item for item in wanted if (item.pid, item.start_ticks) in current]
-
-    outcomes: dict[int, tuple[str, str | None]] = {}
-    await _ask(run, endpoint, _signal_command("TERM", [item.pid for item in chosen]))
-    await sleep(TERM_GRACE_SECONDS)
-    stubborn = same(_parse_gpu_processes(await _ask(run, endpoint, _GPU_PROCESSES_COMMAND))[1], chosen)
-    for item in chosen:
-        if item not in stubborn:
-            outcomes[item.pid] = ("stopped", None)
-    if stubborn:
-        await _ask(run, endpoint, _signal_command("KILL", [item.pid for item in stubborn]))
-        await sleep(1)
-        left = same(_parse_gpu_processes(await _ask(run, endpoint, _GPU_PROCESSES_COMMAND))[1], stubborn)
-        for item in stubborn:
-            outcomes[item.pid] = ("failed", "收到 SIGKILL 后仍在运行") if item in left else ("killed", None)
-    return passed_over + [
-        {"pid": item.pid, "executable": item.comm, "result": outcomes[item.pid][0],
-         "detail": outcomes[item.pid][1] or f"容器内进程，CUDA_VISIBLE_DEVICES={item.visible_devices}"}
-        for item in chosen
-    ]
+    return chosen, passed_over
 
 
 async def stop_processes(
@@ -334,26 +354,35 @@ async def stop_processes(
     plan: StopPlan,
     *,
     run: Runner,
-    sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
 ) -> list[dict[str, Any]]:
     """Stop what this task runs on one server, and say what happened to each."""
 
-    seen = list({target.pid: target for target in plan.seen}.values())
+    seen = {target.pid: target for target in plan.seen}
+    targets: list[tuple[int, str, int | None, int | None]] = [
+        (t.pid, t.boot_id, int(t.started_at.timestamp()), None) for t in seen.values()
+    ]
     report: list[dict[str, Any]] = []
+    chosen: list[_GpuProcess] = []
     try:
-        if seen:
-            outcomes = await _stop_seen(endpoint, seen, run, sleep)
-            report += [
-                {"pid": t.pid, "executable": t.executable, "result": outcomes[t.pid][0], "detail": outcomes[t.pid][1]}
-                for t in seen
-            ]
         if plan.unseen:
-            report += await _stop_unseen(endpoint, plan, run, sleep)
-    except (OSError, TimeoutError, ProcessStopError) as exc:
-        answered = {item["pid"] for item in report}
+            boot, uid, found = _parse_gpu_processes(await _ask(run, endpoint, _GPU_PROCESSES_COMMAND))
+            chosen, report = _container_targets(plan, uid, found)
+            targets.extend((item.pid, boot, None, item.start_ticks) for item in chosen)
+        if not targets:
+            return report
+        outcomes = await _signal(endpoint, targets, run)
+        report += [
+            {"pid": t.pid, "executable": t.executable, "result": outcomes[t.pid][0], "detail": outcomes[t.pid][1]}
+            for t in seen.values()
+        ]
+        report += [
+            {"pid": item.pid, "executable": item.comm, "result": outcomes[item.pid][0],
+             "detail": outcomes[item.pid][1] or f"容器内进程，CUDA_VISIBLE_DEVICES={item.visible_devices}"}
+            for item in chosen
+        ]
+    except (OSError, ProcessStopError) as exc:
         report += [
             {"pid": pid, "executable": executable, "result": "failed", "detail": f"未能在服务器上执行：{exc}"}
-            for pid, executable in [(t.pid, t.executable) for t in seen] + list(plan.unseen)
-            if pid not in answered
+            for pid, executable in [(t.pid, t.executable) for t in seen.values()] + list(plan.unseen)
         ]
     return report

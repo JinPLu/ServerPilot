@@ -1,18 +1,15 @@
 import SwiftUI
 
-/// Results are immutable for the lifetime of a snapshot. Only the visible page
-/// needs views, and none of its rows subscribe to the live store or clock.
+/// Only rows from the selected query are interactive. A background refresh
+/// of that same query keeps their identity, including any expanded details.
 struct JobHistorySection: View {
     let snapshot: BrokerSnapshot
-    @State private var filter = JobHistory.Filter.all
-    @State private var search = ""
-    @State private var pageNumber = 1
+    @Binding var history: JobHistory
+    let page: JobHistory.Page
+    let canRefresh: Bool
     @Namespace private var selection
 
-    private var history: JobHistory { snapshot.jobsByState.history }
-
     var body: some View {
-        let page = history.page(pageNumber, filter: filter, search: search)
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 12) {
                 Text("作业结果")
@@ -27,41 +24,49 @@ struct JobHistorySection: View {
                 filters
                 Spacer(minLength: 0)
                 searchField
-                if history.jobs.count > JobHistory.Page.size {
-                    pager(page)
-                        .opacity(page.rows.isEmpty ? 0 : 1)
+                if page.count(.all) > JobHistory.Page.size {
+                    pager
+                        .disabled(!history.matchesQuery)
+                        .opacity(page.rows.isEmpty || !history.matchesQuery ? 0 : 1)
                 }
             }
-            HomeCard(padding: 0) {
-                VStack(spacing: 0) {
-                    HistoryColumns(job: nil)
-                    if page.rows.isEmpty {
-                        Divider()
-                        Text("没有符合条件的作业")
-                            .font(Typography.body)
-                            .foregroundStyle(DesignTokens.mutedInk)
-                            .padding(18)
-                    }
-                    ForEach(page.rows) { job in
-                        Divider().opacity(0.6)
-                        HistoryRow(job: job, server: job.serverLabel(in: snapshot))
-                    }
-                }
-            }
+            .disabled(!canRefresh)
+            if !history.failed || history.matchesQuery { table }
         }
-        .onChange(of: search) { pageNumber = 1 }
-        .onChange(of: page.pageCount) { pageNumber = min(pageNumber, page.pageCount) }
+    }
+
+    private var table: some View {
+        HomeCard(padding: 0) {
+            VStack(spacing: 0) {
+                HistoryColumns(job: nil)
+                if page.rows.isEmpty {
+                    Divider()
+                    Text("没有符合条件的作业")
+                        .font(Typography.body)
+                        .foregroundStyle(DesignTokens.mutedInk)
+                        .padding(18)
+                }
+                ForEach(page.rows) { job in
+                    Divider().opacity(0.6)
+                    HistoryRow(job: job, server: job.serverLabel(in: snapshot))
+                }
+            }
+            // Keep the table's height during a page change. Collapsing the
+            // rows between requests moves the search field under the pointer.
+            .redacted(reason: history.matchesQuery ? [] : .placeholder)
+            .disabled(!history.matchesQuery)
+            .accessibilityHidden(!history.matchesQuery)
+        }
     }
 
     private var filters: some View {
         HStack(spacing: 0) {
             ForEach(JobHistory.Filter.allCases, id: \.self) { item in
                 FilterChip(
-                    label: item.label, count: history.count(item), selected: filter == item,
+                    label: item.label, count: page.count(item), selected: history.query.filter == item,
                     selection: selection, unit: "个"
                 ) {
-                    filter = item
-                    pageNumber = 1
+                    history.query.filter = item
                 }
                 .help(item.hint)
             }
@@ -76,13 +81,13 @@ struct JobHistorySection: View {
     private var searchField: some View {
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass").accessibilityHidden(true)
-            TextField("搜索作业或项目", text: $search)
+            TextField("搜索作业或项目", text: $history.query.search)
                 .textFieldStyle(.plain)
                 .font(Typography.body)
                 .foregroundStyle(DesignTokens.ink)
                 .accessibilityLabel("搜索作业或项目")
-            if !search.isEmpty {
-                Button("清除搜索", systemImage: "xmark.circle.fill") { search = "" }
+            if !history.query.search.isEmpty {
+                Button("清除搜索", systemImage: "xmark.circle.fill") { history.query.search = "" }
                     .labelStyle(.iconOnly)
                     .buttonStyle(.plain)
             }
@@ -94,16 +99,16 @@ struct JobHistorySection: View {
         .overlay(RoundedRectangle(cornerRadius: DesignTokens.Radius.control).strokeBorder(DesignTokens.tileStrokeStrong))
     }
 
-    private func pager(_ page: JobHistory.Page) -> some View {
+    private var pager: some View {
         HStack(spacing: 2) {
-            Button("上一页", systemImage: "chevron.left") { pageNumber = page.number - 1 }
+            Button("上一页", systemImage: "chevron.left") { history.query.number = page.number - 1 }
                 .disabled(page.number == 1)
             Text("\(page.number) / \(page.pageCount)")
                 .font(Typography.annotation)
                 .monospacedDigit()
                 .foregroundStyle(DesignTokens.mutedInk)
                 .accessibilityLabel("第 \(page.number) 页，共 \(page.pageCount) 页")
-            Button("下一页", systemImage: "chevron.right") { pageNumber = page.number + 1 }
+            Button("下一页", systemImage: "chevron.right") { history.query.number = page.number + 1 }
                 .disabled(page.number == page.pageCount)
         }
         .labelStyle(.iconOnly)

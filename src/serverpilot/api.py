@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Annotated, Any
 from weakref import WeakValueDictionary
 
-from fastapi import Depends, FastAPI, Header, Request
+from fastapi import Depends, FastAPI, Header, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -32,7 +32,7 @@ from serverpilot.config import SSH_BUDGETS, Settings, load_inventory, project_ro
 from serverpilot.database import Database
 from serverpilot.keepalive_protocol import KEEPALIVE_WORKER_MARKER
 from serverpilot.mcp_entry import mcp_entry_status
-from serverpilot.process_stop import Card, StopPlan, StopTarget, sealed_runner, stop_processes
+from serverpilot.process_stop import sealed_runner, stop_processes
 from serverpilot.provider_contract import ProviderConnectionUpdate
 from serverpilot.runtime_identity import package_build_id
 from serverpilot.schemas import (
@@ -58,6 +58,7 @@ from serverpilot.service import (
     ActorContext,
     BrokerError,
     BrokerService,
+    JobHistoryFilter,
 )
 from serverpilot.timeutil import utcnow
 
@@ -1252,7 +1253,8 @@ def create_app(
             await grow_queue(server_id)
             endpoint = await service.in_domain(service.collector_endpoint, server_id)
             sent = await service.in_domain(service.queue_payload, server_id)
-            reply = await job_runner.sync(app.state.job_command_runner, endpoint, server_id, sent["payload"])
+            run = app.state.job_command_runner or job_runner.sealed_runner(shared_collector.control_dir)
+            reply = await job_runner.sync(run, endpoint, server_id, sent["payload"])
         except Exception as exc:
             # The server's queue runs on; this Mac hears what it did next time.
             logger.warning("could not sync the job queue on %s: %s", server_id, exc)
@@ -1277,6 +1279,7 @@ def create_app(
 
     @contextlib.asynccontextmanager
     async def lifespan(application: FastAPI):
+        await service.in_domain(service.interrupt_operator_returns)
         task = None
         if inventory.collector.enabled:
             # A socket left behind by a killed daemon makes ControlMaster=auto
@@ -1314,10 +1317,7 @@ def create_app(
     app = FastAPI(title="ServerPilot", version=__version__, lifespan=lifespan)
     app.state.service = service
 
-    async def run_job_command(endpoint: Any, command: str) -> Any:
-        return await job_runner.sealed_runner(shared_collector.control_dir)(endpoint, command)
-
-    app.state.job_command_runner = run_job_command
+    app.state.job_command_runner = None
     app.state.dispatch_jobs = dispatch_jobs
     app.state.settings = settings
     # A narrow integration hook for the collector/recovery path.  It accepts
@@ -1428,8 +1428,9 @@ def create_app(
     @app.get("/api/v2/state", response_model=ControlPlaneSnapshot)
     def control_plane_state(
         actor: ApiActor,
+        include_history: bool = True,
     ) -> dict[str, Any]:
-        return service.control_plane_state(actor)
+        return service.control_plane_state(actor, include_history=include_history)
 
     @app.get("/api/v2/observation-profiles")
     def observation_profiles(actor: ApiActor) -> dict[str, Any]:
@@ -1668,6 +1669,16 @@ def create_app(
     def list_jobs(actor: ApiActor, project: str | None = None) -> dict[str, Any]:
         return {"jobs": service.jobs(actor, project)}
 
+    @app.get("/api/v2/jobs/history")
+    def job_history(
+        actor: ApiActor,
+        page: Annotated[int, Query(ge=1)] = 1,
+        page_size: Annotated[int, Query(ge=1, le=100)] = 15,
+        outcome: Annotated[JobHistoryFilter, Query(alias="filter")] = "all",
+        search: str = "",
+    ) -> dict[str, Any]:
+        return service.job_history(actor, page=page, page_size=page_size, outcome=outcome, search=search)
+
     @app.post("/api/v2/jobs/cancel")
     def cancel_job(body: JobCancelBody, actor: ApiActor) -> dict[str, Any]:
         return {"job": service.cancel_job(actor, project_id=body.project, task=body.task, job_id=body.job_id)}
@@ -1733,51 +1744,27 @@ def create_app(
             return await return_task(actor, lease_id, reason=body.get("reason", ""), key=key)
 
     async def return_task(actor: ActorContext, lease_id: str, *, reason: str, key: str) -> dict[str, Any]:
-        targets = await service.in_domain(
-            service.lease_process_targets, actor, lease_id, reason=reason, idempotency_key=key,
-        )
-        run = sealed_runner(shared_collector.control_dir)
-        stopped: list[dict[str, Any]] = []
-        endpoints = []
-        for server_id, target in targets.items():
-            here = [item for item in target["processes"] if item["node_id"] == "self"]
-            elsewhere = [item for item in target["processes"] if item["node_id"] != "self"]
-            endpoint = await service.in_domain(service.collector_endpoint, server_id)
-            endpoints.append(endpoint)
-            outcomes = await stop_processes(
-                endpoint,
-                StopPlan(
-                    seen=[
-                        StopTarget(item["pid"], item["boot_id"], item["started_at"], item["executable"])
-                        for item in here if item["named"]
-                    ],
-                    unseen=[(item["pid"], item["executable"]) for item in here if not item["named"]],
-                    cards=[Card(card["index"], card["uuid"]) for card in target["cards"] if card["node_id"] == "self"],
-                    task_age_seconds=target["task_age_seconds"],
-                ),
-                run=run,
+        try:
+            plan = await service.in_domain(
+                service.prepare_operator_return, actor, lease_id, reason=reason, idempotency_key=key,
             )
-            # A cluster node's processes are its scheduler's to end.
-            outcomes += [
-                {"pid": item["pid"], "executable": item["executable"], "result": "skipped",
-                 "detail": "集群节点上的进程由调度器管理"}
-                for item in elsewhere
-            ]
-            stopped += [{**item, "server_id": server_id} for item in outcomes]
-        if stopped:
-            await service.in_domain(service.record_process_stop, actor, lease_id, stopped)
-        released = await service.in_domain(
-            service.release_lease,
-            actor,
-            lease_id,
-            reason=reason,
-            idempotency_key=key,
-            operator_override=True,
-            stopped_processes=stopped,
-        )
-        if endpoints:
-            # So the App sees the cards free now, not at the next cycle.
-            await shared_collector.collect_selected(service, endpoints)
+            if isinstance(plan, dict):
+                return plan
+            run = sealed_runner(shared_collector.control_dir)
+            stopped = list(plan.skipped)
+            endpoints = []
+            for server_id, target in plan.targets.items():
+                endpoint = await service.in_domain(service.collector_endpoint, server_id)
+                endpoints.append(endpoint)
+                outcomes = await stop_processes(endpoint, target, run=run)
+                stopped.extend({**item, "server_id": server_id} for item in outcomes)
+            released = await service.in_domain(service.finish_operator_return, lease_id, stopped)
+        except BaseException:
+            # The domain executor serializes this behind any interrupted prepare
+            # or commit. A missing row means no stop was claimed or it committed.
+            await asyncio.shield(service.in_domain(service.interrupt_operator_returns, lease_id))
+            raise
+        await shared_collector.collect_selected(service, endpoints)
         return released
 
     @app.post("/api/v2/endpoints/{endpoint_id}/leases/{lease_id}/release-empty")

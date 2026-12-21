@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import shlex
+import random
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -120,19 +120,19 @@ class FakeServers:
         with queue.lock():
             queue.tick()
 
-    async def run(self, endpoint, command: str) -> RawSSHResult:  # type: ignore[no-untyped-def]
+    async def run(self, endpoint, command: str, stdin_data: bytes) -> RawSSHResult:  # type: ignore[no-untyped-def]
         if endpoint.id in self.away:
             return RawSSHResult(255, "", "ssh: connect to host port 22: Operation timed out")
         host = self.host(endpoint.id)
-        if "runner.py.tmp" in command:
-            assert job_runner.RUNNER_VERSION in command
+        if command == job_runner.install_command(endpoint.id):
+            assert stdin_data == job_runner.RUNNER_SOURCE
             self.installs += 1
             host.installed = True
             return RawSSHResult(0, "installed\n", "")
         if not host.installed:
             return RawSSHResult(0, '{"error": "needs_install"}', "")
-        encoded = shlex.split(command.strip().splitlines()[-1])[-1]
-        payload = queue_runner.decode_payload(encoded)
+        assert command == job_runner.sync_command(endpoint.id)
+        payload = json.loads(stdin_data)
         for spec in payload.get("put", []):
             # The server's own paths, kept under this test's directory.
             spec["cwd"] = str(host.root / "fs" / (spec.get("cwd") or "home").lstrip("/"))
@@ -201,6 +201,21 @@ def sweep(count: int, **extra) -> list[dict]:  # type: ignore[no-untyped-def]
 
 def at(value: str) -> datetime:
     return datetime.fromisoformat(value)
+
+
+def test_one_sync_hands_over_every_changed_job_even_above_the_ssh_argument_limit(queue) -> None:
+    queue.cards(1)
+    jobs = sweep(12)
+    rng = random.Random(83)
+    for job in jobs:
+        job["command"] += " --label 训练 --config " + rng.randbytes(8_000).hex()
+    assert len(queue.submit(*jobs)["jobs"]) == len(jobs)
+    queue.dispatch()
+    remote = queue_runner.Queue(queue.fake.root("endpoint-a"), queue.fake.host())
+    assert [item["command"] for item in queue.fake.started()] == [jobs[0]["command"]]
+    pending = sorted(remote.pending().values(), key=lambda job: job["order"])
+    assert [item["command"] for item in pending] == [job["command"] for job in jobs[1:]]
+    assert queue.service.queue_payload("endpoint-a")["payload"]["put"] == []
 
 
 def test_single_card_jobs_run_side_by_side_and_the_next_takes_a_freed_card(queue) -> None:  # type: ignore[no-untyped-def]

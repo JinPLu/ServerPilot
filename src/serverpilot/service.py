@@ -17,10 +17,10 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 from pydantic import ValidationError
-from sqlalchemy import Integer, and_, cast, delete, func, or_, select, text
+from sqlalchemy import Integer, Select, and_, case, cast, delete, func, or_, select, text
 from sqlalchemy.orm import Session
 
 from serverpilot import SCHEMA_VERSION, __version__, retention
@@ -31,12 +31,11 @@ from serverpilot.config import (
     InventoryConfig,
     stale_after_seconds,
 )
-from serverpilot.database import Database
+from serverpilot.database import Database, search_key
 from serverpilot.freshness import Freshness, freshness_of
 from serverpilot.job_planner import Estimate, QueuedJob
 from serverpilot.job_planner import Server as PlannedServer
 from serverpilot.job_planner import estimate as estimate_jobs
-from serverpilot.job_runner import PAYLOAD_BUDGET_BYTES
 from serverpilot.job_runner import log_name as job_log_name
 from serverpilot.job_runner import parse_progress as parse_job_progress
 from serverpilot.keepalive_protocol import KeepaliveTargets
@@ -59,6 +58,7 @@ from serverpilot.models import (
     LeaseEndpointCommitment,
     LeaseResource,
     NodeObservationState,
+    OperatorReturn,
     ProcessObservation,
     Project,
     ProviderState,
@@ -71,6 +71,7 @@ from serverpilot.models import (
     TelemetrySnapshot,
     WorkloadBinding,
 )
+from serverpilot.process_stop import Card, StopPlan, StopTarget
 from serverpilot.schemas import (
     CollectorSettingsUpdate,
     EndpointCreate,
@@ -111,6 +112,7 @@ QUEUE_LEASE_OWNER_PREFIX = "queue:"
 QUEUE_PROJECT_ID = "serverpilot-queue"
 #: How long an ended job stays in the views.
 JOB_RECENT_SECONDS = 60 * 60 * 24
+JobHistoryFilter = Literal["all", "succeeded", "failed", "other"]
 ETA_SAMPLE_DAYS = 30
 ETA_MIN_SAMPLES = 50
 RETRY_MIN_SECONDS = 60
@@ -162,6 +164,12 @@ class BrokerError(RuntimeError):
         self.message = message
         self.status_code = status_code
         self.details = details or {}
+
+
+@dataclass(frozen=True, slots=True)
+class OperatorReturnPlan:
+    targets: dict[str, StopPlan]
+    skipped: list[dict[str, Any]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -1159,6 +1167,7 @@ class BrokerService:
         )
         settled: list[str] = []
         for lease in leases:
+            self._require_available_lease(lease)
             before = self._lease_dict(session, lease)
             reason = "server deleted while unreachable"
             active = session.scalars(
@@ -2225,13 +2234,14 @@ class BrokerService:
         return {
             "id": lease.id,
             "allocations": allocations,
+            "return_pending": lease.pending_return is not None,
             "actor_id": lease.actor_id,
             "project_id": lease.project_id,
             "kind": lease.kind,
             "state": lease.state,
             "gpu_ids": [resource.gpu_id for resource in active_resources],
             "absent_gpu_ids": absent_gpu_ids,
-            "resources": executable_resources,
+            "resources": [] if lease.pending_return else executable_resources,
             "issued_at": _iso(lease.issued_at),
             "resource_epoch": lease.resource_epoch,
             "owner_session_id": lease.owner_session_id,
@@ -4270,7 +4280,7 @@ class BrokerService:
         endpoint_id: str | None = None,
         state: str | None = None,
         only_available: bool = False,
-        include_jobs: bool = True,
+        job_scope: Literal["none", "active", "recent"] = "recent",
     ) -> dict[str, Any]:
         def operation(session: Session) -> dict[str, Any]:
             now = utcnow()
@@ -5171,9 +5181,11 @@ class BrokerService:
                 "leases": visible_lease_payloads,
                 "pending_allocations": pending_allocations,
                 "jobs": [
-                    view for view in self._job_views(session, now, order=queue_order).values()
+                    view for view in self._listed_jobs(
+                        session, actor, now, active_only=job_scope == "active", order=queue_order
+                    )
                     if endpoint_id is None or view["server_id"] in visible_ids
-                ] if include_jobs else [],
+                ] if job_scope != "none" else [],
                 "host_capacity": host_capacity_payloads,
                 "resource_usage_revision": resource_usage_revision,
                 "freshness_seconds": self.collector.stale_after_seconds,
@@ -5189,8 +5201,10 @@ class BrokerService:
     def control_plane_state(
         self,
         actor: ActorContext,
+        *,
+        include_history: bool = True,
     ) -> dict[str, Any]:
-        snapshot = self.snapshot(actor)
+        snapshot = self.snapshot(actor, job_scope="recent" if include_history else "active")
         data = snapshot["data"]
         current_keys = (
             "summary",
@@ -5214,8 +5228,6 @@ class BrokerService:
                 return (
                     item.get("actor_id") == actor.id or item.get("project_id") in actor.project_ids
                 )
-
-            current["jobs"] = [job for job in current["jobs"] if visible_project_item(job)]
 
             current["leases"] = [
                 lease for lease in current["leases"] if visible_project_item(lease)
@@ -5246,7 +5258,7 @@ class BrokerService:
     # monitor.  Keeping them here avoids a second scheduler state path in the
     # REST/MCP adapters while retaining the compatibility GPU endpoints.
     def list_endpoints(self, actor: ActorContext) -> dict[str, Any]:
-        snapshot = self.snapshot(actor)
+        snapshot = self.snapshot(actor, job_scope="none")
         return {**snapshot, "data": snapshot["data"]["endpoints"]}
 
     def list_gpus(
@@ -5260,6 +5272,7 @@ class BrokerService:
     ) -> dict[str, Any]:
         snapshot = self.snapshot(
             actor,
+            job_scope="none",
             state=state,
             endpoint_id=endpoint_id,
             only_available=only_available,
@@ -6298,6 +6311,8 @@ class BrokerService:
             )
         ).all()
         for lease in leases:
+            if lease.pending_return:
+                continue
             bindings = session.scalars(
                 select(WorkloadBinding).where(WorkloadBinding.lease_id == lease.id)
             ).all()
@@ -6506,6 +6521,7 @@ class BrokerService:
         ))
         if lease is None:
             return None
+        self._require_available_lease(lease)
         count = self._lease_card_count(session, lease)
         mine = self._can_manage_lease(actor, lease)
         if mine and count == request_data.constraints.gpu_count:
@@ -6545,6 +6561,7 @@ class BrokerService:
                 )
             if lease is None:
                 return None
+            self._require_available_lease(lease)
             return {
                 "lease_id": lease.id,
                 "mine": self._can_manage_lease(actor, lease),
@@ -6590,6 +6607,7 @@ class BrokerService:
         if lease is None or lease.kind != "workload":
             raise BrokerError("lease_not_found", "no such lease", status_code=404)
         if self._can_manage_lease(actor, lease):
+            self._require_available_lease(lease)
             return lease
         takeovers = session.scalars(select(AuditEvent).where(
             AuditEvent.resource_type == "lease",
@@ -6624,6 +6642,7 @@ class BrokerService:
             )
             if lease is None or lease.kind != "workload" or lease.state in TERMINAL_LEASE_STATES:
                 raise BrokerError("lease_not_found", "no lease to take over", status_code=404)
+            self._require_available_lease(lease)
             unclaimed = lease.owner_session_id is None
             if not unclaimed and lease.project_id != project_id and not force:
                 raise BrokerError(
@@ -7603,16 +7622,51 @@ class BrokerService:
                 estimates[item.job_id] = item
         return estimates
 
+    @staticmethod
+    def _visible_jobs(actor: ActorContext) -> Select[tuple[Job]]:
+        query = select(Job)
+        if not actor.is_admin:
+            query = query.where(or_(Job.actor_id == actor.id, Job.project_id.in_(actor.project_ids)))
+        return query
+
+    def _listed_jobs(
+        self, session: Session, actor: ActorContext, now: datetime, *,
+        active_only: bool = False, project_id: str | None = None, order: list[Job] | None = None,
+    ) -> list[dict[str, Any]]:
+        query = self._visible_jobs(actor)
+        if project_id is not None:
+            query = query.where(Job.project_id == project_id)
+        window = Job.ended_at.is_(None)
+        if not active_only:
+            window = or_(window, Job.ended_at >= now - timedelta(seconds=JOB_RECENT_SECONDS))
+        jobs = session.scalars(query.where(window).order_by(Job.sequence)).all()
+        return list(self._job_views(session, now, jobs=jobs, order=order).values()) if jobs else []
+
+    def _job_record(self, job: Job, planned: Estimate | None = None) -> dict[str, Any]:
+        """Fields shared by the queue and results, with no dependency or scheduling queries."""
+
+        return {
+            "job_id": job.id, "task": job.task_ref, "project_id": job.project_id,
+            "actor_id": job.actor_id, "batch_id": job.batch_id, "state": job.state,
+            "command": job.command, "cwd": job.cwd,
+            "gpu_min": job.gpu_min, "gpu_max": job.gpu_max,
+            "gpu_count": job.gpu_count or (planned.gpu_count if planned else job.gpu_min),
+            "duration_seconds": job.duration_seconds,
+            "server_group_id": job.server_group_id,
+            "server_id": self._job_server(job) or job.pinned_endpoint_id,
+            "submitted_at": _iso(job.submitted_at), "started_at": _iso(job.started_at),
+            "ended_at": _iso(job.ended_at),
+            "exit_code": job.exit_code, "end_reason": job.end_reason,
+            "log_path": job.log_path, "lease_id": job.lease_id,
+            "attempt": job.attempts + (0 if job.ended_at is not None else 1),
+            "retries": job.retries,
+        }
+
     def _job_views(
-        self, session: Session, now: datetime, *, order: list[Job] | None = None,
-        jobs: Iterable[Job] | None = None,
+        self, session: Session, now: datetime, *, jobs: Iterable[Job], order: list[Job] | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Project only the requested rows, keeping queue positions and estimates global."""
 
-        if jobs is None:
-            jobs = session.scalars(select(Job).where(or_(
-                Job.ended_at.is_(None), Job.ended_at >= now - timedelta(seconds=JOB_RECENT_SECONDS),
-            )).order_by(Job.sequence)).all()
         if order is None:
             order = self._queue_order(session)
         estimates = self._job_estimates(session, order, now)
@@ -7632,34 +7686,20 @@ class BrokerService:
             elif started is not None and duration and job.ended_at is None:
                 progress = round(min((now - started).total_seconds() / duration, 1.0), 4)
             predecessors = self._job_predecessors(session, job)
-            server = self._job_server(job) or job.pinned_endpoint_id
             view: dict[str, Any] = {
-                "job_id": job.id, "task": job.task_ref, "project_id": job.project_id,
-                "actor_id": job.actor_id, "batch_id": job.batch_id, "state": job.state,
-                "command": job.command, "cwd": job.cwd,
-                "gpu_min": job.gpu_min, "gpu_max": job.gpu_max,
-                "gpu_count": job.gpu_count or (planned.gpu_count if planned else job.gpu_min),
-                "duration_seconds": duration,
-                "server_group_id": job.server_group_id,
-                "server_id": server,
-                "submitted_at": _iso(job.submitted_at), "started_at": _iso(started),
-                "ended_at": _iso(job.ended_at),
+                **self._job_record(job, planned),
                 "expected_start": _iso(expected_start),
                 "expected_end": _iso(expected_start + timedelta(seconds=duration))
                 if expected_start is not None and duration else None,
                 "progress": progress,
                 "reported_progress": job.reported_progress,
                 "progress_label": job.reported_progress_text,
-                "exit_code": job.exit_code, "end_reason": job.end_reason,
-                "log_path": job.log_path, "lease_id": job.lease_id,
                 "after": [other.task_ref for other in predecessors],
                 "waiting_for": [
                     other.task_ref for other in predecessors if other.state != "succeeded"
                 ] if job.state == "queued" else [],
-                "attempt": job.attempts + (0 if job.ended_at is not None else 1),
-                "retries": job.retries,
             }
-            if job.ended_at is None and server is not None:
+            if job.ended_at is None and (server := view["server_id"]) is not None:
                 # When this Mac last heard from that server's queue; the queue
                 # runs on whether or not it has heard since.
                 view["synced_at"] = _iso(synced.get(server))
@@ -7706,9 +7746,47 @@ class BrokerService:
         return queue
 
     def jobs(self, actor: ActorContext, project_id: str | None = None) -> list[dict[str, Any]]:
-        def operation(session: Session) -> list[dict[str, Any]]:
-            views = self._job_views(session, utcnow()).values()
-            return [view for view in views if project_id is None or view["project_id"] == project_id]
+        return self._read(lambda session: self._listed_jobs(session, actor, utcnow(), project_id=project_id))
+
+    def job_history(
+        self, actor: ActorContext, *, page: int, page_size: int, outcome: JobHistoryFilter, search: str,
+    ) -> dict[str, Any]:
+        """Read counts and one page from the same 24-hour window, newest first."""
+
+        def operation(session: Session) -> dict[str, Any]:
+            # sqlite3 does not start a transaction for SELECTs. Keep counts and
+            # rows consistent even when a server reports a finish mid-request.
+            session.execute(text("BEGIN"))
+            recent = self._visible_jobs(actor).where(
+                Job.ended_at >= utcnow() - timedelta(seconds=JOB_RECENT_SECONDS)
+            )
+            category = case(
+                (Job.state == "succeeded", "succeeded"),
+                (Job.state.in_(("failed", "lost")), "failed"),
+                else_="other",
+            )
+            counts = {"succeeded": 0, "failed": 0, "other": 0}
+            counts.update(session.execute(recent.with_only_columns(category, func.count()).group_by(category)).all())
+            counts["all"] = sum(counts.values())
+
+            matches = recent if outcome == "all" else recent.where(category == outcome)
+            needle = search_key(search.strip())
+            total = counts[outcome]
+            if needle:
+                matches = matches.where(or_(
+                    func.instr(func.search_key(Job.task_ref), needle) > 0,
+                    func.instr(func.search_key(Job.project_id), needle) > 0,
+                ))
+                total = session.scalar(matches.with_only_columns(func.count())) or 0
+            number = min(page, max(1, (total + page_size - 1) // page_size))
+            rows = session.scalars(
+                matches.order_by(Job.ended_at.desc(), Job.sequence.desc())
+                .offset((number - 1) * page_size).limit(page_size)
+            )
+            return {
+                "jobs": [self._job_record(job) for job in rows],
+                "counts": counts, "total": total, "page": number, "page_size": page_size,
+            }
 
         return self._read(operation)
 
@@ -8010,7 +8088,8 @@ class BrokerService:
             endpoint = session.get(Endpoint, server_id)
             state = session.get(ServerQueue, server_id)
             totals = self._server_card_totals(session)
-            positions = {job.id: index + 1 for index, job in enumerate(self._queue_order(session))}
+            queue_order = self._queue_order(session)
+            positions = {job.id: index + 1 for index, job in enumerate(queue_order)}
             put: list[dict[str, Any]] = []
             hashes: dict[str, str] = {}
             order: dict[str, int] = {}
@@ -8018,7 +8097,6 @@ class BrokerService:
             stop: list[str] = []
             skip: dict[str, str] = {}
             adopt: list[dict[str, Any]] = []
-            budget = PAYLOAD_BUDGET_BYTES
             for job in session.scalars(select(Job).where(
                 Job.ended_at.is_(None), Job.endpoint_id == server_id,
             ).order_by(Job.sequence)).all():
@@ -8040,9 +8118,7 @@ class BrokerService:
                     spec = self._queue_spec(session, job, endpoint, positions.get(job.id, 0))
                     order[job.id] = spec["order"]
                     digest = self._spec_hash(spec)
-                    size = len(json_dump(spec))
-                    if job.delivered_hash != digest and (not put or size <= budget):
-                        budget -= size
+                    if job.delivered_hash != digest:
                         put.append(spec)
                         hashes[job.id] = digest
                         if job.delivered_hash is None:
@@ -8064,7 +8140,7 @@ class BrokerService:
                         ],
                         "started": started.timestamp() if started else None,
                     })
-            need = self._queue_needs(session).get(server_id, {"want": 0, "idle": 0, "busy": 0})
+            need = self._queue_needs(session, order=queue_order).get(server_id, {"want": 0, "idle": 0, "busy": 0})
             cards: list[dict[str, Any]] = []
             for lease in session.scalars(select(Lease).where(
                 Lease.state.in_(ACTIVE_LEASE_STATES), Lease.kind == "workload",
@@ -8479,7 +8555,7 @@ class BrokerService:
 
         # The snapshot still reserves cards for queued jobs. Capacity needs
         # neither the commands and estimates nor the last day's history.
-        snap = self.snapshot(actor, include_jobs=False)
+        snap = self.snapshot(actor, job_scope="none")
         data = snap["data"]
         now = _external_datetime(snap.get("server_time")) or utcnow()
         freshness_seconds = int(data.get("freshness_seconds") or self.collector.stale_after_seconds)
@@ -9658,6 +9734,13 @@ class BrokerService:
 
         return self._write(operation)
 
+    @staticmethod
+    def _require_available_lease(lease: Lease) -> None:
+        if lease.pending_return:
+            raise BrokerError(
+                "lease_return_pending", "the operator is returning this task; wait for confirmation", status_code=409,
+            )
+
     def _release_target(
         self, session: Session, actor: ActorContext, lease_id: str, *,
         reason: str, idempotency_key: str | None, operator_override: bool,
@@ -9688,78 +9771,108 @@ class BrokerService:
         if not self._can_manage_lease(actor, lease) and not operator_override:
             raise BrokerError("lease_forbidden", "cannot release another agent's lease", status_code=403)
         self._refuse_queue_held(actor, lease)
+        self._require_available_lease(lease)
+        if idempotency_key is not None and session.scalar(select(OperatorReturn.lease_id).where(
+            OperatorReturn.actor_id == actor.id, OperatorReturn.key == idempotency_key,
+        )):
+            raise BrokerError(
+                "idempotency_conflict", "this key is already returning another lease", status_code=409,
+            )
         if lease.state in TERMINAL_LEASE_STATES:
             raise BrokerError("lease_already_released", "this lease has already ended", status_code=409)
         return lease
 
-    def lease_process_targets(
+    def prepare_operator_return(
         self, actor: ActorContext, lease_id: str, *, reason: str, idempotency_key: str,
-    ) -> dict[str, dict[str, Any]]:
-        """What returning this task in the App ends, by server.
+    ) -> OperatorReturnPlan | dict[str, Any]:
+        """Give out a stop plan once, or return the committed response."""
 
-        The processes the collector last saw on the cards the task still
-        holds, each with the identity it must still have on the server before
-        anything is sent to it, and the task's cards and age there. A process
-        the collector could not name -- no user, the driver's own placeholder
-        for a name -- is a PID from another namespace, usually the host behind
-        a container, and is found again by its cards rather than its PID. A
-        keepalive lease is ServerPilot's own hold and is never a task to end.
-        """
-
-        def operation(session: Session) -> dict[str, dict[str, Any]]:
+        def operation(session: Session) -> OperatorReturnPlan | dict[str, Any]:
             lease = self._release_target(
                 session, actor, lease_id, reason=reason, idempotency_key=idempotency_key, operator_override=True,
             )
-            if not isinstance(lease, Lease) or lease.kind != "workload":
-                return {}
+            if isinstance(lease, dict):
+                return lease
             now = utcnow()
-            issued = _as_utc(lease.issued_at) or now
-            servers: dict[str, dict[str, Any]] = {}
-            for resource in session.scalars(select(LeaseResource).where(
-                LeaseResource.lease_id == lease.id, LeaseResource.active.is_(True)
-            )).all():
-                gpu = session.get(GPUDevice, resource.gpu_id)
-                processes = self._current_processes(session, resource.gpu_id, now)
+            age = (now - (_as_utc(lease.issued_at) or now)).total_seconds()
+            provider = self._plugin_allocation_payload(session, lease)
+            plan = OperatorReturnPlan({}, [])
+            seen = set()
+            for gpu in session.scalars(select(GPUDevice).join(LeaseResource).where(
+                LeaseResource.lease_id == lease.id, LeaseResource.active.is_(True),
+            )):
+                processes = self._current_processes(session, gpu.id, now)
                 if not processes:
                     continue
-                here = servers.setdefault(gpu.endpoint_id, {
-                    "processes": {}, "cards": [], "task_age_seconds": (now - issued).total_seconds(),
-                })
-                here["cards"].append({"index": gpu.gpu_index, "uuid": gpu.gpu_uuid, "node_id": gpu.node_id})
+                direct = not provider and gpu.node_id == "self"
+                if direct:
+                    target = plan.targets.setdefault(gpu.endpoint_id, StopPlan(task_age_seconds=age))
+                    target.cards.append(Card(gpu.gpu_index, gpu.gpu_uuid))
                 for process in processes:
-                    here["processes"][(process.pid, process.boot_id)] = {
-                        "pid": process.pid,
-                        "boot_id": process.boot_id,
-                        "started_at": _as_utc(process.process_started_at),
-                        "executable": process.executable,
-                        "node_id": gpu.node_id,
-                        "named": process.username is not None,
-                    }
-            return {
-                server: {**here, "processes": list(here["processes"].values())}
-                for server, here in servers.items()
-            }
+                    identity = (gpu.endpoint_id, gpu.node_id, process.pid, process.boot_id)
+                    if identity in seen:
+                        continue
+                    seen.add(identity)
+                    if not direct:
+                        plan.skipped.append({
+                            "server_id": gpu.endpoint_id, "pid": process.pid, "executable": process.executable,
+                            "result": "skipped", "detail": "集群节点上的进程由调度器管理",
+                        })
+                    elif process.username is None:
+                        # A driver PID outside the login namespace cannot be signalled by number.
+                        target.unseen.append((process.pid, process.executable))
+                    else:
+                        target.seen.append(StopTarget(
+                            process.pid, process.boot_id, _as_utc(process.process_started_at), process.executable,
+                        ))
+            if plan.targets:
+                lease.pending_return = OperatorReturn(actor_id=actor.id, key=idempotency_key, reason=reason.strip()[:500])
+                self._bump_revision(session, now)
+            elif not provider:
+                return self._commit_release(
+                    session, actor, lease, reason=reason, idempotency_key=idempotency_key, stopped_processes=plan.skipped,
+                )
+            return plan
 
-        return self._read(operation)
+        prepared = self._write(operation)
+        if isinstance(prepared, OperatorReturnPlan) and not prepared.targets:
+            # A scheduler owns stopping and releasing the entire allocation, outside the write lock.
+            return self.release_lease(
+                actor, lease_id, reason=reason, idempotency_key=idempotency_key,
+                operator_override=True, stopped_processes=prepared.skipped,
+            )
+        return prepared
 
-    def record_process_stop(
-        self, actor: ActorContext, lease_id: str, outcomes: list[dict[str, Any]]
-    ) -> None:
-        """Keep what returning a task did to its processes, apart from the release."""
+    def interrupt_operator_returns(self, lease_id: str | None = None) -> None:
+        """After a failed request or daemon restart, only new evidence can finish a return."""
 
         def operation(session: Session) -> None:
-            self._audit(
-                session,
-                actor_id=actor.id,
-                action="lease.processes_stopped",
-                resource_type="lease",
-                resource_id=lease_id,
-                result="success" if all(item["result"] != "failed" for item in outcomes) else "partial",
-                summary={"processes": outcomes},
-                now=utcnow(),
-            )
+            stmt = select(OperatorReturn)
+            if lease_id is not None:
+                stmt = stmt.where(OperatorReturn.lease_id == lease_id, OperatorReturn.recover_after.is_(None))
+            now = utcnow()
+            for pending in session.scalars(stmt):
+                pending.recover_after = now
 
         self._write(operation)
+
+    def _finish_operator_return(
+        self, session: Session, lease: Lease, pending: OperatorReturn, outcomes: list[dict[str, Any]] | None,
+    ) -> dict[str, Any]:
+        actor = ActorContext(id=pending.actor_id, role="operator", project_ids=frozenset())
+        return self._commit_release(
+            session, actor, lease, reason=pending.reason, idempotency_key=pending.key,
+            stopped_processes=outcomes, recovered=outcomes is None,
+        )
+
+    def finish_operator_return(self, lease_id: str, outcomes: list[dict[str, Any]]) -> dict[str, Any]:
+        def operation(session: Session) -> dict[str, Any]:
+            lease = session.get(Lease, lease_id)
+            if lease is None or not lease.pending_return or lease.pending_return.recover_after is not None:
+                raise BrokerError("lease_return_pending", "return must be confirmed by observation", status_code=409)
+            return self._finish_operator_return(session, lease, lease.pending_return, outcomes)
+
+        return self._write(operation)
 
     def release_lease(
         self,
@@ -9793,53 +9906,73 @@ class BrokerService:
             lease = target(session)
             if isinstance(lease, dict):
                 return lease
-            now = utcnow()
-            revision = self._bump_revision(session, now)
-            before = self._lease_dict(session, lease)
-            lease.state = "RELEASED"
-            lease.released_at = now
-            lease.release_reason = reason.strip()[:500]
-            returned = session.scalars(
-                select(LeaseResource).where(
-                    LeaseResource.lease_id == lease.id, LeaseResource.active.is_(True)
-                )
-            ).all()
-            for resource in returned:
-                resource.active = False
-                resource.released_at = now
-            if not self._plugin_allocation_payload(session, lease):
-                self._sync_direct_allocations(session, lease, [], now)
-            event = self._audit(
-                session,
-                actor_id=actor.id,
-                action="lease.released",
-                resource_type="lease",
-                resource_id=lease.id,
-                result="success",
-                before=before,
-                after=self._lease_dict(session, lease),
-                summary={"reason": lease.release_reason},
-                now=now,
+            return self._commit_release(
+                session, actor, lease, reason=reason, idempotency_key=idempotency_key, stopped_processes=stopped_processes,
             )
-            result = {
-                "event_id": event.id,
-                "snapshot_revision": revision,
-                "lease": self._lease_dict(session, lease),
-            }
-            if stopped_processes is not None:
-                result["stopped_processes"] = stopped_processes
-            if idempotency_key is not None:
-                self._remember_idempotency(
-                    session,
-                    actor=actor,
-                    action="lease.release",
-                    key=idempotency_key,
-                    response=result,
-                    now=now,
-                )
-            return result
 
         return self._write(operation)
+
+    def _commit_release(
+        self, session: Session, actor: ActorContext, lease: Lease, *, reason: str, idempotency_key: str | None,
+        stopped_processes: list[dict[str, Any]] | None, recovered: bool = False,
+    ) -> dict[str, Any]:
+        """Commit the stop audit, lease, resources and replay response together."""
+
+        now = utcnow()
+        revision = self._revision(session) if recovered else self._bump_revision(session, now)
+        before = self._lease_dict(session, lease)
+        lease.pending_return = None
+        if stopped_processes:
+            self._audit(
+                session, actor_id=actor.id, action="lease.processes_stopped", resource_type="lease",
+                resource_id=lease.id, now=now, summary={"processes": stopped_processes},
+                result="partial" if any(item["result"] == "failed" for item in stopped_processes) else "success",
+            )
+        lease.state = "RELEASED"
+        lease.released_at = now
+        lease.release_reason = reason.strip()[:500]
+        returned = session.scalars(
+            select(LeaseResource).where(
+                LeaseResource.lease_id == lease.id, LeaseResource.active.is_(True)
+            )
+        ).all()
+        for resource in returned:
+            resource.active = False
+            resource.released_at = now
+        if not self._plugin_allocation_payload(session, lease):
+            self._sync_direct_allocations(session, lease, [], now)
+        after = self._lease_dict(session, lease)
+        event = self._audit(
+            session,
+            actor_id=actor.id,
+            action="lease.released",
+            resource_type="lease",
+            resource_id=lease.id,
+            result="success",
+            before=before,
+            after=after,
+            summary={"reason": lease.release_reason, "recovered_after_interruption": recovered},
+            now=now,
+        )
+        result = {
+            "event_id": event.id,
+            "snapshot_revision": revision,
+            "lease": after,
+        }
+        if recovered:
+            result["recovered_after_interruption"] = True
+        if stopped_processes is not None:
+            result["stopped_processes"] = stopped_processes
+        if idempotency_key is not None:
+            self._remember_idempotency(
+                session,
+                actor=actor,
+                action="lease.release",
+                key=idempotency_key,
+                response=result,
+                now=now,
+            )
+        return result
 
     def _manual_release_verdict(
         self,
@@ -9901,6 +10034,9 @@ class BrokerService:
                 "message": "only a workload or keepalive lease that still holds GPUs can be cleared here",
                 "details": {"lease_kind": lease.kind, "lease_state": lease.state},
             }
+        if lease.pending_return:
+            return {"allowed": False, "blocked_reason": "lease_return_pending",
+                    "message": "the operator is returning this task; wait for confirmation", "details": {}}
         if self._held_for_queue(lease):
             # A server's queue may start a job on these at any moment, even
             # while this Mac cannot see it; cancelling the job is the way.
@@ -10623,6 +10759,34 @@ class BrokerService:
         if payload is not None:
             releases.append(payload)
 
+    def _return_confirmed_idle(
+        self, session: Session, pending: OperatorReturn, now: datetime,
+    ) -> bool:
+        """Never infer success from silence or from a probe predating the interruption."""
+
+        since = _as_utc(pending.recover_after)
+        if since is None:
+            return False  # The original request may still be sending signals.
+        cards = session.scalars(select(GPUDevice).join(LeaseResource).where(
+            LeaseResource.lease_id == pending.lease_id, LeaseResource.active.is_(True),
+        )).all()
+        cutoff = max(since, now - timedelta(seconds=self.collector.stale_after_seconds))
+        for card in cards:
+            if not card.present or self._current_processes(session, card.id, now):
+                return False
+            node = session.get(NodeObservationState, (card.endpoint_id, card.node_id))
+            telemetry = session.get(TelemetryCurrent, card.id)
+            observed = _as_utc(telemetry.observed_at) if telemetry else None
+            if (not node or node.error_code or not observed or observed < cutoff
+                    or observed != _as_utc(node.last_success_at)
+                    or _as_utc(telemetry.collected_at) != _as_utc(node.last_attempt_at)):
+                return False
+        for endpoint_id in {card.endpoint_id for card in cards}:
+            latest = self._endpoint_freshness(session, endpoint_id, now)
+            if latest.error_code or not latest.observed_at or latest.observed_at < cutoff:
+                return False
+        return bool(cards)
+
     def _reconcile_leases(
         self, session: Session, now: datetime, *, actor_id: str
     ) -> list[dict[str, str]]:
@@ -10632,6 +10796,10 @@ class BrokerService:
         leases = session.scalars(select(Lease).where(Lease.state.in_(ACTIVE_LEASE_STATES))).all()
         plugin_releases: list[dict[str, str]] = []
         for lease in leases:
+            if lease.pending_return:
+                if self._return_confirmed_idle(session, lease.pending_return, now):
+                    self._finish_operator_return(session, lease, lease.pending_return, None)
+                continue
             if lease.kind == "keepalive":
                 # Keepalive is durable controller ownership, not a timed user
                 # workload. Current worker liveness is projected separately as

@@ -14,19 +14,16 @@ fixed shell text built here, as the SSH login account:
   sync says so rather than running something it does not know.
 
 These are still the only commands ServerPilot runs on a user's behalf, and
-only for jobs handed to its queue. A job's command travels inside the base64
-payload, so no shell here or there parses it; on the server it runs with
+only for jobs handed to its queue. A job's command travels in JSON on stdin,
+so no shell here or there parses it; on the server it runs with
 ``bash -l`` in its working directory.
 """
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 import re
-import shlex
-import zlib
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -35,16 +32,15 @@ from serverpilot.adapters import RawSSHResult, run_sealed_ssh
 from serverpilot.config import SSH_BUDGETS, EndpointConfig
 from serverpilot.timeutil import json_dump
 
-Runner = Callable[[EndpointConfig, str], Awaitable[RawSSHResult]]
+Runner = Callable[[EndpointConfig, str, bytes], Awaitable[RawSSHResult]]
 
-RUNNER_SOURCE = Path(__file__).with_name("queue_runner.py").read_text(encoding="utf-8")
+RUNNER_SOURCE = Path(__file__).with_name("queue_runner.py").read_bytes()
 #: Which runner a server has, so an older one is replaced before it is used.
-RUNNER_VERSION = hashlib.sha256(RUNNER_SOURCE.encode()).hexdigest()[:16]
+RUNNER_VERSION = hashlib.sha256(RUNNER_SOURCE).hexdigest()[:16]
 QUEUE_ROOT = "$HOME/.serverpilot/queue"
 LOG_DIRECTORY = "serverpilot-logs"
-#: A remote command is one argument, which Linux caps at 128 KiB; new jobs
-#: past this much JSON wait for the next sync.
-PAYLOAD_BUDGET_BYTES = 60_000
+# The reply includes the entire unacknowledged journal, even after a long absence.
+MAX_QUEUE_REPLY_BYTES = 64 * 1024 * 1024
 
 _PYTHON = (
     'PY=""; for c in python3 /usr/bin/python3 /usr/local/bin/python3; do '
@@ -67,34 +63,29 @@ def log_name(job_id: str, task: str) -> str:
 
 
 def install_command(server_id: str) -> str:
-    encoded = base64.b64encode(RUNNER_SOURCE.encode()).decode()
     return "\n".join((
         "set -e",
         f"d={queue_directory(server_id)}",
         'mkdir -p "$d"',
-        f"printf '%s' {encoded} | base64 -d > \"$d/runner.py.tmp\"",
-        'mv "$d/runner.py.tmp" "$d/runner.py"',
+        'tmp=$(mktemp "$d/runner.py.XXXXXX")',
+        """trap 'rm -f "$tmp"' EXIT""",
+        'cat > "$tmp"',
+        f'[ "$(wc -c < "$tmp")" -eq {len(RUNNER_SOURCE)} ]',
+        'mv "$tmp" "$d/runner.py"',
         f"printf '%s' {RUNNER_VERSION} > \"$d/version\"",
         "echo installed",
     ))
 
 
-def sync_command(server_id: str, payload: dict[str, Any]) -> str:
-    # Every pass carries the full order as well as the bounded batch of specs.
-    # Compress both together, including the repeated job IDs, before base64.
-    encoded = base64.b64encode(zlib.compress(json_dump(payload).encode())).decode()
-    command = "\n".join((
+def sync_command(server_id: str) -> str:
+    return "\n".join((
         f"d={queue_directory(server_id)}",
-        'mkdir -p "$d"',
         _PYTHON,
         """if [ -z "$PY" ]; then printf '{"error": "no_python3"}'; exit 0; fi""",
         f'if [ "$(cat "$d/version" 2>/dev/null)" != {RUNNER_VERSION} ]; then '
         """printf '{"error": "needs_install"}'; exit 0; fi""",
-        f'exec "$PY" "$d/runner.py" sync "$d" {shlex.quote(encoded)}',
+        'exec "$PY" "$d/runner.py" sync "$d"',
     ))
-    if len(command.encode()) >= 128 * 1024:
-        raise JobRunnerError("the encoded queue update exceeds the remote command limit")
-    return command
 
 
 def parse_reply(stdout: str) -> dict[str, Any]:
@@ -157,20 +148,24 @@ def parse_progress(raw: str) -> tuple[float, str | None] | None:
 
 
 def sealed_runner(control_dir: Path) -> Runner:
-    async def run(endpoint: EndpointConfig, command: str) -> RawSSHResult:
+    async def run(endpoint: EndpointConfig, command: str, stdin_data: bytes) -> RawSSHResult:
         return await run_sealed_ssh(
             endpoint,
             remote_command=command,
             control_dir=control_dir,
             deadline_seconds=SSH_BUDGETS.probe_deadline_seconds,
             what="job queue",
+            stdin_data=stdin_data,
+            max_stdout_bytes=MAX_QUEUE_REPLY_BYTES,
         )
 
     return run
 
 
-async def _run(run: Runner, endpoint: EndpointConfig, command: str, what: str) -> str:
-    result = await run(endpoint, command)
+async def _run(run: Runner, endpoint: EndpointConfig, command: str, data: bytes, what: str) -> str:
+    result = await run(endpoint, command, data)
+    if result.stdout_truncated:
+        raise JobRunnerError(f"{what} failed: the queue reply exceeded {MAX_QUEUE_REPLY_BYTES} bytes")
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).strip().splitlines()
         raise JobRunnerError(f"{what} failed on the server: {detail[-1] if detail else f'exit {result.returncode}'}")
@@ -180,10 +175,12 @@ async def _run(run: Runner, endpoint: EndpointConfig, command: str, what: str) -
 async def sync(run: Runner, endpoint: EndpointConfig, server_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     """One sync with a server's queue, installing the runner first when it has none."""
 
-    reply = parse_reply(await _run(run, endpoint, sync_command(server_id, payload), "syncing the queue"))
+    command = sync_command(server_id)
+    data = json_dump(payload).encode()
+    reply = parse_reply(await _run(run, endpoint, command, data, "syncing the queue"))
     if reply.get("error") == "needs_install":
-        await _run(run, endpoint, install_command(server_id), "installing the queue")
-        reply = parse_reply(await _run(run, endpoint, sync_command(server_id, payload), "syncing the queue"))
+        await _run(run, endpoint, install_command(server_id), RUNNER_SOURCE, "installing the queue")
+        reply = parse_reply(await _run(run, endpoint, command, data, "syncing the queue"))
     if reply.get("error") == "no_python3":
         raise JobRunnerError("the server has no python3 to run its queue")
     if reply.get("error"):

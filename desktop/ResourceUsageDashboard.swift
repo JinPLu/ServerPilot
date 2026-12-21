@@ -5,8 +5,29 @@ import SwiftUI
 /// project hid exactly the thing a person came to read.
 struct ResourceUsageDashboard: View {
     @ObservedObject var store: BrokerStore
+    @State private var history = JobHistory()
+
+    private var historyRequest: JobHistory.Request? {
+        guard store.windowVisible, store.freshness == .fresh, store.canRefresh else { return nil }
+        return history.request(refreshedAt: store.lastUpdated)
+    }
 
     var body: some View {
+        let request = historyRequest
+        content.task(id: request) {
+            guard let request else { return }
+            if history.needsDebounce {
+                do { try await Task.sleep(for: .milliseconds(220)) } catch { return }
+            }
+            guard !Task.isCancelled, request == historyRequest else { return }
+            let response = await store.jobHistory(request.query)
+            guard !Task.isCancelled, request == historyRequest else { return }
+            history.receive(response, for: request)
+        }
+    }
+
+    @ViewBuilder
+    private var content: some View {
         let jobs = store.snapshot.jobsByState
         let leases = store.snapshot.taskLeases
             .sorted { ($0.issuedAt ?? "") > ($1.issuedAt ?? "") }
@@ -18,7 +39,11 @@ struct ResourceUsageDashboard: View {
             ProgressView("正在读取任务").frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if store.freshness == .failed {
             ContentUnavailableView("无法读取任务", systemImage: "wifi.exclamationmark")
-        } else if !hasLiveWork && jobs.history.jobs.isEmpty {
+        } else if !hasLiveWork && history.page == nil && !history.failed && historyRequest != nil {
+            ProgressView("正在读取作业结果").frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if !hasLiveWork && history.page == nil && store.freshness == .stale {
+            ContentUnavailableView("暂时无法读取作业结果", systemImage: "wifi.exclamationmark")
+        } else if !hasLiveWork && !history.failed && (history.page?.count(.all) ?? 0) == 0 {
             ContentUnavailableView(store.freshness == .stale ? "上次更新时没有任务" : "暂无任务", systemImage: "list.bullet.rectangle",
                                    description: Text("这里会显示进行中的任务和近 24 小时结束的作业。"))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -44,9 +69,23 @@ struct ResourceUsageDashboard: View {
                                 }
                             }
                         }
-                        if !jobs.history.jobs.isEmpty {
-                            JobHistorySection(snapshot: store.snapshot)
-                                .id("ended-jobs-section")
+                        if history.failed {
+                            HStack {
+                                let message = history.matchesQuery ? "更新失败，显示上次作业结果" : "无法读取作业结果"
+                                Label(message, systemImage: "exclamationmark.triangle")
+                                    .foregroundStyle(DesignTokens.warning)
+                                Button("重试") { history.retryPage() }
+                                    .buttonStyle(.link)
+                                    .disabled(store.freshness != .fresh)
+                            }
+                            .font(Typography.annotation)
+                        }
+                        if let page = history.page, page.count(.all) > 0 {
+                            JobHistorySection(
+                                snapshot: store.snapshot, history: $history, page: page,
+                                canRefresh: store.freshness == .fresh
+                            )
+                            .id("ended-jobs-section")
                         }
                     }
                     .padding(.horizontal, 24)
@@ -72,13 +111,13 @@ struct ResourceUsageDashboard: View {
             Text(parts.joined(separator: " · "))
                 .foregroundStyle(DesignTokens.mutedInk)
                 .help("服务器按顺序启动排队作业，这台 Mac 合盖或离线时仍会继续执行。")
-            if !jobs.history.jobs.isEmpty {
-                let failed = jobs.history.count(.failed)
+            if let page = history.page, page.count(.all) > 0 {
+                let failed = page.count(.failed)
                 Button {
                     proxy.scrollTo("ended-jobs-section", anchor: .top)
                 } label: {
                     HStack(spacing: 6) {
-                        Text("近 24 小时结束 \(jobs.history.jobs.count) 个")
+                        Text("近 24 小时结束 \(page.count(.all)) 个")
                         if failed > 0 { Text("· 失败 \(failed)").foregroundStyle(DesignTokens.danger) }
                         Image(systemName: "arrow.down")
                     }
@@ -233,10 +272,11 @@ private struct TaskCard: View {
                         .accessibilityLabel("所在服务器近 1 小时的 GPU 利用率")
                         .accessibilityValue(percentageLabel(serverTrend.current))
                     }
-                    Button(store.releasingLeaseIDs.contains(lease.id) ? "归还中" : "归还", action: release)
+                    let returning = lease.returnPending || store.releasingLeaseIDs.contains(lease.id)
+                    Button(returning ? "归还中" : "归还", action: release)
                         .buttonStyle(SecondaryActionButtonStyle())
-                        .disabled(!store.allowsMutations || store.releasingLeaseIDs.contains(lease.id))
-                        .help(store.allowsMutations ? (lease.allocations.contains { $0.releaseGranularity == "allocation" } ? "归还整个分配，提供方可能终止其中的程序" : "归还 GPU，并结束这个任务卡上的进程") : store.mutationUnavailableReason)
+                        .disabled(!store.allowsMutations || returning)
+                        .help(returnHelp)
                         .fixedSize()
                 }
                 ForEach(lease.allocations.filter { $0.releaseGranularity == "allocation" }) { allocation in
@@ -245,6 +285,15 @@ private struct TaskCard: View {
             }
         }
         .accessibilityElement(children: .contain)
+    }
+
+    private var returnHelp: String {
+        if lease.returnPending { return "正在确认归还结果，不会重复停止进程" }
+        if !store.allowsMutations { return store.mutationUnavailableReason }
+        if lease.allocations.contains(where: { $0.releaseGranularity == "allocation" }) {
+            return "归还整个分配，提供方可能终止其中的程序"
+        }
+        return "归还 GPU，并结束这个任务卡上的进程"
     }
 
     private func release() {

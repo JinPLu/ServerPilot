@@ -131,72 +131,24 @@ public struct JobRecord: Identifiable, Equatable, Sendable {
     }
 }
 
-/// Build the sidebar, live queue and recent results once per snapshot. The clock
-/// that advances running jobs never has to sort finished work.
+/// Only live work belongs in the snapshot shared by every window and menu.
 struct JobSections: Equatable, Sendable {
     let records: [JobRecord]
     let leaseIDs: Set<String>
     let running: [JobRecord]
     let queued: [JobRecord]
     let activeByID: [String: JobRecord]
-    let history: JobHistory
 
-    init(_ records: [JobRecord]) {
-        self.records = records
+    init(_ jobs: [JobRecord]) {
+        records = jobs.filter { !$0.hasEnded && ($0.isRunning || $0.isQueued) }
         leaseIDs = Set(records.compactMap(\.leaseID))
-        running = records.filter { !$0.hasEnded && $0.isRunning }
-        queued = records.filter { !$0.hasEnded && $0.isQueued }
+        running = records.filter(\.isRunning)
+        queued = records.filter(\.isQueued)
             .sorted { ($0.position ?? .max) < ($1.position ?? .max) }
-        activeByID = Dictionary((running + queued).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        history = JobHistory(ended: records.filter(\.hasEnded))
+        activeByID = Dictionary(records.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.records == rhs.records }
-}
-
-struct JobHistory: Equatable, Sendable {
-    enum Filter: CaseIterable, Sendable {
-        case all, succeeded, failed, other
-
-        init(state: String) {
-            switch state {
-            case "succeeded": self = .succeeded
-            case "failed", "lost": self = .failed
-            default: self = .other
-            }
-        }
-    }
-
-    struct Page {
-        static let size = 15
-        let rows: ArraySlice<JobRecord>
-        let number: Int
-        let pageCount: Int
-    }
-
-    let jobs: [JobRecord]
-    private let counts: [Filter: Int]
-
-    init(ended: [JobRecord]) {
-        jobs = ended.sorted { ($0.endedAt ?? .distantPast) > ($1.endedAt ?? .distantPast) }
-        counts = ended.reduce(into: [.all: ended.count]) { counts, job in
-            counts[Filter(state: job.state), default: 0] += 1
-        }
-    }
-
-    func count(_ filter: Filter) -> Int { counts[filter, default: 0] }
-
-    func page(_ requested: Int, filter: Filter, search: String) -> Page {
-        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        let matches = filter == .all && query.isEmpty ? jobs : jobs.filter { job in
-            (filter == .all || filter == Filter(state: job.state))
-                && (query.isEmpty || job.task.localizedStandardContains(query) || job.projectID.localizedStandardContains(query))
-        }
-        let pageCount = max(1, (matches.count + Page.size - 1) / Page.size)
-        let number = min(max(requested, 1), pageCount)
-        let start = (number - 1) * Page.size
-        return Page(rows: matches[start..<min(start + Page.size, matches.count)], number: number, pageCount: pageCount)
-    }
 }
 
 /// A server's timeline has one row per task and a bounded queue preview.

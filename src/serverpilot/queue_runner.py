@@ -14,8 +14,8 @@ The queue lives in that directory as plain files:
 
 Two commands work on it, always under one file lock:
 
-* ``sync DIR PAYLOAD`` is what the Mac runs over SSH while it can reach the
-  server: it hands over new jobs and their order, takes back jobs moved to
+* ``sync DIR`` reads one JSON update on stdin over SSH. The Mac hands over
+  new jobs and their order, takes back jobs moved to
   another server, stops cancelled ones, says which cards the queue may use, and
   reads back the events. It then takes one step of the queue itself and makes
   sure the loop below runs while there is work.
@@ -31,7 +31,6 @@ to ``serverpilot-logs/`` there, and a small ``sh`` around it that writes the exi
 code and the time it ended.
 """
 
-import base64
 import contextlib
 import fcntl
 import json
@@ -41,7 +40,6 @@ import subprocess
 import sys
 import time
 import traceback
-import zlib
 
 TICK_SECONDS = 5
 #: How long a stopped job gets to save and exit before it is killed.
@@ -148,7 +146,8 @@ class FileLock:
             self.handle = None
 
     def __enter__(self):
-        self.acquire()
+        if not self.acquire():
+            raise OSError("could not acquire queue lock")
         return self
 
     def __exit__(self, *exc):
@@ -179,14 +178,20 @@ class Queue:
     def __init__(self, root, host):
         self.root = root
         self.host = host
+        self._seq = None
         for name in ("pending", "running", "done"):
             os.makedirs(os.path.join(root, name), exist_ok=True)
 
     def path(self, *parts):
         return os.path.join(self.root, *parts)
 
+    @contextlib.contextmanager
     def lock(self):
-        return FileLock(self.path("lock"))
+        with FileLock(self.path("lock")):
+            # The loop and sync share the journal. Recover its sequence at most
+            # once per lock, even when one update ends thousands of jobs.
+            self._seq = None
+            yield
 
     def run_dir(self, run):
         return os.path.join(self.host.home(), ".serverpilot", "jobs", run)
@@ -216,20 +221,23 @@ class Queue:
         record = _read_json(self.path("done", job + ".json"))
         return record.get("state") if isinstance(record, dict) else None
 
-    def _last_seq(self):
+    def _last_seq(self, events):
         last = 0
         try:
             with open(self.path("seq")) as handle:
                 last = int(handle.read().strip() or 0)
         except (OSError, ValueError):
             pass
-        for event in self.events():
+        for event in events:
             last = max(last, int(event.get("seq", 0)))
         return last
 
     def emit(self, kind, job, **fields):
+        if self._seq is None:
+            self._seq = self._last_seq(self.events())
+        self._seq += 1
         event = dict(fields)
-        event.update(seq=self._last_seq() + 1, kind=kind, job=job)
+        event.update(seq=self._seq, kind=kind, job=job)
         with open(self.path("events.jsonl"), "a") as handle:
             handle.write(json.dumps(event, sort_keys=True) + "\n")
         with open(self.path("seq"), "w") as handle:
@@ -253,15 +261,16 @@ class Queue:
     def ack(self, upto):
         """Forget the events the Mac has read, keeping the count going."""
 
-        last = self._last_seq()
-        kept = [event for event in self.events() if int(event.get("seq", 0)) > upto]
+        events = self.events()
+        self._seq = self._last_seq(events)
+        kept = [event for event in events if int(event.get("seq", 0)) > upto]
         temporary = self.path("events.jsonl.tmp")
         with open(temporary, "w") as handle:
             for event in kept:
                 handle.write(json.dumps(event, sort_keys=True) + "\n")
         os.replace(temporary, self.path("events.jsonl"))
         with open(self.path("seq"), "w") as handle:
-            handle.write(str(last))
+            handle.write(str(self._seq))
 
     # ---- one step ----------------------------------------------------------------
 
@@ -501,21 +510,27 @@ def sync(root, payload, host):
         if payload.get("ack"):
             queue.ack(int(payload["ack"]))
         running = queue.running()
+        pending = queue.pending()
         for record in payload.get("adopt", []):
-            if record["job"] not in running:
+            job = record["job"]
+            if job not in running and job not in pending and queue.done_state(job) is None:
                 record = dict(record)
                 record.setdefault("stop", None)
                 record["announced"] = True
-                _write_json(queue.path("running", record["job"] + ".json"), record)
-        running = queue.running()
-        pending = queue.pending()
+                _write_json(queue.path("running", job + ".json"), record)
+                running[job] = record
         for spec in payload.get("put", []):
             job = spec["job"]
             if job in running or queue.done_state(job) is not None:
                 # It started or ended here already; the events say how.
                 continue
-            _write_json(queue.path("pending", job + ".json"), {key: spec[key] for key in SPEC_KEYS if key in spec})
-        pending = queue.pending()
+            update = {key: spec[key] for key in SPEC_KEYS if key in spec}
+            if job in pending:
+                # A lost reply can replay an older attempt after a local retry.
+                update["attempt"] = max(update["attempt"], pending[job]["attempt"])
+            if pending.get(job) != update:
+                _write_json(queue.path("pending", job + ".json"), update)
+                pending[job] = update
         for job, order in payload.get("order", {}).items():
             if job in pending and pending[job].get("order") != order:
                 pending[job]["order"] = order
@@ -525,14 +540,15 @@ def sync(root, payload, host):
                 kept.append(job)
             else:
                 _remove(queue.path("pending", job + ".json"))
+                pending.pop(job, None)
                 removed.append(job)
-        pending = queue.pending()
         for job in payload.get("stop", []):
             if job in pending:
                 _write_json(queue.path("done", job + ".json"), {"state": "cancelled", "at": now})
                 queue.emit("ended", job, attempt=pending[job].get("attempt"), state="cancelled", code=None,
                            at=now, reason="cancelled before it started", retry=False)
                 _remove(queue.path("pending", job + ".json"))
+                del pending[job]
             elif job in running:
                 record = running[job]
                 if record.get("stop") is None and not record.get("cancel_requested"):
@@ -542,7 +558,6 @@ def sync(root, payload, host):
             elif queue.done_state(job) is None:
                 # Never handed over, or taken back: there is nothing here to stop.
                 unknown.append(job)
-        pending = queue.pending()
         for job, reason in payload.get("skip", {}).items():
             # A job it waits for ended on another server, where this one cannot see.
             if job in pending:
@@ -609,18 +624,19 @@ def run(root, host):
         time.sleep(TICK_SECONDS)
 
 
-def decode_payload(encoded):
-    return json.loads(zlib.decompress(base64.b64decode(encoded)).decode("utf-8"))
-
-
 def main(argv):
-    if len(argv) == 4 and argv[1] == "sync":
-        payload = decode_payload(argv[3])
-        sys.stdout.write(json.dumps(sync(argv[2], payload, Host()), sort_keys=True))
+    if len(argv) == 3 and argv[1] == "sync":
+        # Read the complete document before taking the lock or consuming an ack.
+        try:
+            payload = json.load(sys.stdin.buffer)
+        except ValueError:
+            sys.stderr.write("incomplete or invalid queue update\n")
+            return 2
+        json.dump(sync(argv[2], payload, Host()), sys.stdout, separators=(",", ":"))
         return 0
     if len(argv) == 3 and argv[1] == "run":
         return run(argv[2], Host())
-    sys.stderr.write("usage: runner.py sync DIR PAYLOAD | run DIR\n")
+    sys.stderr.write("usage: runner.py sync DIR | run DIR\n")
     return 2
 
 

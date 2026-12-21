@@ -620,7 +620,7 @@ struct JobStatusLabel: View {
     let job: JobRecord
 
     var body: some View {
-        let failed = JobHistory.Filter(state: job.state) == .failed
+        let failed = job.state == "failed" || job.state == "lost"
         let tint = failed ? DesignTokens.danger : DesignTokens.mutedInk
         HStack(spacing: 6) {
             Circle()

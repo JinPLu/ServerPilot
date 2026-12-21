@@ -7,6 +7,7 @@ import os
 import shutil
 import sqlite3
 import tempfile
+import unicodedata
 from pathlib import Path
 
 from alembic import command
@@ -16,6 +17,14 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, sessionmaker
 
 from serverpilot import retention
+
+
+def search_key(value: str) -> str:
+    """Fold case, accents and width for literal searches beyond SQLite's ASCII lower()."""
+
+    if value.isascii():
+        return value.lower()
+    return "".join(c for c in unicodedata.normalize("NFKD", value.casefold()) if not unicodedata.combining(c))
 
 
 class Database:
@@ -40,6 +49,7 @@ class Database:
 
     @staticmethod
     def _configure_sqlite(dbapi_connection, _connection_record) -> None:  # type: ignore[no-untyped-def]
+        dbapi_connection.create_function("search_key", 1, search_key, deterministic=True)
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
         cursor.execute("PRAGMA journal_mode=WAL")

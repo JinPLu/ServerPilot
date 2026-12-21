@@ -937,7 +937,9 @@ def test_macos_job_history_only_builds_the_current_page() -> None:
     usage = (desktop / "ResourceUsageDashboard.swift").read_text(encoding="utf-8")
     history = (desktop / "JobHistoryViews.swift").read_text(encoding="utf-8")
 
-    assert "JobHistorySection(snapshot: store.snapshot)" in usage
+    assert "JobHistorySection(" in usage
+    assert "store.jobHistory(request.query)" in usage
+    assert "jobsByState.history" not in usage + history
     assert "ForEach(page.rows)" in history
     # A finished job needs no live progress, clock ticks, or per-row store subscription.
     for live_only in ("ProgressBattery", "TimelineView", "@ObservedObject"):

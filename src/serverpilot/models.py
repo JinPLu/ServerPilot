@@ -20,7 +20,7 @@ from sqlalchemy import (
     false,
     text,
 )
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
 class Base(DeclarativeBase):
@@ -471,6 +471,20 @@ class Lease(Base):
     resource_epoch: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     #: The last audit event the holder has been told about.
     agent_seen_audit_id: Mapped[int | None] = mapped_column(Integer)
+    pending_return: Mapped[OperatorReturn | None] = relationship(lazy="joined", cascade="all, delete-orphan")
+
+
+class OperatorReturn(Base):
+    """One irreversible stop attempt. Only interrupted attempts can settle by observation."""
+
+    __tablename__ = "operator_returns"
+    __table_args__ = (UniqueConstraint("actor_id", "key", name="uq_operator_return_request"),)
+
+    lease_id: Mapped[str] = mapped_column(ForeignKey("leases.id", ondelete="CASCADE"), primary_key=True)
+    actor_id: Mapped[str] = mapped_column(ForeignKey("actors.id"), nullable=False)
+    key: Mapped[str] = mapped_column(String(255), nullable=False)
+    reason: Mapped[str] = mapped_column(String(500), nullable=False)
+    recover_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class AgentSession(Base):
@@ -693,6 +707,7 @@ class Job(Base):
     __tablename__ = "jobs"
     __table_args__ = (
         Index("ix_job_state_sequence", "state", "sequence"),
+        Index("ix_job_ended_sequence_state", "ended_at", "sequence", "state", "project_id", "actor_id"),
         Index(
             "uq_active_job_task",
             "project_id",

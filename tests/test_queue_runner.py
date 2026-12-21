@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
-import base64
+import asyncio
+import io
 import json
 import random
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
-from serverpilot import job_runner, queue_runner
+from serverpilot import adapters, job_runner, queue_runner
+from serverpilot.config import EndpointConfig
 
 
 class FakeHost(queue_runner.Host):
@@ -237,6 +241,31 @@ def test_read_events_are_forgotten_and_the_count_goes_on(queue) -> None:
     assert queue_runner.Queue(str(root), host).events()[0]["seq"] == first + 2
 
 
+def test_batch_stop_recovers_the_journal_once_and_respects_intervening_writes(queue, monkeypatch):
+    host, root, sync = queue
+    loop = queue_runner.Queue(str(root), host)
+    with loop.lock():
+        loop.emit("ended", "earlier")
+    (root / "seq").unlink()  # Simulate a crash after the append.
+    reads = 0
+    events = queue_runner.Queue.events
+
+    def counted_read(self):
+        nonlocal reads
+        reads += 1
+        return events(self)
+
+    monkeypatch.setattr(queue_runner.Queue, "events", counted_read)
+    jobs = [spec(str(i), i) for i in range(256)]
+    reply = sync(put=jobs, stop=[job["job"] for job in jobs], cards=cards(0))
+    assert not host.spawned and not reply["pending"]
+    assert [event["seq"] for event in reply["events"]] == list(range(1, 258))
+    assert reads == 2  # One recovery, one reply.
+    with loop.lock():
+        loop.emit("ended", "later")
+    assert loop.events()[-1]["seq"] == 258
+
+
 def test_a_restarted_server_loses_the_running_job_and_retries_it(queue) -> None:
     host, _root, sync = queue
     sync(cards=cards(0), put=[spec("a", 1, retries=1)])
@@ -264,6 +293,7 @@ def test_an_adopted_job_is_watched_like_its_own(queue) -> None:
     host.alive.pop(77)
     reply = sync()
     assert kinds(reply) == [("ended", "old"), ("started", "b")]
+    assert sync(adopt=[record])["events"] == reply["events"]
 
 
 def test_progress_is_read_from_the_last_line(queue) -> None:
@@ -285,32 +315,99 @@ def test_the_loop_ends_when_nothing_waits_or_runs(queue, monkeypatch: pytest.Mon
     assert reply["runner"] == "started"
 
 
-def test_the_mac_side_commands_carry_the_runner_and_the_payload() -> None:
-    install = job_runner.install_command("server-10-1-2-3-p22")
-    encoded = install.split("printf '%s' ", 1)[1].split(" ", 1)[0]
-    assert base64.b64decode(encoded).decode() == job_runner.RUNNER_SOURCE
-    assert '"$HOME/.serverpilot/queue/server-10-1-2-3-p22"' in install
+def test_a_cut_install_keeps_the_previous_runner_and_version(tmp_path: Path) -> None:
+    command = job_runner.install_command("training")
+    root = tmp_path / ".serverpilot" / "queue" / "training"
+    root.mkdir(parents=True)
+    (root / "runner.py").write_bytes(b"old")
+    (root / "version").write_text("previous")
 
-    payload = {"put": [spec("a", 1)], "ack": 3}
-    command = job_runner.sync_command("server-10-1-2-3-p22", payload)
-    assert job_runner.RUNNER_VERSION in command
-    encoded = command.rsplit(" ", 1)[1]
-    assert queue_runner.decode_payload(encoded) == payload
-    assert job_runner.parse_reply('noise\n{"runner": "idle"}') == {"runner": "idle"}
+    def install(data: bytes):
+        return subprocess.run(["/bin/sh", "-c", command], input=data, env={"HOME": str(tmp_path)}, capture_output=True)
+
+    assert install(job_runner.RUNNER_SOURCE[:-1]).returncode != 0
+    assert (root / "runner.py").read_bytes() == b"old"
+    assert (root / "version").read_text() == "previous"
+    assert install(job_runner.RUNNER_SOURCE).returncode == 0
+    assert (root / "runner.py").read_bytes() == job_runner.RUNNER_SOURCE
+    assert (root / "version").read_text() == job_runner.RUNNER_VERSION
 
 
-def test_full_queue_order_and_new_specs_fit_the_remote_command_together() -> None:
+def test_cut_update_does_nothing_then_retry_cancels_before_start_and_replays_once(queue, monkeypatch, capsys):
+    host, root, sync = queue
+    sync(put=[spec("first", 1)], stop=["first"])
+    previous = queue_runner.Queue(str(root), host).events()
+    assert len(previous) == 1
     rng = random.Random(83)
-    order = {rng.randbytes(16).hex(): index for index in range(1, 1001)}
-    updates = []
-    for job, index in order.items():
-        record = spec(job, index)
-        record["command"] = "python train.py --label 训练 --run " + rng.randbytes(80).hex()
-        if len(json.dumps([*updates, record], separators=(",", ":"))) > job_runner.PAYLOAD_BUDGET_BYTES:
-            break
-        updates.append(record)
-    payload = {"order": order, "put": updates, "stop": ["previous"], "ack": 120}
-    assert len(base64.b64encode(json.dumps(payload).encode())) > 128 * 1024
-    command = job_runner.sync_command("training", payload)
-    assert len(command.encode()) < 128 * 1024
-    assert queue_runner.decode_payload(command.rsplit(" ", 1)[1]) == payload
+    order = {rng.randbytes(16).hex(): index for index in range(1, 8_001)}
+    jobs = [spec(name, index, command="echo 训练") for name, index in list(order.items())[:3]]
+    a, b, c = [job["job"] for job in jobs]
+    order[b], order[c] = order[c], order[b]
+    payload = {"ack": previous[0]["seq"], "order": order, "put": jobs, "stop": [a], "cards": cards(0)}
+    data = json.dumps(payload, ensure_ascii=False).encode()
+    assert len(data) > 128 * 1024
+    monkeypatch.setattr(queue_runner, "Host", lambda: host)
+
+    def send(body: bytes):
+        monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(body)))
+        return queue_runner.main(["runner.py", "sync", str(root)])
+
+    assert send(data[:-1]) != 0
+    assert "incomplete" in capsys.readouterr().err
+    state = queue_runner.Queue(str(root), host)
+    assert state.events() == previous
+    assert not state.pending() and not state.cards() and not host.spawned
+
+    assert send(data) == 0
+    reply = json.loads(capsys.readouterr().out)
+    assert kinds(reply) == [("ended", a), ("started", c)]
+    assert reply["events"][0]["state"] == "cancelled"
+    assert reply["pending"] == [b]
+    # If the answer was lost, the identical update must not launch a second copy.
+    assert send(data) == 0
+    assert json.loads(capsys.readouterr().out) == reply
+    assert len(host.spawned) == 1
+
+
+def test_a_lost_reply_cannot_rewind_a_retry_already_waiting_on_the_server(queue):
+    host, root, sync = queue
+    job = spec("a", 1, retries=1)
+    sync(cards=cards(0), put=[job])
+    host.finish("a", 1, 1)
+    assert sync(cards=[])["pending"] == ["a"]
+    sync(put=[job])
+    assert queue_runner.Queue(str(root), host).pending()["a"]["attempt"] == 2
+    assert sync(cards=cards(0))["events"][-1]["attempt"] == 2
+
+
+def test_sealed_queue_stream_handles_large_input_and_reply_with_a_fixed_command(tmp_path, monkeypatch):
+    endpoint = EndpointConfig(id="training", host="gpu.example.test", ssh_user="gpu", port=22, workspace_path="/work")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    commands = []
+    # Fill stdout before reading stdin to exercise both sides' backpressure.
+    worker = """
+import json, sys
+print("login banner")
+json.dump({"pending": ["a" * 32] * 40000}, sys.stdout)
+sys.stdout.flush()
+assert json.load(sys.stdin.buffer)["label"] == "训练" * 200000
+"""
+
+    def local_worker(_endpoint, *, control_dir, remote_command):
+        commands.append(remote_command)
+        if len(commands) <= 2:
+            # The real version check exits without reading stdin and asks for installation.
+            return "/bin/sh", "-c", remote_command
+        return sys.executable, "-c", worker
+
+    monkeypatch.setattr(adapters, "endpoint_ssh_argv", local_worker)
+    run = job_runner.sealed_runner(tmp_path)
+    reply = asyncio.run(job_runner.sync(run, endpoint, endpoint.id, {"label": "训练" * 200_000}))
+    sync = job_runner.sync_command(endpoint.id)
+    assert commands == [sync, job_runner.install_command(endpoint.id), sync]
+    assert len(commands[0]) < 1024 and job_runner.RUNNER_VERSION in commands[0]
+    assert len(reply["pending"]) == 40_000
+
+    monkeypatch.setattr(job_runner, "MAX_QUEUE_REPLY_BYTES", 1024)
+    with pytest.raises(job_runner.JobRunnerError, match="reply exceeded"):
+        asyncio.run(job_runner.sync(run, endpoint, endpoint.id, {"label": "训练" * 200_000}))

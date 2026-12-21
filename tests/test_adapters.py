@@ -39,11 +39,19 @@ def test_raw_ssh_adapter_runs_fixed_ssh_invocation(
     class FakeProcess:
         returncode = 0
 
-        async def communicate(self) -> tuple[bytes, bytes]:
-            return b"ok\n", b""
+        def __init__(self) -> None:
+            self.stdout = asyncio.StreamReader()
+            self.stdout.feed_data(b"ok\n")
+            self.stdout.feed_eof()
+            self.stderr = asyncio.StreamReader()
+            self.stderr.feed_eof()
+
+        async def wait(self) -> None:
+            return None
 
     async def fake_create_subprocess_exec(*command: Any, **_kwargs: Any) -> FakeProcess:
         calls.append(command)
+        assert _kwargs["stdin"] == asyncio.subprocess.DEVNULL
         return FakeProcess()
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create_subprocess_exec)

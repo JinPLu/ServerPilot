@@ -97,8 +97,8 @@ with `max_gpus` takes as many cards as one server has free; a server that runs
 out of work takes a job still waiting on another server it may run.
 The app's Tasks page draws each server as a Gantt chart, with progress on
 running jobs and waiting jobs where the plan puts them. Search jobs that ended
-in the last 24 hours by name or project, filter by outcome, and expand a row
-to see the command, exit code and log path.
+in the last 24 hours by name or project and filter by outcome. Tasks fetches
+15 results at a time. Expand a row to see the command, exit code and log path.
 
 A successful request returns the SSH connection, the remote working directory,
 a CUDA selector, and a `lease_id`, so an agent never has to guess a server, a
@@ -111,6 +111,11 @@ While agents work normally you only watch. When ownership looks wrong, a
 connection fails, or a hold is left behind, you confirm and correct it: return
 a task (ending its processes on those cards), cancel a queued job, or settle a
 stale lease.
+
+Stopping a task on a direct server requires `python3` and Linux pidfd support.
+If the process cannot be identified safely, the app reports it and leaves it
+alone. After an interrupted return, the app keeps the cards assigned until
+fresh observations confirm they are idle. It never repeats the stop attempt.
 
 ### 🐶 Optional: hold idle GPUs so nobody else takes them
 
