@@ -1,4 +1,4 @@
-# Project Teamwork Documents
+# Project Records
 
 Process records for this project. They ship with the repository, so strip internal addresses, accounts, local paths, personal network setup and workload details before writing. Personal network troubleshooting stays local (`.gitignore` excludes it).
 

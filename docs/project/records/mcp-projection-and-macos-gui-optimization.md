@@ -7,7 +7,7 @@ updated: 2026-09-09
 
 # Record: MCP 投影瘦身与 macOS GUI 优化 — 阶段二方向修正与交付结果
 
-supersedes: `docs/teamwork/plans/2026-08-21-mcp-projection-and-macos-gui-optimization.md`（已并入本文件的 History）
+supersedes: `plans/2026-08-21-mcp-projection-and-macos-gui-optimization.md`（已并入本文件的 History）
 
 前一版计划的阶段一与阶段三判断成立并已按其执行；**阶段二的方法被实测否定**，用户于 2026-08-21 批准替代方向。本文件记录修正后的方向与已交付结果。
 
@@ -190,8 +190,8 @@ lease-telemetry 规则里的那句「free card 上的负载是 ServerPilot 自�
 
 ### 2026-08-29 — 恢复被 relink 抹掉的前序文档名
 
-`:10` 的 `supersedes` 指向了本文件自己的路径，即声称本文件取代本文件。按备份原文恢复为被取代的前一版计划 `docs/teamwork/plans/2026-08-21-mcp-projection-and-macos-gui-optimization.md`，并加注「已并入本文件的 History」。
+`:10` 的 `supersedes` 指向了本文件自己的路径，即声称本文件取代本文件。按备份原文恢复为被取代的前一版计划 `plans/2026-08-21-mcp-projection-and-macos-gui-optimization.md`，并加注「已并入本文件的 History」。
 
 ### 2026-08-29 — 记录迁移改名
 
-本文件由 `docs/teamwork/plans/2026-08-21-mcp-projection-and-macos-gui-optimization-r2.md` 迁移改名为 `docs/project/records/mcp-projection-and-macos-gui-optimization.md`：日期前缀与 `-r2` 版本号都不表达 identity（本文件记录的是阶段二方向修正后的交付结果，kind 应为 records 而非 plans；`-r2` 只是当时的版本序号），按落盘契约的 slug 规则一并去掉。改名前本文件 History 未记录旧路径，`grep -rn 'r2' docs/project/records/mcp-projection-and-macos-gui-optimization.md` 因此无输出、外部引用无法回查；本条补记旧路径 → 新路径，不改写任何已有条目的判断或正文。
+本文件由 `plans/2026-08-21-mcp-projection-and-macos-gui-optimization-r2.md` 迁移改名为 `docs/project/records/mcp-projection-and-macos-gui-optimization.md`：日期前缀与 `-r2` 版本号都不表达 identity（本文件记录的是阶段二方向修正后的交付结果，kind 应为 records 而非 plans；`-r2` 只是当时的版本序号），按落盘契约的 slug 规则一并去掉。改名前本文件 History 未记录旧路径，`grep -rn 'r2' docs/project/records/mcp-projection-and-macos-gui-optimization.md` 因此无输出、外部引用无法回查；本条补记旧路径 → 新路径，不改写任何已有条目的判断或正文。

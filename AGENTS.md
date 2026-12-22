@@ -36,10 +36,6 @@
 - Pushing commits is not a release. Release only when the user explicitly asks and the required checks pass: bump `__version__` in `src/serverpilot/__init__.py` (packaging and the desktop version derive from it), fold both changelogs' `Unreleased` into that version's entry, commit to the approved branch, then create and push the `v{version}` tag. Pushing the tag publishes: `release.yml` checks that the tag matches the version and creates the GitHub Release from the `CHANGELOG.en.md` entry.
 - Approved releases go to `master` by default; any other workflow, branch, PR or target needs the user's explicit choice.
 
-<!-- TEAMWORK_PROJECT_START -->
-## Teamwork Project Instructions
+## Project Records
 
-- Project label: `ServerPilot`.
-- Teamwork adds no required project-local workflow or state. It creates no empty directory, schema, or mandatory stage chain. Native host modes stay in charge. Follow this project's normal instructions and invoke a named Skill only when its trigger matches.
-- This project's Teamwork context lives under `docs/project/` at the repository root, with `docs/project/README.md` as the reading-side entry point; the global policy's project-context contract owns it, and this block only adds project-specific detail.
-<!-- TEAMWORK_PROJECT_END -->
+- This project's records live under `docs/project/`, with `docs/project/README.md` as the entry point. The global working agreements say how to maintain them; this section adds only project-specific detail.

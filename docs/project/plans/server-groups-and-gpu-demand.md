@@ -21,7 +21,7 @@ updated: 2026-08-27
 2. MCP owner replaces the flat free-card menu with grouped per-server capacity, adds `server_group_id`, and records launch configuration as the sole semantic source of `gpu_count`.
 3. macOS Core and UI owners add group decoding, CRUD, assignment, grouped table sections, details, and group-first human claims without changing the 44 pt server comparison row.
 4. Windows/Web owner adds compatible group rendering, assignment, and bridge allowlists.
-5. Root integrates the contracts, repairs cross-surface failures, freezes a candidate, obtains an independent Teamwork review, and accepts only after direct verification.
+5. Root integrates the contracts, repairs cross-surface failures, freezes a candidate, obtains an independent review, and accepts only after direct verification.
 
 ## Authoritative project records
 
@@ -55,4 +55,4 @@ The backend, routine MCP, macOS Core, macOS UI, and Windows/Web tracks may edit 
 
 ### 2026-08-27 23:38 UTC+8 — plan accepted for execution
 
-The user selected first-class groups with group suitability evaluated before host best-fit, and selected agent-derived GPU count without a hard cap, proof field, or command parser. Parallel Grok execution was authorized with Root retaining Teamwork supervision and acceptance.
+The user selected first-class groups with group suitability evaluated before host best-fit, and selected agent-derived GPU count without a hard cap, proof field, or command parser. Parallel Grok execution was authorized with Root retaining supervision and acceptance.

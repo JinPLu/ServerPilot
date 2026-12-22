@@ -5,19 +5,19 @@ created: 2026-08-26
 updated: 2026-08-27
 ---
 
-# Plan: ServerPilot 服务器插件机制 + Teamwork 合规
+# Plan: ServerPilot 服务器插件机制 + 项目文档合规
 
 ## Intended result and selected direction
 
-- Subject identity: ServerPilot 服务器插件机制（瀚海 22 为第一个插件）并修正项目 Teamwork 维护面
+- Subject identity: ServerPilot 服务器插件机制（瀚海 22 为第一个插件）并修正项目 项目文档维护面
 - Authoritative owner: Root agent
-- Intended result: App 能从服务端列表选择采集方式；瀚海以插件出现且核数/内存与现场一致；项目 AGENTS.md 与扁平文档符合现行 Teamwork 全局策略
-- Selected direction: 本机可执行文件 + 固定动词 `info/observe/apply/release`；脚本自己决定怎么够到服务器；复用 schema v2 校验。Teamwork：刷新托管块、提炼两份仍生效旧结论、修公开文档断链
+- Intended result: App 能从服务端列表选择采集方式；瀚海以插件出现且核数/内存与现场一致；项目 AGENTS.md 与扁平文档符合现行 全局策略
+- Selected direction: 本机可执行文件 + 固定动词 `info/observe/apply/release`；脚本自己决定怎么够到服务器；复用 schema v2 校验。项目文档：刷新托管块、提炼两份仍生效旧结论、修公开文档断链
 - Scope and protected behavior: 不改 `ADAPTER_REGISTRY`；不改固定 ssh argv；routine MCP 保持恰好三工具；插件 `plugin_id` 限 40 字符故无 DDL；瀚海首版只 `observe`，master 不在则失败且不认证
 
 ## Current execution plan
 
-1. L4 Teamwork 合规：init-project、两份 discussions、文档卫生、本计划落盘
+1. L4 项目文档合规：init-project、两份 discussions、文档卫生、本计划落盘
 2. L1 `plugins.py` 契约与发现 → 打开 `observation_profile` → collector 插件分支 → `hanhai22`
 3. L2 `GET /api/v1/observation-profiles` → 桌面动态选择器
 4. L3 apply/release 接入 lease；MCP 列表工具放 advanced
@@ -52,7 +52,7 @@ L4 立刻可开。L1-1 解锁 L2 / L3 / L5。L1-4 依赖 live ControlMaster；ma
 
 ### 2026-08-26 — 计划首次落盘
 
-用户接受插件机制方向（文件夹脚本 + App/MCP 列表选择），并要求同时把 ServerPilot 的 Teamwork 维护拉回 `policy/teamwork-global.md`。旧 case 原件保留，只提炼仍生效结论。
+用户接受插件机制方向（文件夹脚本 + App/MCP 列表选择），并要求同时把 ServerPilot 的项目文档维护拉回 全局策略。旧 case 原件保留，只提炼仍生效结论。
 
 ### 2026-09-07 — 三卡容量失真定位与修复
 

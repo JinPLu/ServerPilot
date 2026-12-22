@@ -25,7 +25,7 @@ updated: 2026-08-26
 4. 阶段 3 MCP 规范对齐：`no_capacity` 改结构化工具结果；修 `serverInfo.version`；工具改 async 且 daemon ensure 移入 lifespan；补 tool annotations 与 pydantic 输入 schema；文档补标准 `mcpServers` 配置块
 5. 阶段 4 后端架构：先修真实 bug（插件子进程在写事务内、async 里同步 subprocess、`ResourceAllocation` 缺唯一约束、互斥锁只在 `api.py`、采集循环吞异常），再按 seam 十步拆 `service.py`、把 `api.py` 的 keepalive 状态机外移，最后消除重复领域规则与兼容路径
 6. 阶段 5 桌面端：建 macOS 发布链路（Developer ID、hardened runtime、公证、universal）；抽出两个前端共同消费的设计 token 与阈值；修 Windows 端口回退劈裂控制面
-7. 阶段 6 开源定位：README 英文优先 + `README.zh-CN.md`；`pyproject` 元数据补 Linux/3.13 与 urls；PyPI trusted publishing；补 `CODE_OF_CONDUCT` 与 issue/PR 模板；剥离 `AGENTS.md` 的 Teamwork 块
+7. 阶段 6 开源定位：README 英文优先 + `README.zh-CN.md`；`pyproject` 元数据补 Linux/3.13 与 urls；PyPI trusted publishing；补 `CODE_OF_CONDUCT` 与 issue/PR 模板；剥离 `AGENTS.md` 的旧项目说明块
 
 ## Authoritative project records
 

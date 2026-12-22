@@ -119,24 +119,13 @@ def test_the_contract_stays_within_its_budget() -> None:
 
 def test_the_repository_rule_stays_a_pointer_rather_than_a_second_contract() -> None:
     # Claude inherits the repository rule instead of maintaining a second,
-    # drift-prone ServerPilot contract. A Teamwork bridge block is allowed
-    # alongside it, but only as a pointer: everything outside the bridge
-    # markers must be exactly "@AGENTS.md", and everything inside them must
-    # be either a comment or an "@" reference -- never rule prose.
+    # drift-prone ServerPilot contract. CLAUDE.md may point at the shared rule
+    # and at the project's records, so every line must be a comment or an "@"
+    # reference -- never rule prose.
     claude_text = CLAUDE_RULE.read_text(encoding="utf-8")
-    bridge_start, bridge_end = (
-        "<!-- TEAMWORK_CLAUDE_BRIDGE_START -->",
-        "<!-- TEAMWORK_CLAUDE_BRIDGE_END -->",
-    )
-    if bridge_start not in claude_text:
-        assert claude_text.strip() == "@AGENTS.md"
-        return
-    before, remainder = claude_text.split(bridge_start, 1)
-    bridge_body, after = remainder.split(bridge_end, 1)
-    assert before.strip() == "@AGENTS.md"
-    assert after.strip() == ""
-    lines = [line.strip() for line in bridge_body.strip().splitlines() if line.strip()]
-    assert [line for line in lines if line.startswith("@")] == ["@docs/project/README.md"]
+    lines = [line.strip() for line in claude_text.splitlines() if line.strip()]
+    references = [line for line in lines if line.startswith("@")]
+    assert references in (["@AGENTS.md"], ["@AGENTS.md", "@docs/project/README.md"])
     for line in lines:
         if line.startswith("@"):
             continue

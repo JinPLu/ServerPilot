@@ -21,7 +21,7 @@ corrections themselves introduced no new boundary break.
 ## Candidate identity and review contract
 
 - Frozen candidate: uncommitted working tree on top of commit `7a1b065`, after the corrections that followed candidate 1; 91 files changed, +3829 / −25005.
-- Predecessor: `docs/teamwork/reviews/2026-08-28-scope-reduction-candidate-1.md` (merged into this file's History), verdict `REVISE`.
+- Predecessor: `reviews/2026-08-28-scope-reduction-candidate-1.md` (merged into this file's History), verdict `REVISE`.
 - Authoritative owner and independence: Root owns acceptance; the same independent read-only Reviewer opened this successor identity rather than rewriting the earlier record, informed by a parallel read-only adversarial pass.
 - Scope and exclusions: whether the candidate-1 failures are genuinely closed, whether the protected boundaries still hold, and whether the corrections introduced anything new. Excluded: Swift unit tests (no XCTest here) and redeployment of the running daemon or installed MCP connector.
 
@@ -183,4 +183,4 @@ product is not yet self-consistent in its live documentation and packaging.
 
 ### 2026-08-29 — 恢复被 relink 抹掉的前序文档名
 
-`:24` 的 `Predecessor` 指向了本文件自己的路径，即声称本文件是本文件的前序。按备份原文恢复为 candidate 1 的评审记录 `docs/teamwork/reviews/2026-08-28-scope-reduction-candidate-1.md`，并注明它已并入本文件的 History。
+`:24` 的 `Predecessor` 指向了本文件自己的路径，即声称本文件是本文件的前序。按备份原文恢复为 candidate 1 的评审记录 `reviews/2026-08-28-scope-reduction-candidate-1.md`，并注明它已并入本文件的 History。

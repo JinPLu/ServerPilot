@@ -51,7 +51,7 @@ cards on one best-fit host inside the selected group.
 - Root observed both JavaScript syntax checks and `swift build` pass on candidate 2. `swift test` is unavailable in this Command Line Tools environment because XCTest is absent.
 - Root observed the final `zsh desktop/build-macos-app.sh && zsh desktop/verify-macos-app.sh` pass after the API correction; the canonical root `ServerPilot.app` was replaced.
 - Reviewer inspected the successor's actual Web JS/noscript claims, route canonicalization, plugin and advanced paths, all human payload builders, workspace forms, group domain/migration, MCP projection, policies, documentation, and behavioral tests.
-- Candidate 1's immutable `REVISE` record is `docs/teamwork/reviews/2026-08-28-server-groups-and-gpu-demand-candidate-1.md` (merged into this file's History).
+- Candidate 1's immutable `REVISE` record is `reviews/2026-08-28-server-groups-and-gpu-demand-candidate-1.md` (merged into this file's History).
 
 ## Findings
 
@@ -217,4 +217,4 @@ with an independent `ACCEPT` verdict.
 
 ### 2026-08-29 — 恢复被 relink 抹掉的前序文档名
 
-`:54` 的「Candidate 1's immutable `REVISE` record」指向了本文件自己的路径，即用链尾的 ACCEPT 记录冒充 candidate 1 的 REVISE 记录。按备份原文恢复为 `docs/teamwork/reviews/2026-08-28-server-groups-and-gpu-demand-candidate-1.md`，并注明它已并入本文件的 History。
+`:54` 的「Candidate 1's immutable `REVISE` record」指向了本文件自己的路径，即用链尾的 ACCEPT 记录冒充 candidate 1 的 REVISE 记录。按备份原文恢复为 `reviews/2026-08-28-server-groups-and-gpu-demand-candidate-1.md`，并注明它已并入本文件的 History。

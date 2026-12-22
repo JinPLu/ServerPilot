@@ -1,6 +1,4 @@
 @AGENTS.md
 
-<!-- TEAMWORK_CLAUDE_BRIDGE_START -->
-<!-- The project's Teamwork reading-side entry point, loaded into every session's context. -->
+<!-- Entry point to the project's records, loaded into every session's context. -->
 @docs/project/README.md
-<!-- TEAMWORK_CLAUDE_BRIDGE_END -->

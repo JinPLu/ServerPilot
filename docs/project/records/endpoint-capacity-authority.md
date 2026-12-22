@@ -29,7 +29,7 @@ updated: 2026-08-30
 **残留 unknown**
 
 - `_host_telemetry_dict` 与 endpoint history 的点位仍并列输出原始 `cpu_count` / `load_1m` / `memory_available_mib`。它们标注为原始观测、与 `capacity` 块并存，未视为第四种定义；但没有任何东西阻止未来的消费者再次误读原始字段。
-- `tests/test_agent_policy.py::test_tracked_client_rules_use_only_the_exact_harness_neutral_routine_contract` 失败，与本主题无关：它要求 `CLAUDE.md` 内容严格等于 `@AGENTS.md`，而工作区里的 `CLAUDE.md` 已被 Teamwork bridge 块修改。未处理。
+- `tests/test_agent_policy.py::test_tracked_client_rules_use_only_the_exact_harness_neutral_routine_contract` 失败，与本主题无关：它要求 `CLAUDE.md` 内容严格等于 `@AGENTS.md`，而工作区里的 `CLAUDE.md` 已被 桥接块修改。未处理。
 
 ## History
 

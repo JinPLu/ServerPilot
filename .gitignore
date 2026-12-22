@@ -32,10 +32,8 @@ marketing/
 /design-qa.md
 .superdesign/
 
-# TEAMWORK_LOCAL_START
-# Teamwork local runtime state and project documents
+# Local agent state and tool folders
 .codegraph/
 # Personal network troubleshooting stays local; the rest of docs/project is public.
 docs/project/records/openvpn-network-change.md
 docs/project/records/baige-corplink-disconnect.md
-# TEAMWORK_LOCAL_END
