@@ -2,7 +2,7 @@
 
 Process records for this project. They ship with the repository, so strip internal addresses, accounts, local paths, personal network setup and workload details before writing. Personal network troubleshooting stays local (`.gitignore` excludes it).
 
-Read this index when a new session depends on what the project already decided, concluded or tried, then open only the documents it points to. Before deleting a document nobody uses, fold whatever live documents rely on into this index; the original stays in Git history. Linked documents are mostly in Chinese.
+Read this index and its links on demand, using `MAINLINE.md` and `DECISIONS.md` if a major direction reopens. Update records only when product decisions or settled boundaries change, and fold live conclusions into the records that rely on them before deleting unused documents.
 
 ## Current state
 
