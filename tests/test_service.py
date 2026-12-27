@@ -2470,66 +2470,34 @@ def test_a_card_leased_through_one_endpoint_is_not_allocatable_through_another(
     assert error.value.code == "no_capacity"
 
 
-def test_registering_the_same_host_twice_is_refused_by_the_domain(service, admin) -> None:
-    """The replay key never deduplicated a registration; two domain rules do.
-
-    gpu_add_server now generates its own key, so a second call carries a
-    different one. What stops a duplicate is the endpoint id derived from
-    host:port, and the address rule behind it — and the caller gets a named
-    409 it can act on, not a silently duplicated server.
-    """
-
-    created = service.create_endpoint(
-        admin,
-        EndpointCreate.model_validate(
-            {
-                "id": "server-10-0-0-8-p22",
-                "host": "10.0.0.8",
-                "port": 22,
-                "ssh_user": "root",
-                "workspace_path": "/srv/work",
-                "owner_project_id": "project-a",
-            }
-        ),
-        idempotency_key="register-once",
-    )
-    assert created["endpoint"]["id"] == "server-10-0-0-8-p22"
-
-    with pytest.raises(BrokerError) as same_id:
-        service.create_endpoint(
-            admin,
-            EndpointCreate.model_validate(
-                {
-                    "id": "server-10-0-0-8-p22",
-                    "host": "10.0.0.8",
-                    "port": 22,
-                    "ssh_user": "root",
-                    "workspace_path": "/srv/work",
-                    "owner_project_id": "project-a",
-                }
-            ),
-            idempotency_key="register-again-different-key",
+def test_registering_the_same_address_under_another_id_returns_the_existing_endpoint(service, admin) -> None:
+    definition = EndpointCreate.model_validate({
+        "id": "server-10-0-0-8-p22", "host": "10.0.0.8", "port": 22, "ssh_user": "root",
+        "workspace_path": "/srv/work", "owner_project_id": "project-a",
+    })
+    created = service.create_endpoint(admin, definition, idempotency_key="register-once")
+    assert created["changed"]
+    for name in (definition.id, "server-renamed"):
+        again = service.create_endpoint(
+            admin, definition.model_copy(update={"id": name}), idempotency_key=f"repeat-{name}",
         )
-    assert same_id.value.code == "endpoint_exists"
-    assert same_id.value.status_code == 409
+        assert not again["changed"]
+        assert again["endpoint"] == created["endpoint"]
+        assert again["snapshot_revision"] == created["snapshot_revision"]
 
-    with pytest.raises(BrokerError) as same_address:
+    with pytest.raises(BrokerError, match="different settings") as conflict:
         service.create_endpoint(
-            admin,
-            EndpointCreate.model_validate(
-                {
-                    "id": "server-renamed",
-                    "host": "10.0.0.8",
-                    "port": 22,
-                    "ssh_user": "root",
-                    "workspace_path": "/srv/work",
-                    "owner_project_id": "project-a",
-                }
-            ),
-            idempotency_key="register-under-a-new-id",
+            admin, definition.model_copy(update={"ssh_user": "other"}), idempotency_key="switch-user",
         )
-    assert same_address.value.code == "endpoint_address_exists"
-    assert same_address.value.status_code == 409
+    assert conflict.value.code == "endpoint_address_exists"
+    assert conflict.value.details["fields"] == ["ssh_user"]
+    assert conflict.value.details["endpoint"]["id"] == definition.id
+
+    with pytest.raises(BrokerError) as collision:
+        service.create_endpoint(
+            admin, definition.model_copy(update={"port": 23}), idempotency_key="same-id",
+        )
+    assert collision.value.code == "endpoint_exists"
 
 
 def _make_unreachable(service, endpoint_id: str) -> None:  # noqa: ANN001

@@ -3,7 +3,7 @@
 # The remote collector and keepalive entrypoints import this package from a
 # plain source tree, where no distribution metadata exists. The literal is the
 # single source; pyproject.toml reads it back out at build time.
-__version__ = "6.2.2"
+__version__ = "6.2.3"
 SCHEMA_VERSION = "v1"
 
 # Lets an upgraded MCP fail clearly when the loopback service has not yet been
@@ -26,5 +26,8 @@ API_CAPABILITIES = (
     "observation_profiles",
     "mcp_entry",
     "server_group_crud",
+    "project_delegation",
+    "versioned_runs",
+    "server_directory",
     "utilization_trends",
 )

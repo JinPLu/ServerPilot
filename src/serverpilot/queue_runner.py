@@ -6,9 +6,10 @@ and keeps to Python 3.6, so any GPU server can run it as it is.
 
 The queue lives in that directory as plain files:
 
-* ``cards.json`` -- the cards ServerPilot gave this queue, ``[{uuid, ordinal}]``.
-* ``pending/<job>.json`` -- jobs waiting their turn, each with its place in line.
-* ``running/<job>.json`` -- jobs started here, with the process that runs them.
+* ``v2/cards.json`` -- the cards ServerPilot gave this queue, ``[{uuid, ordinal}]``.
+* ``v2/limits.json`` -- project limits that apply even when the Mac is away.
+* ``v2/pending/<job>.json`` -- jobs waiting their turn, each with its place in line.
+* ``v2/running/<job>.json`` -- jobs started here, with the process that runs them.
 * ``done/<job>.json`` -- how each job ended, which jobs waiting on it read.
 * ``events.jsonl`` -- what happened, in order, until the Mac has read it.
 
@@ -23,8 +24,7 @@ Two commands work on it, always under one file lock:
   starts the next ones, so the queue goes on while the Mac sleeps or is away.
   It exits once nothing waits or runs.
 
-A step goes strictly in order: the first waiting job starts when enough of the
-queue's free cards are left for it, and nothing behind it starts before it does.
+A step goes in order. A project out of budget cannot hold up another project.
 Each job runs as before: ``bash -l run.sh`` in its working directory, in its own
 process group, with ``CUDA_VISIBLE_DEVICES`` and the other variables set, output
 to ``serverpilot-logs/`` there, and a small ``sh`` around it that writes the exit
@@ -98,8 +98,11 @@ class Host:
         return process.pid
 
     def signal_group(self, pid, name):
-        with contextlib.suppress(OSError, ValueError):
+        try:
             os.killpg(int(pid), getattr(signal, "SIG" + name))
+        except (OSError, ValueError):
+            return False
+        return True
 
     def reap(self):
         while True:
@@ -180,10 +183,29 @@ class Queue:
         self.host = host
         self._seq = None
         for name in ("pending", "running", "done"):
-            os.makedirs(os.path.join(root, name), exist_ok=True)
+            os.makedirs(self.path(name), exist_ok=True)
 
     def path(self, *parts):
+        if parts and parts[0] in ("pending", "running", "cards.json", "limits.json", "runner.pid", "runner.lock"):
+            return os.path.join(self.root, "v2", *parts)
         return os.path.join(self.root, *parts)
+
+    def take_over(self):
+        """Under the common lock, leave an earlier runner with no cards or work.
+
+        Replacing runner.py does not update an already executing Python process.
+        Transfer its records once, without touching running commands or journals.
+        """
+
+        old_cards = os.path.join(self.root, "cards.json")
+        if os.path.isfile(old_cards):
+            os.replace(old_cards, self.path("cards.json"))
+        for folder in ("running", "pending"):
+            old = os.path.join(self.root, folder)
+            if os.path.isdir(old):
+                for name in os.listdir(old):
+                    if name.endswith(".json"):
+                        os.replace(os.path.join(old, name), self.path(folder, name))
 
     @contextlib.contextmanager
     def lock(self):
@@ -203,8 +225,9 @@ class Queue:
         for name in sorted(os.listdir(self.path(folder))):
             if name.endswith(".json"):
                 record = _read_json(self.path(folder, name))
-                if isinstance(record, dict):
-                    records[name[:-5]] = record
+                if not isinstance(record, dict) or record.get("job") != name[:-5]:
+                    raise ValueError(f"unreadable {folder} record; cannot verify card ownership")
+                records[name[:-5]] = record
         return records
 
     def pending(self):
@@ -330,12 +353,14 @@ class Queue:
             identity = self._process_state(record, boot)
             stop = record.get("stop")
             if identity == "match" and stop is None and record.get("cancel_requested"):
-                self.host.signal_group(record["pid"], "TERM")
+                if self.host.signal_group(record["pid"], "TERM") is False:
+                    return
                 record["stop"] = now
                 _write_json(self.path("running", job + ".json"), record)
                 identity = self._process_state(record, boot)
             if identity == "match" and stop is not None and not record.get("killed") and now - stop >= TERM_GRACE_SECONDS:
-                self.host.signal_group(record["pid"], "KILL")
+                if self.host.signal_group(record["pid"], "KILL") is False:
+                    return
                 record["killed"] = True
                 _write_json(self.path("running", job + ".json"), record)
             if identity != "gone":
@@ -358,8 +383,6 @@ class Queue:
             reason = "its process ended without leaving an exit code"
         if record.get("stop") is not None:
             state, reason = "cancelled", "stopped on request"
-        elif record.get("cancel_requested"):
-            state, reason = "cancelled", "ended before a stop signal could be sent"
         elif code == 0:
             state = "succeeded"
         elif code is not None:
@@ -386,12 +409,22 @@ class Queue:
         running = self.running()
         used = {uuid for record in running.values() for uuid in record.get("cards", [])}
         free = [card for card in self.cards() if card.get("uuid") not in used]
+        budgets = self.budgets(now, running)
+        blocked = set()
         pending = sorted(self.pending().items(), key=lambda item: (item[1].get("order", 0), item[0]))
         for job, spec in pending:
             if job in running:
                 # Started, but stopped short of taking it out of line.
                 _remove(self.path("pending", job + ".json"))
                 continue
+            budget = budgets.get(job)
+            if (budget is not None and (job in budget["blocked"] or budget["left"] < int(spec["gpu_min"]))) or any(
+                before["job"] in blocked for before in spec.get("after", [])
+            ):
+                blocked.add(job)
+                continue
+            if spec.get("frozen"):
+                return
             waiting = False
             broken = None
             for before in spec.get("after", []):
@@ -411,14 +444,60 @@ class Queue:
             if waiting:
                 return
             count = min(int(spec["gpu_max"]), len(free))
+            if budget is not None:
+                count = min(count, budget["left"])
             if count < int(spec["gpu_min"]):
                 return
             started, retry = self._launch(job, spec, free[:count], boot, now)
             if started:
                 free = free[count:]
+                if budget is not None:
+                    budget["left"] -= count
             elif retry:
                 # Back in line in its own place: nothing behind it goes first.
                 return
+
+    def budgets(self, now, running):
+        """All jobs of a project share a counter, including retries."""
+
+        path = self.path("limits.json")
+        policies = _read_json(path) if os.path.exists(path) else {}
+        if not isinstance(policies, dict):
+            raise ValueError("unreadable project limits; waiting for the next sync")
+        budgets = {}
+        for policy in policies.values():
+            jobs = set(policy["jobs"])
+            expires = policy.get("expires_at")
+            limit = 0 if expires is not None and now >= expires else int(policy["max_gpus"])
+            busy = sum(len(running[job].get("cards", [])) for job in jobs if job in running)
+            budget = {"left": limit - busy, "max": limit, "blocked": set(policy.get("blocked", []))}
+            for job in jobs:
+                budgets[job] = budget
+        return budgets
+
+    def offline_ready(self, running, pending):
+        """Jobs this server can carry on with using only the cards it has."""
+
+        ready = set(running)
+        capacity = len(self.cards())
+        budgets = self.budgets(self.host.now(), running)
+        blocked = set()
+        for job, spec in sorted(pending.items(), key=lambda item: (item[1].get("order", 0), item[0])):
+            budget = budgets.get(job)
+            if (budget is not None and (job in budget["blocked"] or budget["max"] < spec["gpu_min"])) or any(
+                before["job"] in blocked for before in spec.get("after", [])
+            ):
+                blocked.add(job)
+                continue
+            if spec.get("frozen"):
+                break
+            if capacity < spec["gpu_min"] or any(
+                before["job"] not in ready and self.done_state(before["job"]) != "succeeded"
+                for before in spec.get("after", [])
+            ):
+                break
+            ready.add(job)
+        return sorted(ready)
 
     def _launch(self, job, spec, cards, boot, now):
         """Start a job on these cards; say whether it started, or else whether it waits to retry."""
@@ -490,7 +569,7 @@ class Queue:
 
 
 def _runner_running(root):
-    probe = FileLock(os.path.join(root, "runner.lock"), blocking=False)
+    probe = FileLock(os.path.join(root, "v2", "runner.lock"), blocking=False)
     if probe.acquire():
         probe.release()
         return False
@@ -504,9 +583,14 @@ def sync(root, payload, host):
     removed = []
     kept = []
     unknown = []
+    changed = []
+    frozen = []
     with queue.lock():
+        queue.take_over()
         now = host.now()
         boot = host.boot_id()
+        if "limits" in payload:
+            _write_json(queue.path("limits.json"), payload["limits"])
         if payload.get("ack"):
             queue.ack(int(payload["ack"]))
         running = queue.running()
@@ -525,14 +609,26 @@ def sync(root, payload, host):
                 # It started or ended here already; the events say how.
                 continue
             update = {key: spec[key] for key in SPEC_KEYS if key in spec}
-            if job in pending:
+            if job in pending and pending[job]["attempt"] != update["attempt"]:
                 # A lost reply can replay an older attempt after a local retry.
-                update["attempt"] = max(update["attempt"], pending[job]["attempt"])
+                continue
             if pending.get(job) != update:
                 _write_json(queue.path("pending", job + ".json"), update)
                 pending[job] = update
+        for job, attempt in payload.get("freeze", {}).items():
+            if job in running or queue.done_state(job) is not None:
+                changed.append(job)
+            elif job not in pending:
+                unknown.append(job)
+            elif pending[job]["attempt"] != attempt:
+                changed.append(job)
+            else:
+                frozen.append(job)
+                pending[job]["frozen"] = True
+                _write_json(queue.path("pending", job + ".json"), pending[job])
         for job, order in payload.get("order", {}).items():
-            if job in pending and pending[job].get("order") != order:
+            if job in pending and (pending[job].get("order") != order or pending[job].get("frozen")):
+                pending[job].pop("frozen", None)
                 pending[job]["order"] = order
                 _write_json(queue.path("pending", job + ".json"), pending[job])
         for job in payload.get("remove", []):
@@ -542,22 +638,39 @@ def sync(root, payload, host):
                 _remove(queue.path("pending", job + ".json"))
                 pending.pop(job, None)
                 removed.append(job)
-        for job in payload.get("stop", []):
-            if job in pending:
+        for control in payload.get("controls", []):
+            job, attempt, action = control["job"], control["attempt"], control["action"]
+            # Running wins if a crash left both files. A cancellation can never
+            # become a stop, even when the Mac's snapshot is already out of date.
+            if job in running:
+                record = running[job]
+                if action != "stop_running" or record["attempt"] != attempt:
+                    changed.append(job)
+                    continue
+                if os.path.exists(os.path.join(queue.run_dir(record["run"]), "exit")):
+                    changed.append(job)
+                    continue
+                if record.get("stop") is None and not record.get("cancel_requested"):
+                    record["cancel_requested"] = True
+                    _write_json(queue.path("running", job + ".json"), record)
+            elif job in pending:
+                if action != "cancel_waiting" or pending[job]["attempt"] != attempt:
+                    changed.append(job)
+                    continue
                 _write_json(queue.path("done", job + ".json"), {"state": "cancelled", "at": now})
                 queue.emit("ended", job, attempt=pending[job].get("attempt"), state="cancelled", code=None,
                            at=now, reason="cancelled before it started", retry=False)
                 _remove(queue.path("pending", job + ".json"))
                 del pending[job]
-            elif job in running:
-                record = running[job]
-                if record.get("stop") is None and not record.get("cancel_requested"):
-                    # Start the grace period only when watch() can send TERM.
-                    record["cancel_requested"] = True
-                    _write_json(queue.path("running", job + ".json"), record)
             elif queue.done_state(job) is None:
                 # Never handed over, or taken back: there is nothing here to stop.
                 unknown.append(job)
+                if action == "cancel_waiting":
+                    _write_json(queue.path("done", job + ".json"), {"state": "cancelled", "at": now})
+                    queue.emit("ended", job, attempt=attempt, state="cancelled", code=None, at=now,
+                               reason="cancelled before it started", retry=False)
+            elif queue.done_state(job) != "cancelled":
+                changed.append(job)
         for job, reason in payload.get("skip", {}).items():
             # A job it waits for ended on another server, where this one cannot see.
             if job in pending:
@@ -585,6 +698,12 @@ def sync(root, payload, host):
             "removed": removed,
             "kept": kept,
             "unknown": unknown,
+            "changed": changed,
+            "unverified": sorted(job for job, record in running.items()
+                                 if record.get("cancel_requested") and record.get("stop") is None),
+            "frozen": frozen,
+            "offline_ready": queue.offline_ready(running, pending),
+            "limits_ack": payload.get("limits_version") if "limits" in payload else None,
             "cards": [card["uuid"] for card in queue.cards()],
             "progress": queue.progress(running),
         }
@@ -603,10 +722,10 @@ def run(root, host):
     """Keep the queue going until nothing waits or runs."""
 
     queue = Queue(root, host)
-    alone = FileLock(os.path.join(root, "runner.lock"), blocking=False)
+    alone = FileLock(queue.path("runner.lock"), blocking=False)
     if not alone.acquire():
         return 0
-    with open(os.path.join(root, "runner.pid"), "w") as handle:
+    with open(queue.path("runner.pid"), "w") as handle:
         handle.write(str(os.getpid()))
     while True:
         with queue.lock():

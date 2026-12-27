@@ -6,7 +6,6 @@ import asyncio
 import difflib
 import json
 import os
-import re
 import secrets
 import shutil
 import stat
@@ -324,24 +323,44 @@ def daemon_uninstall(
     typer.echo(format_status(result, as_json=as_json))
 
 
+def _group_target(client: BrokerClient, name: str | None) -> dict[str, str]:
+    if name is None:
+        return {}
+    entry = client.get("/api/v2/directory", params={"group": name})["server_group"]
+    return {"server_group_id": entry["id"], "group_version": entry["version"]}
+
+
+def _named_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
+    # Put the same name a user can pass to --group in the first visible columns.
+    def project(row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": row["id"], "group": row.get("server_group_name"),
+            **{k: v for k, v in row.items() if k not in {"server_group_id", "server_group_name"}},
+        }
+
+    if "endpoint" in payload:
+        return {**payload, "endpoint": project(payload["endpoint"])}
+    return {**payload, "data": [project(row) for row in payload["data"]]}
+
+
 @endpoint_app.command("list")
 def endpoint_list(
     as_json: Annotated[bool, typer.Option("--json")]=False,
     url: Annotated[str | None, typer.Option(envvar="SERVERPILOT_URL")]=None,
     actor: Annotated[str | None, typer.Option(envvar="SERVERPILOT_ACTOR")]=None,
 ) -> None:
-    _print(_call(lambda: _client(url, actor).endpoints()), as_json)
+    _print(_named_endpoint(_call(lambda: _client(url, actor).endpoints())), as_json)
 
 
 @endpoint_app.command("add")
 def endpoint_add(
     host: str,
-    workspace: Annotated[str, typer.Option("--workspace", help="Working directory on the host.")],
-    project: Annotated[str, typer.Option("--project")],
+    workspace: Annotated[str | None, typer.Option("--workspace", help="Override the group working directory.")] = None,
+    project: Annotated[str | None, typer.Option("--project", help="Optional reporting attribution.")] = None,
     port: Annotated[int, typer.Option("--port")] = 22,
     user: Annotated[str, typer.Option("--user")] = "root",
     alias: Annotated[str | None, typer.Option("--alias")] = None,
-    group: Annotated[str | None, typer.Option("--group", help="Server group; a grouped host is reached only through it.")] = None,
+    group: Annotated[str | None, typer.Option("--group", help="Current group name.")] = None,
     profile: Annotated[str, typer.Option("--profile", help="linux, or a plugin id from `serverpilot plugin list`.")] = "linux",
     label: Annotated[list[str] | None, typer.Option("--label")] = None,
     endpoint_id: Annotated[str | None, typer.Option("--id")] = None,
@@ -351,14 +370,17 @@ def endpoint_add(
 ) -> None:
     """Register a host, then observe it once and report what came back."""
 
-    generated = "server-" + re.sub(r"[^a-z0-9]+", "-", host.lower()).strip("-")[:96] + f"-p{port}"
-    _print(_call(lambda: _client(url, actor).post("/api/v2/endpoints", {
-        "id": endpoint_id or generated, "host": host, "port": port, "ssh_user": user,
-        "ssh_alias": alias, "workspace_path": workspace, "server_group_id": group,
-        "observation_profile": profile, "labels": label or [],
-        "expected_gpu_count": None, "expected_gpu_total_vram_mib": None,
-        "owner_project_id": project,
-    }, idempotency_key=_idempotency_key(None))), as_json)
+    if workspace is None and group is None:
+        raise typer.BadParameter("give a group name with --group or a working directory with --workspace")
+    client = _client(url, actor)
+    body = {key: value for key, value in {
+        "id": endpoint_id, "host": host, "port": port, "ssh_user": user,
+        "ssh_alias": alias, "workspace_path": workspace, "observation_profile": profile,
+        "labels": label, "owner_project_id": project,
+    }.items() if value is not None}
+    body.update(_call(lambda: _group_target(client, group)))
+    result = _call(lambda: client.post("/api/v2/endpoints", body, idempotency_key=_idempotency_key(None)))
+    _print(_named_endpoint(result), as_json)
 
 
 @endpoint_app.command("update")
@@ -367,7 +389,7 @@ def endpoint_update(
     user: Annotated[str | None, typer.Option("--user")] = None,
     alias: Annotated[str | None, typer.Option("--alias")] = None,
     workspace: Annotated[str | None, typer.Option("--workspace")] = None,
-    group: Annotated[str | None, typer.Option("--group")] = None,
+    group: Annotated[str | None, typer.Option("--group", help="Current group name.")] = None,
     profile: Annotated[str | None, typer.Option("--profile")] = None,
     as_json: Annotated[bool, typer.Option("--json")] = False,
     url: Annotated[str | None, typer.Option(envvar="SERVERPILOT_URL")] = None,
@@ -377,13 +399,18 @@ def endpoint_update(
 
     body = {key: value for key, value in {
         "ssh_user": user, "ssh_alias": alias, "workspace_path": workspace,
-        "server_group_id": group, "observation_profile": profile,
+        "observation_profile": profile,
     }.items() if value is not None}
-    if not body:
+    if not body and group is None:
         raise typer.BadParameter("give at least one field to update")
-    _print(_call(lambda: _client(url, actor).patch(
-        f"/api/v2/endpoints/{endpoint_id}", body, idempotency_key=_idempotency_key(None),
-    )), as_json)
+    client = _client(url, actor)
+    target = _call(lambda: client.get("/api/v2/directory", params={"server": endpoint_id}))["endpoint"]
+    body["expected_version"] = target["version"]
+    body.update(_call(lambda: _group_target(client, group)))
+    result = _call(lambda: client.patch(
+        f"/api/v2/endpoints/{target['id']}", body, idempotency_key=_idempotency_key(None),
+    ))
+    _print(_named_endpoint(result), as_json)
 
 
 @endpoint_app.command("connect")

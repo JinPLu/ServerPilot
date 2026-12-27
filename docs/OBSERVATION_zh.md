@@ -27,7 +27,7 @@ endpoint 的 `observation_profile` 只能取两种值：内置的 `linux`，或�
 以上查询的具体命令行由代码固定（`src/serverpilot/observation_probe.py` 的 `GPU_QUERY`、
 `PROCESS_QUERY`、`IDENTITY_QUERY`、`HOST_RESOURCES_QUERY`、`GPU_META_QUERY`），endpoint 配置、REST/MCP
 输入和 Agent 都不能替换或追加参数。没有 NVIDIA runtime 或没有 GPU 的主机仍然可以登记：
-这类主机的 CPU/内存/存储观测正常可用，并在 MCP `gpu_status()` 的 `cpu_nodes` 中对 Agent 可见，只是不参与 GPU 分配。
+这类主机的 CPU/内存/存储观测正常可用，并在 MCP `status()` 的 `cpu_nodes` 中对 Agent 可见，只是不参与 GPU 分配。
 
 多台主机各自独立探测、各有自己的连接与命令超时预算，一台主机的失败或超时不影响其他
 主机的观测。到期仍没有新观测时，ServerPilot 把该主机视为连接或采集问题，停止分配它的

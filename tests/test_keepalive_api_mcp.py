@@ -19,7 +19,7 @@ from serverpilot.api import (
     _public_keepalive_result,
     claim_candidate_endpoint_ids,
 )
-from serverpilot.client import BrokerClientError
+from serverpilot.client import BrokerClientError, parse_broker_response
 from serverpilot.config import SSH_BUDGETS, InventoryConfig, ServerGroupConfig
 from serverpilot.keepalive_protocol import (
     KEEPALIVE_WORKER_MARKER,
@@ -1514,7 +1514,7 @@ def test_immediate_claim_reclaims_only_the_selected_verified_keeper_gpu(
         json=lease_payload,
         headers=_headers("claim-one-keeper"),
     )
-    assert repeated.status_code == 200
+    assert repeated.status_code == 200, repeated.text
     assert repeated.json()["lease"]["id"] == claimed.json()["lease"]["id"]
     assert repeated.json()["existing"] is True
     assert adapter.calls == [
@@ -1984,7 +1984,7 @@ def test_release_restores_the_selected_keeper_on_the_next_collection(
 
     released = client.post(
         f"/api/v2/leases/{claimed.json()['lease']['id']}/release",
-        json={"outcome": "completed"},
+        json={"outcome": "completed", "project": "project-a", "expected_epoch": 0},
         headers=_headers("release-before-restore"),
     )
     assert released.status_code == 200, released.text
@@ -2018,25 +2018,19 @@ def test_routine_agent_path_handles_keepalive_on_and_off(
 
     class RoutineClient:
         def get(self, path, *, params=None):  # type: ignore[no-untyped-def]
-            response = rest.get(path, params=params, headers=headers)
-            assert response.status_code == 200, response.text
-            return response.json()
+            return parse_broker_response(rest.get(path, params=params, headers=headers))
 
         def snapshot(self, **kwargs):  # type: ignore[no-untyped-def]
             # Mirror BrokerClient.snapshot: an unset endpoint_id is dropped
             # rather than sent as an empty value the broker would filter on.
             params = {key: value for key, value in kwargs.items() if value is not None}
-            response = rest.get("/api/v2/snapshot", params=params, headers=headers)
-            assert response.status_code == 200, response.text
-            return response.json()
+            return parse_broker_response(rest.get("/api/v2/snapshot", params=params, headers=headers))
 
         def post(self, path, body=None, *, idempotency_key=None):  # type: ignore[no-untyped-def]
             request_headers = dict(headers)
             if idempotency_key is not None:
                 request_headers["Idempotency-Key"] = idempotency_key
-            response = rest.post(path, json=body, headers=request_headers)
-            assert response.status_code == 200, response.text
-            return response.json()
+            return parse_broker_response(rest.post(path, json=body, headers=request_headers))
 
     monkeypatch.setattr(mcp_server, "_session_client", lambda actor: RoutineClient())
 
@@ -2046,7 +2040,7 @@ def test_routine_agent_path_handles_keepalive_on_and_off(
         headers=_headers("agent-path-on"),
     )
     assert enabled.status_code == 200, enabled.text
-    status_on = tools.gpu_status()
+    status_on = tools.status()
     assert status_on["groups"][0]["free"] == len(GPU_UUIDS)
     assert status_on["groups"][0]["largest_block"] == len(GPU_UUIDS)
 
@@ -2071,9 +2065,9 @@ def test_routine_agent_path_handles_keepalive_on_and_off(
         await collector.collect_selected(app.state.service, [endpoint])
 
     asyncio.run(collect_restarted_workers())
-    unavailable = tools.gpu_status()
+    unavailable = tools.status()
     assert unavailable["groups"][0]["free"] == 0
-    server_detail = tools.gpu_status(server_id="endpoint-a")
+    server_detail = tools.status(server="endpoint-a")
     cards = server_detail["nodes"][0]["cards"]
     assert {card["status"] for card in cards} == {"conflict"}
     assert {card["gpu_id"] for card in cards} == set(GPU_UUIDS)
@@ -2088,11 +2082,11 @@ def test_routine_agent_path_handles_keepalive_on_and_off(
     asyncio.run(recover_restarted_workers())
     assert adapter.calls == calls_before_recovery
     assert adapter.attest_calls[-1] == ("endpoint-a", GPU_UUIDS)
-    recovered_status = tools.gpu_status()
+    recovered_status = tools.status()
     assert recovered_status["groups"][0]["free"] == len(GPU_UUIDS)
 
-    allocation_on = tools.gpu_apply(duration_seconds=3600,
-        server_id="endpoint-a", gpu_count=1, task="Agent 占卡开启申请验收"
+    allocation_on = tools.allocate(duration_seconds=3600,
+        server="endpoint-a", gpu_count=1, task="Agent 占卡开启申请验收"
     )
     assert len(allocation_on["servers"][0]["cards"]) == 1
     assert allocation_on["servers"][0]["cwd"]
@@ -2102,10 +2096,10 @@ def test_routine_agent_path_handles_keepalive_on_and_off(
     # Keepalive reclamation is per-card: only the claimed GPU's helper stops,
     # and the sibling stays advertised as allocatable capacity.
     assert len(adapter.active_pids) == len(GPU_UUIDS) - 1
-    after_one = tools.gpu_status()
+    after_one = tools.status()
     assert after_one["groups"][0]["free"] == 1
     assert [item["task"] for item in after_one["mine"]] == ["Agent 占卡开启申请验收"]
-    tools.gpu_release(task="Agent 占卡开启申请验收")
+    assert tools.release(run=allocation_on["run"], version=allocation_on["version"])["ended"]
 
     async def restore_then_disable() -> None:
         endpoint = app.state.service.collector_endpoint("endpoint-a")
@@ -2129,15 +2123,60 @@ def test_routine_agent_path_handles_keepalive_on_and_off(
         headers=_headers("agent-path-off"),
     )
     assert disabled.status_code == 200, disabled.text
-    status_off = tools.gpu_status()
+    # The App changed the server after this agent last inspected it.
+    # Refuse the stale request without starting a claim or touching any workers.
+    stale = tools.allocate(task="Agent 占卡关闭申请验收", server="endpoint-a", duration_seconds=3600)
+    assert stale["error"]["code"] == "state_changed"
+    assert stale["error"]["next"] == {"tool": "status", "args": {"server": "endpoint-a"}}
+    assert adapter.active_pids == {}
+    current = tools.status(server="endpoint-a")
+    assert current["server"]["version"] != server_detail["server"]["version"]
+    status_off = tools.status()
     assert status_off["groups"][0]["free"] == len(GPU_UUIDS)
+    assert status_off["mine"] == []
 
-    allocation_off = tools.gpu_apply(duration_seconds=3600,
-        server_id="endpoint-a", gpu_count=1, task="Agent 占卡关闭申请验收"
+    allocation_off = tools.allocate(duration_seconds=3600,
+        server="endpoint-a", gpu_count=1, task="Agent 占卡关闭申请验收"
     )
     assert len(allocation_off["servers"][0]["cards"]) == 1
     assert adapter.active_pids == {}
-    tools.gpu_release(task="Agent 占卡关闭申请验收")
+    assert tools.release(run=allocation_off["run"], version=allocation_off["version"])["ended"]
+
+
+def test_mcp_keepalive_writes_can_be_repeated_and_reversed_without_a_stale_target(
+    build_app, inventory: InventoryConfig, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = FakeKeepaliveAdapter()
+    collector = FakeTargetedCollector(adapter)
+    app, _ = _keepalive_app(build_app, inventory, adapter=adapter, collector=collector)
+
+    async def run() -> None:
+        base = "http://127.0.0.1:8787"
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base) as client:
+            monkeypatch.setattr(mcp_server, "_http_client", client)
+            monkeypatch.setattr(mcp_server, "_broker_url", lambda: base)
+
+            async def configure(enabled: bool, **targets: int) -> dict:
+                _, result = await mcp.call_tool("server", {
+                    "action": "keepalive", "server": "endpoint-a", "project": "tests",
+                    "keepalive": {"enabled": enabled, **targets},
+                })
+                assert result["ok"], result
+                return result
+
+            started = await configure(True, target_utilization_pct=95)
+            assert set(adapter.active_pids) == set(GPU_UUIDS)
+            calls = list(adapter.calls)
+            repeated = await configure(True)
+            assert calls == adapter.calls
+            stopped = await configure(False)
+            assert adapter.active_pids == {}
+            assert started["keepalive"]["actual"] == repeated["keepalive"]["actual"] == "ON"
+            assert stopped["keepalive"]["actual"] == "OFF"
+            response = await client.get("/api/v2/directory", params={"server": "endpoint-a"})
+            assert response.json()["endpoint"]["keepalive_target_utilization_pct"] == 95
+
+    asyncio.run(run())
 
 
 def test_keepalive_recovery_rejects_mismatched_helper_attestation(
@@ -2277,8 +2316,9 @@ def test_keepalive_capability_and_mcp_instructions() -> None:
     listed = asyncio.run(mcp.list_tools())
     assert all(item.name != "gpu_set_keepalive" for item in listed)
     instructions = mcp_server.MCP_INSTRUCTIONS.lower()
-    assert "four tools cover gpu work" in instructions
-    assert "serverpilot's own keepalive hold" in instructions
+    assert len(listed) == 8
+    assert "server" in {item.name for item in listed}
+    assert "own keepalive hold" in instructions
     assert "stopped before allocation" in instructions
     assert "cwd is a working directory" in instructions
     # The field name matters: an agent that is not told about code_location
@@ -2481,7 +2521,7 @@ def test_explicit_keepalive_enable_overrides_cooldown_and_state_exposes_it(
     lease_id = claimed.json()["lease"]["id"]
     released = client.post(
         f"/api/v2/leases/{lease_id}/release",
-        json={"outcome": "completed"},
+        json={"outcome": "completed", "project": "project-a", "expected_epoch": 0},
         headers=_headers("cooldown-release"),
     )
     assert released.status_code == 200, released.text

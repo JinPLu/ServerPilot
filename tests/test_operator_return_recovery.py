@@ -27,7 +27,7 @@ def _return(client, lease_id, key="return-task", actor="human"):
     return client.post(
         f"/api/v2/operator/leases/{lease_id}/release",
         headers={"X-ServerPilot-Actor": actor, "X-ServerPilot-Client": "desktop-app", "Idempotency-Key": key},
-        json={"reason": "desktop release"},
+        json={"reason": "desktop release", "expected_epoch": 0},
     )
 
 

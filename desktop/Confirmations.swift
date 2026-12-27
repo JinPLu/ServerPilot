@@ -13,9 +13,9 @@ enum DesktopError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .projectRootMissing:
-            return "应用内置运行资源不完整。请重新安装 ServerPilot.app，或为开发构建设置 SERVERPILOT_ROOT。"
+            return "应用资源不完整，请让 Agent 修复本机安装。"
         case .brokerExecutableMissing:
-            return "未找到已安装的 ServerPilot CLI。请在仓库根目录执行 `uv tool install --force .` 安装或升级命令行工具后重新打开应用。开发或测试可设置 SERVERPILOT_CLI 指向可执行文件。"
+            return "未找到本机服务，请让 Agent 检查 ServerPilot 的安装。"
         case .commandFailed(let details):
             return details
         }
@@ -71,7 +71,9 @@ func confirmLeaseRelease(
         alert.addButton(withTitle: "归还并结束进程")
         alert.buttons.first?.hasDestructiveAction = true
     }
-    alert.addButton(withTitle: "取消")
+    alert.informativeText = "\(lease.projectID) · \(lease.taskReference ?? "未标注任务")\n\n" + alert.informativeText
+    alert.buttons.first?.keyEquivalent = ""
+    alert.addButton(withTitle: "取消").keyEquivalent = "\r"
     return alert.runModal() == .alertFirstButtonReturn
 }
 
@@ -156,7 +158,7 @@ func confirmEmptyKeepaliveCleanup(gpuCount: Int) -> Bool {
 
 func confirmEndpointsDelete(_ endpoints: [EndpointRecord]) -> Bool {
     let listLimit = 12
-    var listed = endpoints.prefix(listLimit).map(\.sshCommand)
+    var listed = endpoints.prefix(listLimit).map(\.loginAddress)
     if endpoints.count > listLimit {
         listed.append("…以及另外 \(endpoints.count - listLimit) 台")
     }

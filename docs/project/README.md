@@ -6,6 +6,8 @@ Read this index and its links on demand, using `MAINLINE.md` and `DECISIONS.md` 
 
 ## Current state
 
+- **Personal agents and the desktop (2026-12-27).** [Mainline](MAINLINE.md) covers one-time instructions, project delegation, the new tool contract and independent agent and native App acceptance. [Current checks](../IMPLEMENTATION_STATUS_zh.md).
+
 - **Desktop and core workflows (2026-12-21, 6.2.2).** Servers is the default. See the [review](records/core-workflow-review.md) for navigation, interrupted returns, history pagination and queue transport.
 
 - **Tasks page (2026-12-21, 6.2.2).** Large queues made the page slow to open and refresh. See the [display decision](plans/task-queue-and-lanes.md) and [measurements](../IMPLEMENTATION_STATUS_zh.md).

@@ -7,25 +7,27 @@ struct SettingsDashboard: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                if store.canRefresh {
+                    section("项目委托") {
+                        ProjectDelegationList(store: store)
+                    }
+                }
                 if store.supportsCollectorSettings {
                     section("数据采集") { intervalControl }
-                }
-                if store.supportsMcpEntry {
-                    section("Agent MCP") { mcpEntry }
                 }
                 section("本机服务") {
                     fact("连接", connectionValue)
                     Divider()
-                    fact("服务地址", store.serviceAddress)
-                    Divider()
-                    fact("版本", store.serviceInfo?.version ?? "—")
-                }
-                section("数据状态") {
-                    fact("快照", snapshotValue)
-                    Divider()
-                    fact("清单", inventoryValue)
-                    Divider()
-                    fact("资源变更", mutationValue)
+                    DisclosureGroup("连接详情") {
+                        VStack(spacing: 10) {
+                            fact("服务地址", store.serviceAddress)
+                            fact("版本", store.serviceInfo?.version ?? "—")
+                            fact("快照", snapshotValue)
+                            fact("清单", inventoryValue)
+                            fact("资源变更", mutationValue)
+                        }.padding(.top, 8)
+                    }
+                    .accessibilityIdentifier("service-details")
                 }
             }
             .padding(.horizontal, 24)
@@ -37,7 +39,6 @@ struct SettingsDashboard: View {
         .task(id: store.serviceInfo) {
             guard store.canRefresh else { return }
             store.requestCollectorSettings()
-            store.requestMcpEntry()
         }
     }
 
@@ -98,46 +99,6 @@ struct SettingsDashboard: View {
             } else {
                 retry("无法读取采集间隔", action: store.requestCollectorSettings)
             }
-        }
-    }
-
-    @ViewBuilder
-    private var mcpEntry: some View {
-        if let command = store.mcpEntry?.command, let config = store.mcpEntry?.configJSON {
-            HStack(spacing: 12) {
-                Text("入口路径").fixedSize()
-                Spacer(minLength: 0)
-                Text(command)
-                    .font(Typography.command)
-                    .foregroundStyle(DesignTokens.mutedInk)
-                    .textSelection(.enabled)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .help(command)
-                CopyTextButton(text: command, label: "复制入口路径")
-            }
-            Divider()
-            HStack(alignment: .firstTextBaseline, spacing: 12) {
-                DisclosureGroup("mcpServers 配置") {
-                    Text(config)
-                        .font(Typography.command)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, 8)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                Spacer(minLength: 0)
-                CopyTextButton(text: config, label: "复制 mcpServers 配置")
-            }
-        } else if store.mcpEntryLoading {
-            Text("正在读取 MCP 入口…").foregroundStyle(DesignTokens.mutedInk)
-        } else if store.mcpEntry?.available == false {
-            retry("未找到 serverpilot-mcp，请在项目目录安装后重试。", action: store.requestMcpEntry)
-            Text("uv tool install --force .")
-                .font(Typography.command)
-                .textSelection(.enabled)
-        } else {
-            retry("无法读取 MCP 入口", action: store.requestMcpEntry)
         }
     }
 

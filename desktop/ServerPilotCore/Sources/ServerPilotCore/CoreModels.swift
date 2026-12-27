@@ -594,10 +594,10 @@ public struct SchedulerCapacity: Equatable, Sendable {
 }
 
 public struct ServerGroupRecord: Identifiable, Equatable, Sendable {
+    public let version: String?
     public let id: String
     public let displayName: String
     public let workspacePath: String
-    public let environmentNotes: String
     public let description: String
     public let allocation: ServerGroupAllocation?
     public let limits: ServerGroupLimits?
@@ -643,7 +643,7 @@ public struct ServerGroupRecord: Identifiable, Equatable, Sendable {
         self.id = id
         self.displayName = raw.string("display_name") ?? id
         self.workspacePath = workspacePath
-        self.environmentNotes = raw.string("environment_notes") ?? ""
+        self.version = raw.string("version")
         self.description = raw.string("description") ?? ""
     }
 
@@ -651,7 +651,7 @@ public struct ServerGroupRecord: Identifiable, Equatable, Sendable {
         id: String,
         displayName: String,
         workspacePath: String,
-        environmentNotes: String = "",
+        version: String? = nil,
         description: String = "",
         allocation: ServerGroupAllocation? = nil,
         limits: ServerGroupLimits? = nil,
@@ -660,7 +660,7 @@ public struct ServerGroupRecord: Identifiable, Equatable, Sendable {
         self.id = id
         self.displayName = displayName
         self.workspacePath = workspacePath
-        self.environmentNotes = environmentNotes
+        self.version = version
         self.description = description
         self.allocation = allocation
         self.limits = limits
@@ -719,6 +719,7 @@ public struct ResourceNodeRecord: Identifiable, Equatable, Sendable {
 }
 
 public struct EndpointRecord: Identifiable, Equatable, Sendable {
+    public let version: String?
     public let id: String
     public let host: String
     public let port: Int
@@ -729,6 +730,7 @@ public struct EndpointRecord: Identifiable, Equatable, Sendable {
     public let workspacePathOverride: String?
     public let observationProfile: String
     public let keepaliveAdapterID: String?
+    public let resourceKind: String?
     public let keepalive: EndpointKeepaliveSummary
     public let monitorStatus: String
     public let monitorError: String?
@@ -768,6 +770,7 @@ public struct EndpointRecord: Identifiable, Equatable, Sendable {
         guard let id = raw.string("id"), let host = raw.string("host"), let sshUser = raw.string("ssh_user") else {
             return nil
         }
+        self.version = raw.string("version")
         self.id = id
         self.host = host
         self.port = raw.int("port", default: 22)
@@ -780,6 +783,7 @@ public struct EndpointRecord: Identifiable, Equatable, Sendable {
         self.workspacePathOverride = (pathOverride?.isEmpty == false) ? pathOverride : nil
         self.observationProfile = raw.string("observation_profile") ?? "linux"
         self.keepaliveAdapterID = raw.string("keepalive_adapter_id")
+        self.resourceKind = raw.string("resource_kind")
         guard let keepalive = EndpointKeepaliveSummary(
             raw: raw["keepalive"] as? [String: Any] ?? [:],
             fallbackConfigured: keepaliveAdapterID != nil
@@ -822,6 +826,10 @@ public struct EndpointRecord: Identifiable, Equatable, Sendable {
         return "\(address):\(port)"
     }
 
+    public var loginAddress: String {
+        sshUser.isEmpty ? connectionAddress : "\(sshUser)@\(connectionAddress)"
+    }
+
     public var sshCommand: String {
         let target = sshAlias ?? "\(sshUser)@\(host)"
         return "ssh -p \(port) \(target)"
@@ -851,6 +859,9 @@ public struct EndpointRecord: Identifiable, Equatable, Sendable {
     /// itself, so it is read only as a reason for silence and never as the
     /// status.
     public var monitorDetail: String? {
+        if monitorErrorCode == "host_key_rejected" {
+            return EndpointRecord.causeText(for: monitorErrorCode)
+        }
         if monitorStatus == "PENDING" {
             return "正在进行首次连接"
         }
@@ -891,21 +902,21 @@ public struct EndpointRecord: Identifiable, Equatable, Sendable {
     /// because a cause the reader cannot act on is not worth the line.
     static func causeText(for code: String?) -> String? {
         switch code {
-        case "auth_failed": return "SSH 验证失败 · 检查账号和密钥"
+        case "auth_failed": return "登录失败 · 请让 Agent 核对账号和密钥"
         case "host_key_rejected": return "主机密钥不被接受 · 需要人工确认服务器指纹"
-        case "connection_refused": return "连接被拒绝 · 检查 SSH 服务和端口"
+        case "connection_refused": return "连接被拒绝 · 请让 Agent 核对服务和端口"
         case "network_unreachable": return "网络不可达 · 检查网络或 VPN"
-        case "dns_failure": return "主机名无法解析 · 检查地址"
+        case "dns_failure": return "找不到服务器 · 请让 Agent 核对地址"
         case "connect_timeout": return "连接超时 · 检查网络或 VPN"
         case "connection_reset": return "连接被中断 · 检查网络或 VPN"
         case "command_timeout": return "服务器响应过慢 · 检查服务器负载"
-        case "remote_error": return "服务器上的采集命令失败 · 检查 nvidia-smi 与权限"
+        case "remote_error": return "服务器采集失败 · 请让 Agent 检查环境和权限"
         case "parse_error": return "服务器返回的数据无法解析"
         case "session_missing": return "登录连接已失效 · 需要恢复连接"
         case "connection_failed": return "连接恢复已停止 · 需要检查连接"
-        case "plugin_error": return "插件无法连接该集群 · 按插件说明手动建立连接"
-        case "ssh_failed": return "无法连接服务器 · 检查 SSH"
-        case "local_error": return "本机采集出错 · 见 ServerPilot 日志"
+        case "plugin_error": return "集群连接失败 · 请让 Agent 检查登录状态"
+        case "ssh_failed": return "无法连接服务器 · 请让 Agent 检查连接"
+        case "local_error": return "本机采集失败 · 请让 Agent 检查日志"
         default: return nil
         }
     }
@@ -1551,6 +1562,7 @@ public struct LeaseRecord: Identifiable, Equatable, Sendable {
         }
     }
 
+    public let resourceEpoch: Int?
     public let id: String
     public let actorID: String
     public let projectID: String
@@ -1590,6 +1602,7 @@ public struct LeaseRecord: Identifiable, Equatable, Sendable {
         guard (raw.string("kind") ?? "workload").lowercased() != "keepalive" else {
             return nil
         }
+        self.resourceEpoch = raw.optionalInt("resource_epoch")
         self.id = id
         self.actorID = actorID
         self.projectID = projectID
@@ -1714,7 +1727,7 @@ public enum EndpointDraftError: LocalizedError, Equatable, Sendable {
     case invalidEndpointFields
 
     public var errorDescription: String? {
-        "请填写有效的服务器地址、端口、SSH 用户、绝对远端工作区路径和服务器标识。"
+        "服务器配置不完整，请让 Agent 核对连接、分组和工作路径。"
     }
 }
 
@@ -1843,68 +1856,27 @@ public struct EndpointUpdateDraft: Equatable, Sendable {
 }
 
 public struct ServerGroupDraft: Equatable, Sendable {
-    public let id: String
     public let displayName: String
     public let workspacePath: String
-    public let environmentNotes: String
-    public let description: String
-
-    public init(
-        id: String,
-        displayName: String,
-        workspacePath: String,
-        environmentNotes: String = "",
-        description: String = ""
-    ) throws {
-        let cleanedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanedPath = workspacePath.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanedNotes = environmentNotes.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanedDescription = description.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard
-            CoreFieldValidation.isSlugID(cleanedID),
-            CoreFieldValidation.isPlainDisplayName(cleanedName),
-            CoreFieldValidation.isAbsoluteWorkspacePath(cleanedPath),
-            CoreFieldValidation.isPlainEnvironmentNotes(cleanedNotes),
-            CoreFieldValidation.isPlainDescription(cleanedDescription)
-        else {
-            throw ServerGroupDraftError.invalidGroupFields
-        }
-        self.id = cleanedID
-        self.displayName = cleanedName
-        self.workspacePath = cleanedPath
-        self.environmentNotes = cleanedNotes
-        self.description = cleanedDescription
-    }
-}
-
-public struct ServerGroupUpdateDraft: Equatable, Sendable {
-    public let displayName: String
-    public let workspacePath: String
-    public let environmentNotes: String
     public let description: String
 
     public init(
         displayName: String,
         workspacePath: String,
-        environmentNotes: String = "",
         description: String = ""
     ) throws {
         let cleanedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanedPath = workspacePath.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanedNotes = environmentNotes.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanedDescription = description.trimmingCharacters(in: .whitespacesAndNewlines)
         guard
             CoreFieldValidation.isPlainDisplayName(cleanedName),
             CoreFieldValidation.isAbsoluteWorkspacePath(cleanedPath),
-            CoreFieldValidation.isPlainEnvironmentNotes(cleanedNotes),
             CoreFieldValidation.isPlainDescription(cleanedDescription)
         else {
             throw ServerGroupDraftError.invalidGroupFields
         }
         self.displayName = cleanedName
         self.workspacePath = cleanedPath
-        self.environmentNotes = cleanedNotes
         self.description = cleanedDescription
     }
 
@@ -1912,7 +1884,6 @@ public struct ServerGroupUpdateDraft: Equatable, Sendable {
         try self.init(
             displayName: group.displayName,
             workspacePath: group.workspacePath,
-            environmentNotes: group.environmentNotes,
             description: group.description
         )
     }
@@ -1922,38 +1893,7 @@ public enum ServerGroupDraftError: LocalizedError, Equatable, Sendable {
     case invalidGroupFields
 
     public var errorDescription: String? {
-        "请填写有效的名称、绝对工作路径和纯文本说明。"
-    }
-}
-
-/// A group's id, made from the name a person typed so nobody has to invent
-/// one: Chinese becomes pinyin, anything else is folded to ASCII, and a name
-/// already taken gets a number.  Agents ask for a group by this id.
-public enum ServerGroupIdentifier {
-    public static func make(from displayName: String, taken: Set<String>) -> String {
-        let latin = displayName.applyingTransform(.toLatin, reverse: false) ?? displayName
-        let ascii = (latin.applyingTransform(.stripDiacritics, reverse: false) ?? latin).lowercased()
-        var slug = ""
-        for scalar in ascii.unicodeScalars {
-            if ("a"..."z").contains(scalar) || ("0"..."9").contains(scalar) {
-                slug.unicodeScalars.append(scalar)
-            } else if !slug.isEmpty, !slug.hasSuffix("-") {
-                slug.append("-")
-            }
-        }
-        while slug.hasSuffix("-") { slug.removeLast() }
-        if slug.count < 2 || !(slug.unicodeScalars.first.map { ("a"..."z").contains($0) } ?? false) {
-            slug = slug.isEmpty ? "group" : "group-\(slug)"
-        }
-        slug = String(slug.prefix(120))
-        while slug.hasSuffix("-") { slug.removeLast() }
-        var candidate = slug
-        var number = 2
-        while taken.contains(candidate) {
-            candidate = "\(slug)-\(number)"
-            number += 1
-        }
-        return candidate
+        "分组信息无效，请让 Agent 核对名称、路径和说明。"
     }
 }
 
@@ -1962,7 +1902,26 @@ public struct ServerMove: Sendable {
     public let endpoint: EndpointRecord
     public let draft: EndpointUpdateDraft
 
-    public init(endpoint: EndpointRecord, draft: EndpointUpdateDraft) {
+    public let groupVersion: String?
+
+    /// Move only the reviewed machine. Joining inherits the destination's
+    /// directory. Leaving preserves the effective path, including overrides.
+    init(_ endpoint: EndpointRecord, to group: ServerGroupRecord?) throws {
+        guard endpoint.version != nil, group == nil || group?.version != nil else {
+            throw EndpointDraftError.invalidEndpointFields
+        }
+        let draft = try EndpointUpdateDraft(
+            sshUser: endpoint.sshUser,
+            workspacePath: group == nil ? (endpoint.workspacePath ?? "") : "",
+            observationProfile: endpoint.observationProfile,
+            serverGroupID: group?.id,
+            workspacePathOverride: nil
+        )
+        self.init(endpoint: endpoint, draft: draft, groupVersion: group?.version)
+    }
+
+    public init(endpoint: EndpointRecord, draft: EndpointUpdateDraft, groupVersion: String? = nil) {
+        self.groupVersion = groupVersion
         self.endpoint = endpoint
         self.draft = draft
     }
@@ -1999,10 +1958,6 @@ enum CoreFieldValidation {
         return value.unicodeScalars.allSatisfy { scalar in
             scalar != "\0" && scalar != "\n" && scalar != "\r" && scalar != "\t"
         }
-    }
-
-    static func isPlainEnvironmentNotes(_ value: String) -> Bool {
-        isPlainText(value, maxLength: 8_000)
     }
 
     static func isPlainDescription(_ value: String) -> Bool {

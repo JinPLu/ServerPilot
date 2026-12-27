@@ -94,6 +94,10 @@ def spec(job: str, order: int, gpu_min: int = 1, gpu_max: int | None = None, **e
     return value
 
 
+def control(job: str, action: str = "cancel_waiting", attempt: int = 1) -> dict:
+    return {"job": job, "action": action, "attempt": attempt}
+
+
 def kinds(reply: dict) -> list[tuple[str, str]]:
     return [(event["kind"], event["job"]) for event in reply["events"]]
 
@@ -192,7 +196,7 @@ def test_a_waiting_dependency_holds_the_line(queue) -> None:
 def test_stopping_a_waiting_job_and_a_running_one(queue) -> None:
     host, _root, sync = queue
     sync(cards=cards(0), put=[spec("a", 1), spec("b", 2)])
-    reply = sync(stop=["b", "a", "ghost"])
+    reply = sync(controls=[control("b"), control("a", "stop_running"), control("ghost")])
 
     cancelled = next(event for event in reply["events"] if event["job"] == "b" and event["kind"] == "ended")
     assert cancelled["state"] == "cancelled" and cancelled["reason"] == "cancelled before it started"
@@ -257,7 +261,7 @@ def test_batch_stop_recovers_the_journal_once_and_respects_intervening_writes(qu
 
     monkeypatch.setattr(queue_runner.Queue, "events", counted_read)
     jobs = [spec(str(i), i) for i in range(256)]
-    reply = sync(put=jobs, stop=[job["job"] for job in jobs], cards=cards(0))
+    reply = sync(put=jobs, controls=[control(job["job"]) for job in jobs], cards=cards(0))
     assert not host.spawned and not reply["pending"]
     assert [event["seq"] for event in reply["events"]] == list(range(1, 258))
     assert reads == 2  # One recovery, one reply.
@@ -335,7 +339,7 @@ def test_a_cut_install_keeps_the_previous_runner_and_version(tmp_path: Path) -> 
 
 def test_cut_update_does_nothing_then_retry_cancels_before_start_and_replays_once(queue, monkeypatch, capsys):
     host, root, sync = queue
-    sync(put=[spec("first", 1)], stop=["first"])
+    sync(put=[spec("first", 1)], controls=[control("first")])
     previous = queue_runner.Queue(str(root), host).events()
     assert len(previous) == 1
     rng = random.Random(83)
@@ -343,7 +347,7 @@ def test_cut_update_does_nothing_then_retry_cancels_before_start_and_replays_onc
     jobs = [spec(name, index, command="echo 训练") for name, index in list(order.items())[:3]]
     a, b, c = [job["job"] for job in jobs]
     order[b], order[c] = order[c], order[b]
-    payload = {"ack": previous[0]["seq"], "order": order, "put": jobs, "stop": [a], "cards": cards(0)}
+    payload = {"ack": previous[0]["seq"], "order": order, "put": jobs, "controls": [control(a)], "cards": cards(0)}
     data = json.dumps(payload, ensure_ascii=False).encode()
     assert len(data) > 128 * 1024
     monkeypatch.setattr(queue_runner, "Host", lambda: host)
@@ -411,3 +415,98 @@ assert json.load(sys.stdin.buffer)["label"] == "训练" * 200000
     monkeypatch.setattr(job_runner, "MAX_QUEUE_REPLY_BYTES", 1024)
     with pytest.raises(job_runner.JobRunnerError, match="reply exceeded"):
         asyncio.run(job_runner.sync(run, endpoint, endpoint.id, {"label": "训练" * 200_000}))
+
+
+def test_controls_never_cross_a_launch_or_retry(queue):
+    host, root, sync = queue
+    sync(cards=cards(0), put=[spec("a", 1, retries=1), spec("b", 2)])
+    reply = sync(controls=[control("a"), control("b", "stop_running")])
+    assert reply["changed"] == ["a", "b"]
+    assert not host.signals
+    assert reply["running"] == ["a"] and reply["pending"] == ["b"]
+    host.finish("a", 1, 1)
+    sync(cards=[])
+    reply = sync(controls=[control("a")], freeze={"a": 1}, cards=cards(0))
+    assert "a" in reply["changed"] and reply["running"] == ["a"]
+    reply = sync(controls=[control("a", "stop_running")])
+    assert reply["changed"] == ["a"] and not host.signals
+    assert not queue_runner.Queue(str(root), host).running()["a"].get("cancel_requested")
+
+
+def test_limits_bound_project_parallelism_offline_and_allow_other_projects(queue):
+    host, root, sync = queue
+    limits = {"alpha": {"jobs": ["a", "b", "c"], "max_gpus": 1, "expires_at": host.clock + 5}}
+    reply = sync(
+        limits=limits, limits_version="v1", cards=cards(0, 1, 2),
+        put=[spec("a", 1, gpu_max=2), spec("b", 2), spec("c", 3), spec("d", 4)],
+    )
+    assert reply["limits_ack"] == "v1" and reply["running"] == ["a", "d"]
+    assert host.spawned[0]["env"]["SERVERPILOT_GPU_COUNT"] == "1"
+    remote = queue_runner.Queue(str(root), host)
+    host.finish("a", 1, 0)
+    remote.tick()
+    assert set(remote.running()) == {"b", "d"}
+    host.clock += 5
+    host.finish("b", 1, 0)
+    remote.tick()
+    assert set(remote.running()) == {"d"} and set(remote.pending()) == {"c"}
+    assert sync()["offline_ready"] == ["d"]
+    limits["alpha"].update(expires_at=None, blocked=["c"])
+    reply = sync(limits=limits, limits_version="v2", put=[spec("e", 5, after=[{"job": "c"}])])
+    assert reply["limits_ack"] == "v2" and reply["pending"] == ["c", "e"]
+    assert sync(limits={}, limits_version="v3")["running"] == ["c", "d"]
+
+
+def test_queue_takeover_isolates_work_from_an_already_running_older_loop(queue):
+    host, root, sync = queue
+    (root / "pending").mkdir()
+    (root / "pending" / "a.json").write_text(json.dumps(spec("a", 1)))
+    (root / "cards.json").write_text(json.dumps(cards(0)))
+    with queue_runner.FileLock(str(root / "runner.lock")):
+        reply = sync(limits={"alpha": {"jobs": ["a"], "max_gpus": 0}}, limits_version="v1")
+    assert reply["pending"] == ["a"] and not host.spawned and host.runner_starts == 1
+    assert not (root / "cards.json").exists() and not list((root / "pending").iterdir())
+    assert sync(limits={})["running"] == ["a"]
+
+
+def test_runner_fails_closed_on_malformed_limits(queue):
+    host, root, sync = queue
+    sync(cards=cards(0), put=[spec("a", 1)], limits={"restricted": {"jobs": ["a"], "max_gpus": 0}})
+    remote = queue_runner.Queue(str(root), host)
+    (root / "v2" / "limits.json").write_text("broken")
+    with pytest.raises(ValueError, match="unreadable project limits"):
+        remote.tick()
+    assert not host.spawned
+    assert sync(limits={})["running"] == ["a"]
+
+
+def test_stop_signal_denied_cannot_claim_a_termination(queue, monkeypatch):
+    host, _root, sync = queue
+    sync(cards=cards(0), put=[spec("a", 1)])
+    with monkeypatch.context() as scoped:
+        scoped.setattr(host, "signal_group", lambda *args: False)
+        reply = sync(controls=[control("a", "stop_running")])
+        assert reply["running"] == reply["unverified"] == ["a"]
+    host.finish("a", 1, 0)
+    reply = sync()
+    assert reply["events"][-1]["state"] == "succeeded" and not host.signals
+
+
+def test_blocked_dependency_does_not_block_unrelated_work(queue):
+    _host, _root, sync = queue
+    reply = sync(
+        cards=cards(0, 1),
+        put=[spec("parent", 1), spec("child", 2, after=[{"job": "parent"}]), spec("other", 3)],
+        limits={"alpha": {"jobs": ["parent", "child"], "blocked": ["parent"], "max_gpus": 1}},
+    )
+    assert reply["running"] == reply["offline_ready"] == ["other"]
+    assert reply["pending"] == ["child", "parent"]
+
+
+def test_damaged_remote_record_never_allows_reusing_an_unverified_card(queue):
+    host, root, sync = queue
+    sync(cards=cards(0), put=[spec("active", 1), spec("next", 2)])
+    (root / "v2" / "running" / "active.json").write_text("broken")
+    with pytest.raises(ValueError, match="cannot verify card ownership"):
+        sync(controls=[control("active", "stop_running")])
+    assert not host.signals and len(host.spawned) == 1

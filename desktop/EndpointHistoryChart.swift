@@ -8,6 +8,7 @@ import Charts
 struct EndpointTelemetryHistoryPanel: View {
     @ObservedObject var store: BrokerStore
     let endpoint: EndpointRecord
+    let cpuOnly: Bool
     @State private var range: EndpointTelemetryRange = .oneHour
 
     private var history: EndpointTelemetryHistory? {
@@ -57,7 +58,7 @@ struct EndpointTelemetryHistoryPanel: View {
                 DetailCallout(icon: "exclamationmark.triangle.fill", color: DesignTokens.danger, message: error)
             } else if let history, !history.samples.isEmpty {
                 if history.endpointID == endpoint.id {
-                    EndpointTelemetryHistoryChart(history: history).equatable()
+                    EndpointTelemetryHistoryChart(history: history, cpuOnly: cpuOnly).equatable()
                 } else {
                     DetailCallout(
                         icon: "exclamationmark.shield.fill",
@@ -92,8 +93,7 @@ struct EndpointTelemetryHistoryPanel: View {
 
 private struct EndpointTelemetryHistoryChart: View, Equatable {
     let history: EndpointTelemetryHistory
-
-    static func == (lhs: Self, rhs: Self) -> Bool { lhs.history == rhs.history }
+    let cpuOnly: Bool
 
     var body: some View {
         let prepared = EndpointTelemetryPreparedHistory(history: history)
@@ -118,32 +118,31 @@ private struct EndpointTelemetryHistoryChart: View, Equatable {
                 ) {
                     EndpointTelemetryMetricChart(
                         title: "CPU 使用率",
-                        subtitle: "",
                         series: prepared.cpuSeries,
                         hoverItems: prepared.cpuHoverItems,
                         emptyMessage: "无 CPU 历史数据"
                     )
                     EndpointTelemetryMetricChart(
                         title: "内存占用率",
-                        subtitle: "",
                         series: prepared.memorySeries,
                         hoverItems: prepared.memoryHoverItems,
                         emptyMessage: "无内存历史数据"
                     )
-                    EndpointTelemetryMetricChart(
-                        title: "GPU 利用率",
-                        subtitle: prepared.gpuSeries.isEmpty ? "无 GPU" : "",
-                        series: prepared.gpuUtilizationSeries,
-                        hoverItems: prepared.gpuUtilizationHoverItems,
-                        emptyMessage: prepared.gpuSeries.isEmpty ? "无 GPU" : "无 GPU 利用率数据"
-                    )
-                    EndpointTelemetryMetricChart(
-                        title: "显存占用率",
-                        subtitle: prepared.gpuSeries.isEmpty ? "无 GPU" : "",
-                        series: prepared.gpuMemorySeries,
-                        hoverItems: prepared.gpuMemoryHoverItems,
-                        emptyMessage: prepared.gpuSeries.isEmpty ? "无 GPU" : "无显存历史数据"
-                    )
+                    // A CPU-only host may still have GPU samples from an earlier configuration.
+                    if !cpuOnly || !prepared.gpuUtilizationSeries.isEmpty {
+                        EndpointTelemetryMetricChart(
+                            title: "GPU 利用率",
+                            series: prepared.gpuUtilizationSeries,
+                            hoverItems: prepared.gpuUtilizationHoverItems,
+                            emptyMessage: "无 GPU 利用率数据"
+                        )
+                        EndpointTelemetryMetricChart(
+                            title: "显存占用率",
+                            series: prepared.gpuMemorySeries,
+                            hoverItems: prepared.gpuMemoryHoverItems,
+                            emptyMessage: "无显存历史数据"
+                        )
+                    }
                 }
                 if prepared.gpuUtilizationSeries.count > 1 {
                     EndpointTelemetryGPULegend(series: prepared.gpuUtilizationSeries)
@@ -152,7 +151,7 @@ private struct EndpointTelemetryHistoryChart: View, Equatable {
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("端点资源历史")
-        .accessibilityValue(prepared.accessibilityValue)
+        .accessibilityValue(prepared.accessibilityValue(cpuOnly: cpuOnly))
     }
 }
 
@@ -178,14 +177,13 @@ private struct EndpointTelemetryHistoryContext: View {
 
 private struct EndpointTelemetryMetricChart: View, Equatable {
     let title: String
-    let subtitle: String
     let series: [EndpointTelemetryLineSeries]
     let hoverItems: [EndpointTelemetryHoverItem]
     let emptyMessage: String
+    private let plotHeight: CGFloat = 160
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.title == rhs.title
-            && lhs.subtitle == rhs.subtitle
             && lhs.series == rhs.series
             && lhs.hoverItems == rhs.hoverItems
             && lhs.emptyMessage == rhs.emptyMessage
@@ -193,22 +191,13 @@ private struct EndpointTelemetryMetricChart: View, Equatable {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(title).font(Typography.identity.weight(.semibold))
-                if !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(Typography.annotation)
-                        .foregroundStyle(DesignTokens.mutedInk)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 0)
-            }
+            Text(title).font(Typography.identity.weight(.semibold))
 
             if series.allSatisfy({ $0.points.isEmpty }) {
                 Label(emptyMessage, systemImage: "chart.line.flattrend.xyaxis")
                     .font(Typography.annotation)
                     .foregroundStyle(DesignTokens.mutedInk)
-                    .frame(maxWidth: .infinity, minHeight: 178, alignment: .leading)
+                    .frame(maxWidth: .infinity, minHeight: plotHeight, alignment: .leading)
             } else {
 #if canImport(Charts)
                 chart
@@ -216,7 +205,7 @@ private struct EndpointTelemetryMetricChart: View, Equatable {
                 Text("当前系统没有 Swift Charts，使用文本降级。")
                     .font(Typography.annotation)
                     .foregroundStyle(DesignTokens.mutedInk)
-                    .frame(maxWidth: .infinity, minHeight: 178, alignment: .leading)
+                    .frame(maxWidth: .infinity, minHeight: plotHeight, alignment: .leading)
 #endif
             }
         }
@@ -277,7 +266,7 @@ private struct EndpointTelemetryMetricChart: View, Equatable {
         .chartOverlay { proxy in
             EndpointTelemetryChartHoverOverlay(proxy: proxy, items: hoverItems)
         }
-        .frame(height: 160)
+        .frame(height: plotHeight)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(title)
         .accessibilityValue(accessibilitySummary)
@@ -458,7 +447,6 @@ private struct EndpointTelemetryHoverCard: View {
 private struct EndpointTelemetryPreparedHistory: Equatable {
     let range: EndpointTelemetryRange
     let hostSamples: [EndpointTelemetryPreparedHostSample]
-    let gpuSeries: [EndpointTelemetryPreparedGPUSeries]
     let cpuSeries: [EndpointTelemetryLineSeries]
     let memorySeries: [EndpointTelemetryLineSeries]
     let gpuUtilizationSeries: [EndpointTelemetryLineSeries]
@@ -506,7 +494,6 @@ private struct EndpointTelemetryPreparedHistory: Equatable {
         let preparedGPUs = history.gpuSeries
             .map(EndpointTelemetryPreparedGPUSeries.init)
             .sorted { $0.index < $1.index }
-        gpuSeries = preparedGPUs
         // Stale device rows linger after a container rebuild: same gpu_index,
         // empty sample arrays in this window.  They must not occupy a chart
         // series or a legend slot.  Color stays aligned by visible GPU.
@@ -560,8 +547,9 @@ private struct EndpointTelemetryPreparedHistory: Equatable {
         return contexts.joined(separator: " ")
     }
 
-    var accessibilityValue: String {
-        "范围 \(range.rawValue)，已验证主机样本 \(hostSamples.count) 个，GPU 序列 \(gpuUtilizationSeries.count) 条。\(freshnessAndTrustLabel)"
+    func accessibilityValue(cpuOnly: Bool) -> String {
+        let gpuSummary = cpuOnly && gpuUtilizationSeries.isEmpty ? "" : "，GPU 序列 \(gpuUtilizationSeries.count) 条"
+        return "范围 \(range.rawValue)，已验证主机样本 \(hostSamples.count) 个\(gpuSummary)。\(freshnessAndTrustLabel)"
     }
 
     private var freshnessLabel: String {

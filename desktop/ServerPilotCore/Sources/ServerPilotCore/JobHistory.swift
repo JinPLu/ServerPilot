@@ -66,8 +66,13 @@ struct JobHistory {
     var matchesQuery: Bool { loaded?.query == query }
     var needsDebounce: Bool { !query.search.isEmpty && query.search != loaded?.query.search }
 
-    func request(refreshedAt: Date?) -> Request? {
+    func request(refreshedAt: Date?, windowVisible: Bool = true) -> Request? {
         guard let refreshedAt else { return nil }
+        // AppKit can report occlusion during navigation. Only pause background
+        // refreshes, never the first load, a page/filter change or a retry.
+        if !windowVisible, failed || (loaded?.query == query && loaded?.retry == retry) {
+            return nil
+        }
         let request = Request(query: query, refreshedAt: refreshedAt, retry: retry)
         return request == loaded ? nil : request
     }

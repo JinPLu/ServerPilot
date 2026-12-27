@@ -8,8 +8,8 @@ struct ResourceUsageDashboard: View {
     @State private var history = JobHistory()
 
     private var historyRequest: JobHistory.Request? {
-        guard store.windowVisible, store.freshness == .fresh, store.canRefresh else { return nil }
-        return history.request(refreshedAt: store.lastUpdated)
+        guard store.freshness == .fresh, store.canRefresh else { return nil }
+        return history.request(refreshedAt: store.lastUpdated, windowVisible: store.windowVisible)
     }
 
     var body: some View {
@@ -110,7 +110,7 @@ struct ResourceUsageDashboard: View {
         return HStack(alignment: .firstTextBaseline, spacing: 14) {
             Text(parts.joined(separator: " · "))
                 .foregroundStyle(DesignTokens.mutedInk)
-                .help("服务器按顺序启动排队作业，这台 Mac 合盖或离线时仍会继续执行。")
+                .help("点击作业名查看能否离线继续。")
             if let page = history.page, page.count(.all) > 0 {
                 let failed = page.count(.failed)
                 Button {
@@ -297,7 +297,8 @@ private struct TaskCard: View {
     }
 
     private func release() {
-        guard confirmLeaseRelease(lease, processes: store.snapshot.processesToStop(holding: lease)) else { return }
-        store.releaseLease(lease) { _, _ in }
+        let processes = store.snapshot.processesToStop(holding: lease)
+        guard confirmLeaseRelease(lease, processes: processes) else { return }
+        store.releaseLease(lease, confirmedProcesses: processes.ending + processes.leaving) { _, _ in }
     }
 }

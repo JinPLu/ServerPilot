@@ -234,11 +234,11 @@ def test_server_group_crud_and_delete_protection(tmp_path: Path, service, admin)
             id="crud-group",
             display_name="CRUD",
             workspace_path="/data/crud",
-            environment_notes="plain notes",
+            description="plain notes",
         ),
         idempotency_key="crud-create",
     )
-    assert created["server_group"]["environment_notes"] == "plain notes"
+    assert created["server_group"]["description"] == "plain notes"
     listed = service.control_plane_state(admin)["data"]["current"]["server_groups"]
     assert any(item["id"] == "crud-group" for item in listed)
     fetched = next(item for item in listed if item["id"] == "crud-group")
@@ -362,10 +362,11 @@ def test_group_selection_required_and_does_not_create_request(tmp_path: Path) ->
         )
     assert error.value.code == "group_selection_required"
     details = error.value.details
-    assert {group["id"] for group in details["server_groups"]} == {"group-small", "group-large"}
-    small = next(group for group in details["server_groups"] if group["id"] == "group-small")
+    assert {group["name"] for group in details["server_groups"]} == {"Small pool", "Large pool"}
+    small = next(group for group in details["server_groups"] if group["name"] == "Small pool")
+    assert "id" not in small and "description" not in small
     assert small["workspace_path"] == "/data/small"
-    assert small["environment_notes"]
+    assert "environment_notes" not in small and "guide" not in small
     assert small["servers"]
     member = next(server for server in small["servers"] if server["server_id"] == "small-a")
     assert member["gpus"]
@@ -463,14 +464,17 @@ def test_largest_block_leaves_each_queue_only_the_cards_it_needs(tmp_path: Path)
     service, admin = grouped_service(tmp_path)
     service.ingest_observation(observation(endpoint_id="small-a", count=4))
     service.ingest_observation(observation(endpoint_id="small-b", count=2))
-    service.submit_jobs(admin, project_id="project-a", jobs=[
+    row = service.submit_jobs(admin, project_id="project-a", jobs=[
         JobSpec(task="triple", command="train", server_group_id="group-small", server_id="small-a", gpu_count=3)
-    ])
+    ])["jobs"][0]
     group = next(item for item in service.capacity_groups(admin) if item.get("server_group_id") == "group-small")
     assert group["free"] == 6 and group["largest_block"] == 2
     pinned = service.snapshot(admin, endpoint_id="small-a")["data"]
     assert pinned["server_groups"][0]["largest_allocatable_block"] == 1
-    service.cancel_job(admin, project_id="project-a", task="triple")
+    service.cancel_job(
+        admin, project_id="project-a", task="triple", job_id=row["job_id"],
+        attempt=row["attempt"], version=row["version"], action="cancel_waiting",
+    )
     freed = next(item for item in service.capacity_groups(admin) if item.get("server_group_id") == "group-small")
     assert freed["largest_block"] == 4
 
@@ -564,13 +568,13 @@ def test_group_workspace_change_blocked_while_inheriting_keepalive(tmp_path: Pat
     assert snapshot["small-b"]["workspace_path"] == "/data/small-override-2"
 
 
-def test_environment_notes_are_plain_text_only() -> None:
+def test_description_is_plain_text_only() -> None:
     with pytest.raises(ValidationError, match="plain text"):
         ServerGroupCreate(
             id="bad-notes",
             display_name="Bad",
             workspace_path="/data/bad",
-            environment_notes="export PATH=\x00/tmp",
+            description="export PATH=\x00/tmp",
         )
 
 
@@ -586,7 +590,7 @@ def test_server_group_rest_routes(build_app) -> None:
             "id": "api-group",
             "display_name": "API",
             "workspace_path": "/data/api",
-            "environment_notes": "notes",
+            "description": "notes",
         },
         headers=headers,
     )

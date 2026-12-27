@@ -18,10 +18,8 @@ enum DashboardSection: Hashable {
 struct NativeBrokerRoot: View {
     @ObservedObject var store: BrokerStore
     @ObservedObject private var contrast = ContrastState.shared
-    @State private var showAddServer = false
-    @State private var groupSheet: ServerGroupSheetMode?
+    @State private var managingGroups = false
     @State private var selectedEndpoint: StableRecordSelection?
-    @State private var editingEndpoint: StableRecordSelection?
     @State private var section: DashboardSection = .servers
 
     @ViewBuilder
@@ -31,7 +29,6 @@ struct NativeBrokerRoot: View {
             ResourcesDashboard(
                 store: store,
                 groupID: section.groupID,
-                manageGroups: { groupSheet = .list },
                 openEndpoint: { selectedEndpoint = StableRecordSelection(id: $0.id) }
             )
         case .tasks:
@@ -60,8 +57,7 @@ struct NativeBrokerRoot: View {
                     store: store,
                     selectedSection: section,
                     compact: compactNavigation,
-                    navigate: { section = $0 },
-                    openGroupSheet: { groupSheet = $0 }
+                    navigate: { section = $0 }
                 )
                 .toolbar(removing: .sidebarToggle)
                 .navigationSplitViewColumnWidth(min: sidebarWidth, ideal: sidebarWidth, max: sidebarWidth)
@@ -70,7 +66,7 @@ struct NativeBrokerRoot: View {
                     AppToolbar(
                         store: store,
                         selectedSection: section,
-                        addServer: { showAddServer = true },
+                        manageGroups: { managingGroups = true },
                         refresh: store.reload
                     )
                     .fixedSize(horizontal: false, vertical: true)
@@ -88,30 +84,23 @@ struct NativeBrokerRoot: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .tint(DesignTokens.interaction)
-        .sheet(isPresented: $showAddServer) {
-            AddServerSheet(store: store)
+        .sheet(isPresented: $managingGroups) {
+            ManageServerGroupsSheet(store: store)
         }
-        .sheet(item: $groupSheet) { opening in
-            ManageServerGroupsSheet(store: store, opening: opening)
+        .onChange(of: store.snapshot.serverGroups.map(\.id)) { _, ids in
+            if let id = section.groupID, !id.isEmpty, !ids.contains(id), store.freshness == .fresh {
+                section = .servers
+            }
         }
         .sheet(item: $selectedEndpoint) { selection in
-            ServerDetailSheet(
-                store: store,
-                endpointID: selection.id,
-                edit: {
-                    selectedEndpoint = nil
-                    DispatchQueue.main.async {
-                        editingEndpoint = selection
-                    }
-                }
-            )
+            ServerDetailSheet(store: store, endpointID: selection.id)
         }
-        .sheet(item: $editingEndpoint) { selection in
-            if let endpoint = store.snapshot.endpoint(id: selection.id) {
-                EditServerSheet(store: store, endpoint: endpoint) {
-                    selectedEndpoint = nil
-                    editingEndpoint = nil
-                }
+        .onChange(of: section) {
+            // A completed action belongs to its page. Keep unresolved feedback
+            // visible, including pending remote operations and refusals.
+            if store.feedback?.kind == .success {
+                store.feedback = nil
+                store.notice = nil
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .serverPilotOpenSettings)) { _ in
@@ -125,7 +114,6 @@ struct NativeBrokerRoot: View {
         }
         .onChange(of: store.snapshot.endpoints.map(\.id)) { _, ids in
             if let selectedEndpoint, !ids.contains(selectedEndpoint.id) { self.selectedEndpoint = nil }
-            if let editingEndpoint, !ids.contains(editingEndpoint.id) { self.editingEndpoint = nil }
         }
     }
 }
@@ -136,11 +124,6 @@ private struct AppSidebar: View {
     let selectedSection: DashboardSection
     let compact: Bool
     let navigate: (DashboardSection) -> Void
-    let openGroupSheet: (ServerGroupSheetMode) -> Void
-
-    private var canMutateGroups: Bool {
-        store.allowsMutations && store.supportsServerGroupCRUD
-    }
 
     private func fleetBadge(_ fleet: ServerFleet) -> (text: String?, dot: Color?, help: String) {
         guard !fleet.servers.isEmpty else { return (nil, nil, "\(fleet.name) · 暂无服务器") }
@@ -183,17 +166,8 @@ private struct AppSidebar: View {
                         .foregroundStyle(DesignTokens.mutedInk)
                         .accessibilityAddTraits(.isHeader)
                     Spacer(minLength: 4)
-                    Button {
-                        openGroupSheet(.create)
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(Typography.annotation.weight(.semibold))
-                    }
-                    .buttonStyle(IconActionButtonStyle())
-                    .disabled(!canMutateGroups)
-                    .help(canMutateGroups ? "新建服务器组" : store.mutationUnavailableReason)
-                    .accessibilityLabel("新建服务器组")
                 }
+                .frame(height: 30)
                 .padding(.leading, 20)
                 .padding(.trailing, 12)
                 .padding(.top, 10)
@@ -211,16 +185,6 @@ private struct AppSidebar: View {
                                 compact: false
                             ) {
                                 navigate(.group(fleet.id))
-                            }
-                            .contextMenu {
-                                if !fleet.id.isEmpty {
-                                    Button("编辑服务器组…") { openGroupSheet(.edit(fleet.id)) }
-                                        .disabled(!canMutateGroups)
-                                }
-                                Button("新建服务器组…") { openGroupSheet(.create) }
-                                    .disabled(!canMutateGroups)
-                                Divider()
-                                Button("管理服务器组…") { openGroupSheet(.list) }
                             }
                         }
                     }
@@ -305,7 +269,7 @@ private struct SidebarSelection: View {
 private struct AppToolbar: View {
     @ObservedObject var store: BrokerStore
     let selectedSection: DashboardSection
-    let addServer: () -> Void
+    let manageGroups: () -> Void
     let refresh: () -> Void
 
     var body: some View {
@@ -337,13 +301,9 @@ private struct AppToolbar: View {
             .accessibilityLabel("更新资源数据")
             .accessibilityValue(store.isRefreshing ? "正在更新" : (store.canRefresh ? "可以更新" : "测试数据"))
             if selectedSection == .servers || selectedSection.groupID != nil {
-                Button(action: addServer) {
-                    Text("添加服务器")
-                }
-                .buttonStyle(PrimaryActionButtonStyle())
-                .disabled(!store.allowsMutations)
-                .help(store.allowsMutations ? "添加服务器到本机资源池" : store.mutationUnavailableReason)
-                .accessibilityLabel("添加服务器")
+                Button("管理分组", action: manageGroups)
+                    .buttonStyle(PrimaryActionButtonStyle())
+                    .accessibilityIdentifier("manage-server-groups")
             }
         }
         .padding(.horizontal, 24)

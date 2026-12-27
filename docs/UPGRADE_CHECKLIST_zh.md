@@ -18,21 +18,11 @@ zsh desktop/update-macos-app.sh
 
 本机更新入口不重启外部 MCP 客户端，也不向 GPU 服务器分发 helper；下面保留这些项目的后续检查。
 
-## 升级到 4.0
+## 切换新版 MCP
 
-4.0 起 MCP 只有三个工具，不保留旧工具，升级后核对以下项目：
+切换前先核对现有组名、在途任务和正在运行的远端队列。重启本机服务不会替换正在运行的远端循环，先等其结束，或核实当前执行器支持目标操作。不要为升级再次提交同一作业。
 
-1. 重启 daemon，确认 `/health/live` 的 `version` 是新版本。迁移保留全部数据和活跃租约，并重置它们的心跳与空闲计时。
-2. 重启每个 MCP 客户端。旧客户端调用时会收到 `restart_client`。
-3. 运行 `serverpilot mcp policy --install` 更新全局规则。
-4. 想让 Claude Code 的 Agent 无需确认地申请和归还 GPU，运行 `serverpilot mcp install --client claude --allow-tools`。
-
-升级前已有的租约显示在 `gpu_status` 的 `recoverable` 里，Agent 用 `gpu_apply(task=..., take_over=true)` 认领。
-
-
-包换了、源码对了，不等于现场在跑新契约。本机 App 和后端由上面的完整更新入口负责；MCP 客户端缓存和远端 helper 仍需分别核对。
-
-升级后按顺序核对。每一项都写了「怎么确认」和「漏做会怎样」。
+新版不保留旧工具名。核对服务构建、更新客户端受管规则并重新连接后，按[生成的契约](AGENT_MCP_policy.en.md)核对八个工具。用只读查询检查组名、服务器地址和已有任务的运行实例，避免把旧名称当作当前目标。
 
 ## 1. 确认本机控制面进程换了版本
 
@@ -66,22 +56,11 @@ serverpilot mcp policy --install
 
 Cursor 不能写盘：只能 `--print`，再手工粘贴到 User Rules。Codex、Claude Code、Antigravity 与 Gemini CLI 的 `--install` 会更新它们各自的全局 Markdown（Antigravity 与 Gemini CLI 共用 `~/.gemini/GEMINI.md`）。
 
-漏做：Agent 仍按旧规则理解工具和分组，例如缺少 `project` 传参规则或 `gpu_queue` 说明。
+漏做：Agent 仍按旧规则理解工具和分组，例如缺少 `project` 传参规则或 `queue` 说明。
 
-## 4. GPU 服务器无需任何安装
+## 4. 核对采集状态
 
-被观测主机上不需要装 ServerPilot，也没有需要跟控制面对齐的采集入口：观测是一条固定的
-只读 SSH 探测。升级控制面不需要动任何一台 GPU 服务器。
-
-要确认一台主机可被观测，只要确认非交互 SSH 能连上、而且 GPU 主机上 `nvidia-smi` 在那条
-`PATH` 上（登录 shell 的 PATH 不算）：
-
-```bash
-ssh user@host true
-ssh user@host nvidia-smi -L
-```
-
-第二条在纯 CPU 主机上没有输出是正常的，这类主机会按 CPU-only 登记，不参与 GPU 分配。
+普通服务器的观测使用内置只读探针。通过 App 服务器详情或 MCP 的 `status(server=...)` 查看连接与采集结果。纯 CPU 主机可报告主机资源。若无法判断显卡状态，应先复查，不能按空闲处理。
 
 ## 5. 单独部署占卡 helper
 
@@ -115,4 +94,4 @@ serverpilot plugin list
 
 列表里必须能看到你依赖的插件。随包 `slurm-immediate` 已是 v5；用户目录里自己放的插件要自己改。
 
-漏做：旧协议或 `limits` 不合法的插件在发现阶段**静默消失**，`plugin list` 看不到，也不报错。对应集群从 `gpu_status` 里不见了，人容易以为「没装上」或「集群没容量」。`plugin add` 会当场拒绝；已经躺在插件目录里的旧文件不会。
+漏做：旧协议或 `limits` 不合法的插件在发现阶段**静默消失**，`plugin list` 看不到，也不报错。对应集群从 `status` 里不见了，人容易以为「没装上」或「集群没容量」。`plugin add` 会当场拒绝；已经躺在插件目录里的旧文件不会。

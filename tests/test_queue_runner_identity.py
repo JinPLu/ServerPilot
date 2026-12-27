@@ -6,7 +6,7 @@ from unittest.mock import mock_open, patch
 import pytest
 
 from serverpilot import queue_runner
-from tests.test_queue_runner import FakeHost, cards, spec
+from tests.test_queue_runner import FakeHost, cards, control, spec
 
 
 @pytest.fixture
@@ -30,9 +30,9 @@ def test_incomplete_adopted_identity_never_permits_a_signal(server, missing, alr
         "cards": ["GPU-0"], "stop": host.clock if already_stopping else None,
     }
     record[missing] = None
-    sync(cards=cards(0), adopt=[record], put=[spec("next", 1)], stop=["old"])
+    sync(cards=cards(0), adopt=[record], put=[spec("next", 1)], controls=[control("old", "stop_running")])
     host.clock += queue_runner.TERM_GRACE_SECONDS
-    reply = sync(stop=["old"], cards=[])
+    reply = sync(controls=[control("old", "stop_running")], cards=[])
     assert host.signals == []
     assert reply["running"] == ["old"] and reply["pending"] == ["next"]
     assert reply["events"] == [] and reply["cards"] == ["GPU-0"]
@@ -42,7 +42,7 @@ def test_incomplete_adopted_identity_never_permits_a_signal(server, missing, alr
     run_dir.mkdir(parents=True)
     (run_dir / "exit").write_text("0\n")
     reply = sync()
-    assert reply["events"][0]["state"] == "cancelled"
+    assert reply["events"][0]["state"] == ("cancelled" if already_stopping else "succeeded")
     assert reply["running"] == ["next"]
     assert host.signals == []
 
@@ -52,7 +52,7 @@ def test_unreadable_launch_ticks_do_not_get_filled_in_from_a_later_process(serve
     with patch.object(host, "start_ticks", side_effect=PermissionError):
         reply = sync(cards=cards(0), put=[spec("a", 1), spec("b", 2)])
     assert reply["events"][0]["ticks"] is None
-    assert sync(stop=["a"])["running"] == ["a"]
+    assert sync(controls=[control("a", "stop_running")])["running"] == ["a"]
     host.clock += queue_runner.TERM_GRACE_SECONDS
     assert sync()["pending"] == ["b"]
     assert host.signals == []
@@ -66,7 +66,7 @@ def test_grace_period_starts_when_identity_is_confirmed_and_term_is_sent(server)
     sync(cards=cards(0), put=[spec("a", 1)])
     pid = host.spawned[0]["pid"]
     with patch.object(host, "start_ticks", side_effect=PermissionError):
-        assert sync(stop=["a"])["running"] == ["a"]
+        assert sync(controls=[control("a", "stop_running")])["running"] == ["a"]
         assert host.signals == []
     host.clock += queue_runner.TERM_GRACE_SECONDS
     sync()
@@ -85,10 +85,10 @@ def test_reused_pid_does_not_receive_a_signal(server, after_term):
     sync(cards=cards(0), put=[spec("a", 1)])
     pid = host.spawned[0]["pid"]
     if after_term:
-        sync(stop=["a"])
+        sync(controls=[control("a", "stop_running")])
         host.clock += queue_runner.TERM_GRACE_SECONDS
     host.alive[pid] += 1
-    assert sync(stop=["a"])["running"] == []
+    assert sync(controls=[control("a", "stop_running")])["running"] == []
     assert host.signals == ([(pid, "TERM")] if after_term else [])
 
 

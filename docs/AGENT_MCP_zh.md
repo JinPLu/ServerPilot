@@ -45,7 +45,7 @@ serverpilot mcp install --client codex     # 或 claude、cursor、antigravity�
 }
 ```
 
-源码 / `uv tool install` 安装后 `serverpilot-mcp` 在 PATH 上，直接写命令名即可。`serverpilot mcp config` 会自动解析出当前安装实际可用的那一个。桌面 App（仅 macOS）的设置页也展示同一份解析结果：绝对路径和可粘贴的 `mcpServers` 配置；找不到入口时会显示「未找到」和安装提示，而不会编造路径。
+源码 / `uv tool install` 安装后 `serverpilot-mcp` 在 PATH 上，直接写命令名即可。`serverpilot mcp config` 会自动解析出当前安装实际可用的那一个。客户端接入和配置检查都在命令行完成。
 
 daemon 未运行时，macOS 上的 MCP 会尝试启动同一用户的 LaunchAgent；daemon 不兼容或未就绪时，调用会明确失败，不会创建备用数据库，也不会改走 SSH。
 
@@ -70,17 +70,19 @@ daemon 未运行时，macOS 上的 MCP 会尝试启动同一用户的 LaunchAgen
 
 工具权限：`serverpilot mcp install --client claude` 在终端里会询问是否放行，`--allow-tools` 直接同意，`--no-allow-tools` 不改动。放行只向 `~/.claude/settings.json` 的 `permissions.allow` 添加 `mcp__serverpilot`，其余内容不变，文件无法解析时拒绝写入。这会让该服务器的工具不再经过确认和 auto mode 分类器，默认不放行。Codex、Cursor、Antigravity 和 Gemini CLI 走各自的审批设置。
 
-身份与项目解析：四个工具（`gpu_status`、`gpu_apply`、`gpu_queue`、`gpu_release`）都接受可选参数 `project`，每次调用独立按「显式 `project` → 客户端 MCP `roots` → `SERVERPILOT_PROJECT` 环境变量 → 工作目录（排除 `/` 与 `~`）」解析，不在进程内跨调用缓存。
+每次调用依次从显式 `project`、客户端 MCP `roots`、`SERVERPILOT_PROJECT` 和工作目录确定项目。根目录和用户主目录不算项目。编辑长期委托必须明确指定项目。项目名使用同一套规范化规则，多窗口并发额度合并计算。
 
 - Claude Code 和 Cursor 通过 MCP `roots` 提供项目；Codex 和 Gemini CLI 通常以工作区目录为 `cwd`（在项目目录外启动时同样回退到 `SERVERPILOT_PROJECT` 或显式 `project`）。
 - Antigravity 以单一全局 `serverpilot-mcp` 进程服务多个工作区，启动目录为 `/` 且不提供 MCP `roots`：不要在全局 `mcp_config.json` 中固定写死 `SERVERPILOT_PROJECT`（否则多个项目会混成同一个项目，只有单项目专用配置才适合设置该环境变量）；让 Agent 在每次工具调用时显式传 `project`。缺省时会返回 `project_required` 与可执行的 `next` 提示；同一全局 MCP 进程上的不同 `project` 会隔离到各自的 session，互不串用 `mine` 任务与租约。
 
-经 `gpu_queue` 启动的作业会自动注入环境变量 `SERVERPILOT_PROGRESS_FILE`：驱动脚本向该文件覆写一行 `done/total`（如 `1893/2000` 或 `1893/2000 episodes`）、百分比（如 `94.7%`）或 `0..1` 小数（如 `0.947`），即可避开 stdout 日志噪声，在 `gpu_status(task)` 与桌面端进度条中实时展示准确进度。
+经 `queue` 启动的作业会自动注入环境变量 `SERVERPILOT_PROGRESS_FILE`：驱动脚本向该文件覆写一行 `done/total`（如 `1893/2000` 或 `1893/2000 episodes`）、百分比（如 `94.7%`）或 `0..1` 小数（如 `0.947`），即可避开 stdout 日志噪声，在 `status(task=...)` 与桌面端进度条中实时展示准确进度。
 
 ## 边界
 
-- 服务器登记和更新不在 MCP 里：用 `serverpilot endpoint add` / `update` 或 App，并先取得人的明确同意。登记会当场观测一次，`observed=false` 说明记录建好了但机器没连上，修好后下一轮采集自己接上，不要重复登记。
-- App 负责人工查看和纠错；默认 Agent 路径不需要额外生命周期步骤。
+- 本版替换旧的四工具接口，部署后同步刷新后台、MCP、受管规则和客户端工具列表。受管规则之外手写的旧工具名也需要改掉。
+- 人在 App 管理机器、分组和占卡，核对或撤销委托，必要时取消排队或停止运行。Agent 按明确指令设置项目范围和限额，日常安排队列、检查日志、交还资源。
+- 登记、连接配置、建组和改名交给 Agent。App 保留查看、移组、移除和必要确认。Agent 可代写给人看的一句话分组说明，与自己的结构化指引独立保存。旧版环境说明保留在原字段，不自动转为可执行命令、授权或新指引。
+- 首次信任或公钥更换要核对具体地址、端口和指纹。人可以在对话中确认，也可以从 App 直接核对同一次请求。打开详情不会触发扫描或延长确认期限。请求过期、复查失败或指纹变化后，需重新检查并核对。采集失败时保留登记。只在本机单用户环境使用，项目委托仅用于协调资源。
 - ServerPilot 返回 SSH 连接参数但不提供密码、私钥或 shell；它复用当前用户已有凭据，也不代替项目自己的远端执行授权。
 
 ## 自检

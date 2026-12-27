@@ -48,7 +48,7 @@ struct JobHistorySection: View {
                 }
                 ForEach(page.rows) { job in
                     Divider().opacity(0.6)
-                    HistoryRow(job: job, server: job.serverLabel(in: snapshot))
+                    HistoryRow(job: job, scope: job.scopeLabel(in: snapshot))
                 }
             }
             // Keep the table's height during a page change. Collapsing the
@@ -138,7 +138,7 @@ private extension JobHistory.Filter {
 
 private struct HistoryRow: View {
     let job: JobRecord
-    let server: String
+    let scope: String
     @State private var expanded = false
 
     var body: some View {
@@ -149,29 +149,34 @@ private struct HistoryRow: View {
         .buttonStyle(.plain)
         .accessibilityValue(expanded ? "已展开" : "已折叠")
         .accessibilityHint("查看作业详情")
-        .help("\(job.task) · \(server) · \(job.gpuCountLabel)")
+        .help("\(job.task) · \(scope)")
         if expanded {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(job.task).font(Typography.rowPrimary)
-                HStack(spacing: 14) {
-                    Text(job.projectID)
-                    Text(server)
-                    Text(job.gpuCountLabel)
-                    if let code = job.exitCode { Text("退出码 \(code)") }
-                    if job.attempt > 1 { Text("第 \(job.attempt) 次") }
-                }
-                if let reason = job.endReason, !reason.isEmpty { Text(reason) }
-                if !job.command.isEmpty { Text(job.command).font(Typography.commandSmall) }
-                if let path = job.logPath { Text("日志  \(path)").font(Typography.commandSmall) }
-            }
-            .font(Typography.annotation)
-            .foregroundStyle(DesignTokens.ink)
-            .textSelection(.enabled)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(DesignTokens.ink.opacity(DesignTokens.Alpha.hairline))
+            JobDetails(task: job.task, scope: scope, note: resultNote)
+        }
+    }
+
+    // A server's diagnostic may contain arbitrary command output or paths.
+    private var resultNote: String? {
+        switch job.endReason {
+        case "its server was deleted while unreachable":
+            return "服务器失联后已被移除，无法确认作业是否停止。"
+        case "its server no longer exists", "its server or server group no longer exists":
+            return "原服务器或分组已移除。"
+        case "the server restarted while it ran":
+            return "作业运行时服务器重启了。"
+        case "ServerPilot stopped while starting it":
+            return "作业启动时 ServerPilot 已退出。"
+        case "its process ended without leaving an exit code":
+            return "作业已结束，但服务器没有记录运行结果。"
+        case "cancelled before it started":
+            return "作业开始前已取消。"
+        case "stopped on request":
+            return "作业已按要求停止。"
+        default:
+            if job.state == "skipped" { return "前置作业未成功，未启动此作业。" }
+            if job.endReason?.hasPrefix("it could not be started:") == true { return "服务器未能启动此作业。" }
+            if job.state == "failed", job.exitCode != nil { return "作业异常退出。" }
+            return nil
         }
     }
 }
@@ -203,7 +208,7 @@ private struct HistoryColumns: View {
             .frame(width: 90, alignment: .leading)
             Text(job == nil ? "耗时" : elapsed)
                 .frame(width: 104, alignment: .trailing)
-            Text(job?.endedAt.map { clock($0) } ?? "结束时间")
+            Text(job == nil ? "结束时间" : job?.endedAt.map { clock($0) } ?? "—")
                 .frame(width: 116, alignment: .trailing)
             Image(systemName: expanded ? "chevron.down" : "chevron.right")
                 .frame(width: 12)

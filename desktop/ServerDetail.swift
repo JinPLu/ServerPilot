@@ -9,7 +9,7 @@ struct ServerDetailSheet: View {
     @ObservedObject var store: BrokerStore
     @Environment(\.dismiss) private var dismiss
     let endpointID: String
-    let edit: () -> Void
+    @State private var showsMetadata = false
     /// This server's own action failures. The store's error is app-wide, and
     /// showing it here put another server's refusal, or a settings read that
     /// failed, under this server's name until something else succeeded.
@@ -22,12 +22,6 @@ struct ServerDetailSheet: View {
     private var gpus: [GPURecord] {
         guard let endpoint else { return [] }
         return store.snapshot.gpus(for: endpoint)
-    }
-
-    private var availableGPUCount: Int {
-        guard let endpoint else { return 0 }
-        guard endpoint.monitorStatus == "ONLINE" else { return 0 }
-        return gpus.filter(\.isPubliclyAvailable).count
     }
 
     /// Leases holding at least one of this server's cards. Scope only: it says
@@ -83,7 +77,7 @@ struct ServerDetailSheet: View {
         // A disabled policy can still have leases left by a partial/uncertain
         // stop. Keep the action as “结束占卡” so a human can retry the
         // authoritative stop instead of being forced through a new start.
-        return !endpoint.keepalive.isEnabled && !endpoint.keepalive.hasResidualLease
+        return !endpoint.keepalive.isEnabled && !endpoint.keepalive.isActive && !endpoint.keepalive.hasResidualLease
     }
 
     private var occupancyActionTitle: String {
@@ -95,209 +89,232 @@ struct ServerDetailSheet: View {
     }
 
     var body: some View {
-        Group {
-            if let endpoint {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        header(endpoint)
-                        serverActions(endpoint)
+        if let endpoint {
+            detail(endpoint)
+        } else {
+            ContentUnavailableView("服务器已不在当前快照中", systemImage: "server.rack")
+                .task { dismiss() }
+        }
+    }
 
-                        ForEach(endpointLeases) { lease in
-                            ForEach(lease.allocations.filter { $0.endpointID == endpointID && $0.releaseGranularity == "allocation" }) { allocation in
-                                VStack(alignment: .leading, spacing: 8) {
-                                    Text("\(lease.projectID) · \(lease.taskReference ?? "未标注任务")").font(Typography.label)
-                                    AllocationFactsView(allocation: allocation)
-                                }
-                            }
-                        }
-                        ForEach(store.snapshot.pendingAllocations.filter { $0.endpointID == endpointID }) { allocation in
-                            AllocationFactsView(allocation: allocation)
-                        }
-
-                        if endpoint.monitorStatus != "ONLINE" {
-                            DetailCallout(
-                                icon: endpointStateIcon(endpoint.monitorStatus),
-                                color: endpointMonitorStatusColor(endpoint.monitorStatus),
-                                message: endpoint.monitorDetail ?? endpoint.monitorLabel
-                            )
-                        }
-
-                        if endpoint.monitorStatus == "ONLINE", endpoint.keepalive.hasError {
-                            DetailCallout(
-                                icon: "exclamationmark.triangle.fill",
-                                color: DesignTokens.danger,
-                                message: keepaliveErrorCalloutMessage(endpoint)
-                            )
-                        }
-
-                        if endpoint.monitorStatus == "ONLINE",
-                           endpoint.keepalive.isEnabled,
-                           !endpoint.keepalive.hasError,
-                           endpoint.keepalive.cooldownRemainingSeconds > 0 {
-                            DetailCallout(
-                                icon: "clock.fill",
-                                color: DesignTokens.interaction,
-                                message: "刚释放任务，为避免打断后续批次，空闲占卡冷却中（约 \(endpoint.keepalive.cooldownMinutes) 分钟后自动拉起）；如需马上占卡可点击「立即占卡」。"
-                            )
-                        }
-
-                        // Only the missing case is a callout.  A configured
-                        // path is a fact, and it now sits with the other host
-                        // facts instead of taking a full-width banner.
-                        if endpoint.workspacePath == nil {
-                            DetailCallout(
-                                icon: "folder",
-                                color: DesignTokens.warning,
-                                message: "远端工作区未设置；申请资源后仍需先补齐路径。"
-                            )
-                        }
-
-                        if !reclaimableKeepaliveLeaseIDs.isEmpty {
-                            ForEach(reclaimableKeepaliveLeaseIDs, id: \.self) { leaseID in
-                                let gpuCount = gpus.filter { $0.keepalive.leaseID == leaseID }.count
-                                DetailCallout(
-                                    icon: "shield.lefthalf.filled.badge.checkmark",
-                                    color: DesignTokens.warning,
-                                    message: "占卡已停止，但 \(gpuCount) 张 GPU 仍有遗留占卡租约；确认没有进程后可归还。",
-                                    actionTitle: isMutating ? "处理中" : "归还遗留占卡",
-                                    action: {
-                                        guard !isMutating, confirmEmptyKeepaliveCleanup(gpuCount: gpuCount) else { return }
-                                        actionError = nil
-                                        store.clearEmptyConflictedLease(
-                                            endpointID: endpoint.id,
-                                            leaseID: leaseID
-                                        ) { _, error in actionError = error }
-                                    }
-                                )
-                            }
-                        }
-
-                        let conflictedGPUCount = gpus.filter { $0.state == "CONFLICT" }.count
-                        let legacyWorkloadReviewGPUCount = gpus.filter(gpuHasLegacyWorkloadProcessReview).count
-                        if !reclaimableLeases.isEmpty {
-                            ForEach(reclaimableLeases) { lease in
-                                let conflict = conflictedLeases.contains(where: { $0.id == lease.id })
-                                let legacyWorkloadReview = lease.gpuIDs.contains { gpuID in
-                                    gpus.first(where: { $0.id == gpuID }).map(gpuHasLegacyWorkloadProcessReview) ?? false
-                                }
-                                // Count the lease's own cards. Filtering by GPU
-                                // state made an unreachable server -- whose
-                                // cards all read UNKNOWN_STALE -- announce
-                                // "有 0 张 GPU", next to a live button.
-                                let gpuCount = lease.gpuCount
-                                // The broker waives the emptiness proof only
-                                // when the machine has stopped answering, so
-                                // that case may not borrow wording that claims
-                                // a collection which did not happen.
-                                let unreachable = endpoint.monitorStatus != "ONLINE"
-                                let task = lease.taskReference ?? lease.purpose ?? "未命名任务"
-                                // The broker decides whether this may be
-                                // cleared. While it says no there is nothing to
-                                // press: the click would come back with the
-                                // same refusal, worded the same way.
-                                let clearAction: (() -> Void)? = lease.manualRelease.allowed
-                                    ? {
-                                        guard !isMutating,
-                                              confirmEmptyLeaseCleanup(lease, conflict: conflict, unreachable: unreachable)
-                                        else { return }
-                                        actionError = nil
-                                        store.clearEmptyConflictedLease(
-                                            endpointID: endpoint.id,
-                                            leaseID: lease.id
-                                        ) { _, error in actionError = error }
-                                    }
-                                    : nil
-                                DetailCallout(
-                                    icon: conflict
-                                        ? (legacyWorkloadReview ? "exclamationmark.shield.fill" : "exclamationmark.triangle.fill")
-                                        : "clock.badge.exclamationmark",
-                                    color: conflict
-                                        ? (legacyWorkloadReview ? DesignTokens.warning : DesignTokens.danger)
-                                        : DesignTokens.interaction,
-                                    message: conflict
-                                        ? (legacyWorkloadReview
-                                            ? "有 \(gpuCount) 张 GPU 仍指派给 \(lease.projectID) · \(task)。当前观测到计算进程变更；worker 重启或替换不会被当作硬件故障，也不会自动归还或停止任务。它们暂不能申请，其余 \(availableGPUCount) 张仍可申请。如需结束占用，请在“任务”页归还任务。"
-                                            : "有 \(gpuCount) 张 GPU 的归属状态需要处理；它们暂不能申请，其余 \(availableGPUCount) 张仍可申请。请在“任务”页核对任务状态，并在任务结束后归还。")
-                                        : (unreachable
-                                            ? "这台服务器已停止应答，无法证明这 \(gpuCount) 张 GPU 上是否还有进程；确认任务确实结束后可结清这条记录。"
-                                            : "有 \(gpuCount) 张 GPU 仍被租约占用，但当前采集没有观察到进程；可确认后归还。"),
-                                    actionTitle: clearAction == nil
-                                        ? nil
-                                        : (isMutating
-                                            ? "处理中"
-                                            : (conflict
-                                                ? "任务结束后清理记录"
-                                                : (unreachable ? "结清失联服务器的记录" : "归还空闲占用"))),
-                                    action: clearAction
-                                )
-                            }
-                        } else if conflictedGPUCount > 0 {
-                            DetailCallout(
-                                icon: legacyWorkloadReviewGPUCount == conflictedGPUCount
-                                    ? "exclamationmark.shield.fill"
-                                    : "exclamationmark.triangle.fill",
-                                color: legacyWorkloadReviewGPUCount == conflictedGPUCount
-                                    ? DesignTokens.warning
-                                    : DesignTokens.danger,
-                                message: legacyWorkloadReviewGPUCount == conflictedGPUCount
-                                    ? "有 \(conflictedGPUCount) 张 GPU 仍有任务归属待核对。任务运行中的 worker 可正常更换；请根据当前任务与显存、利用率观测判断。它们暂不能申请，其余 \(availableGPUCount) 张仍可申请；如需结束占用，请在“任务”页归还任务。"
-                                    : "有 \(conflictedGPUCount) 张 GPU 的状态需要人工处理；它们暂不能申请，其余 \(availableGPUCount) 张仍可申请。请在“任务”页核对任务状态。"
-                            )
-                        }
-
-                        if let actionError {
-                            InlineValidation(message: actionError)
-                        }
-
-                        if !hostFacts(endpoint).isEmpty {
-                            hostFactsCard(endpoint)
-                        }
-
-                        if let group = store.snapshot.serverGroup(for: endpoint) {
-                            groupMetadataCard(group, endpoint: endpoint)
-                        } else if shouldShowUngroupedMetadata(endpoint) {
-                            ungroupedMetadataCard(endpoint: endpoint)
-                        }
-
-                        if !gpus.isEmpty {
-                            ServerGPUMemoryStatusGrid(gpus: gpus)
-                        }
-
-                        EndpointTelemetryHistoryPanel(store: store, endpoint: endpoint)
-
-                        HStack {
-                            Label(
-                                endpointFooterMessage(endpoint),
-                                systemImage: endpoint.monitorStatus == "ONLINE" ? "arrow.clockwise" : "hand.raised.fill"
-                            )
-                                .font(Typography.annotation)
-                                .foregroundStyle(DesignTokens.mutedInk)
-                            Spacer()
-                            Button("关闭") { dismiss() }
-                                .keyboardShortcut(.cancelAction)
-                        }
+    private func detail(_ endpoint: EndpointRecord) -> some View {
+        let group = store.snapshot.serverGroup(for: endpoint)
+        let status = ServerStatus(
+            endpoint: endpoint, gpus: gpus, group: group, isSnapshotFresh: store.freshness == .fresh
+        )
+        let compact = gpus.isEmpty && endpoint.observationProfile == "linux" && occupancyActionStarts
+        return VStack(spacing: 0) {
+            HStack(spacing: 16) {
+                header(endpoint)
+                Spacer(minLength: 0)
+                VStack(alignment: .trailing, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Circle().fill(status.color).frame(width: 7, height: 7)
+                        Text(status.word).font(Typography.rowPrimary).foregroundStyle(status.wordColor)
                     }
-                    .padding(20)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(updateMessage(endpoint))
+                        .font(Typography.annotation)
+                        .monospacedDigit()
+                        .foregroundStyle(DesignTokens.mutedInk)
                 }
-            } else {
-                ContentUnavailableView("服务器已不在当前快照中", systemImage: "server.rack")
-                    .task { dismiss() }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .accessibilityElement(children: .combine)
+                Button("关闭") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .accessibilityIdentifier("close-server-detail")
+                    .fixedSize()
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    serverActions(endpoint)
+                    if let actionError {
+                        InlineValidation(message: actionError)
+                    }
+                    alerts(endpoint)
+                    serverSummary(endpoint, group: group)
+                    allocations
+                    if !gpus.isEmpty {
+                        ServerGPUMemoryStatusGrid(gpus: gpus)
+                    }
+                    EndpointTelemetryHistoryPanel(store: store, endpoint: endpoint, cpuOnly: status.confirmedCPUOnly)
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 14)
+                .padding(.bottom, 20)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .frame(minWidth: 720, idealWidth: 1_040, maxWidth: 1_260, minHeight: 620, idealHeight: 800, maxHeight: 920)
-        // The sheet was the one translucent surface in an app of opaque planes.
-        // It now stands on the same page plane the grid does.
+        .frame(
+            minWidth: 720, idealWidth: 1_040, maxWidth: 1_260,
+            minHeight: 420, idealHeight: compact ? 456 : 760, maxHeight: compact ? 480 : 920
+        )
         .background(DesignTokens.page)
-        // Labelling this container turned the whole sheet into one leaf, hiding
-        // every button and value inside it.  The header states the same thing
-        // in visible text.
         .accessibilityElement(children: .contain)
-        .onChange(of: store.snapshot.endpoints.map(\.id)) { _, endpointIDs in
-            if !endpointIDs.contains(endpointID) {
-                dismiss()
+    }
+
+    private func updateMessage(_ endpoint: EndpointRecord) -> String {
+        guard store.freshness == .fresh else { return "显示上次数据" }
+        if endpoint.monitorStatus == "ONLINE", let last = endpoint.monitorLastSuccessAt {
+            return "更新于 \(formattedTimestamp(last))"
+        }
+        return endpointFooterMessage(endpoint)
+    }
+
+    @ViewBuilder
+    private var allocations: some View {
+        ForEach(endpointLeases) { lease in
+            let local = lease.allocations.filter { $0.endpointID == endpointID && $0.releaseGranularity == "allocation" }
+            if lease.queueServerID != nil {
+                Text("排队作业预留").font(Typography.rowPrimary)
+            } else {
+                Text("\(lease.projectID) · \(lease.taskReference ?? lease.purpose ?? "未命名任务")")
+                    .font(Typography.rowPrimary)
+                    .textSelection(.enabled)
             }
+            ForEach(local) { allocation in
+                AllocationFactsView(allocation: allocation)
+            }
+        }
+        ForEach(store.snapshot.pendingAllocations.filter { $0.endpointID == endpointID }) { allocation in
+            AllocationFactsView(allocation: allocation)
+        }
+    }
+
+    @ViewBuilder
+    private func alerts(_ endpoint: EndpointRecord) -> some View {
+        if endpoint.monitorStatus != "ONLINE" || endpoint.monitorErrorCode == "host_key_rejected" {
+            if endpoint.observationProfile == "linux" {
+                ServerVerification(store: store, endpoint: endpoint)
+                    .id([endpoint.id, endpoint.version ?? "", endpoint.monitorErrorCode ?? ""])
+            } else {
+                DetailCallout(
+                    icon: endpointStateIcon(endpoint.monitorStatus),
+                    color: endpointMonitorStatusColor(endpoint.monitorStatus),
+                    message: endpoint.monitorDetail ?? endpoint.monitorLabel
+                )
+            }
+        }
+
+        if endpoint.monitorStatus == "ONLINE", endpoint.keepalive.hasError {
+            DetailCallout(
+                icon: "exclamationmark.triangle.fill",
+                color: DesignTokens.danger,
+                message: keepaliveErrorCalloutMessage(endpoint)
+            )
+        }
+
+        if endpoint.monitorStatus == "ONLINE",
+           endpoint.keepalive.isEnabled,
+           !endpoint.keepalive.hasError,
+           endpoint.keepalive.cooldownRemainingSeconds > 0 {
+            DetailCallout(
+                icon: "clock.fill",
+                color: DesignTokens.interaction,
+                message: "约 \(endpoint.keepalive.cooldownMinutes) 分钟后自动恢复占卡，也可点「立即占卡」。"
+            )
+        }
+
+        if endpoint.workspacePath?.isEmpty ?? true {
+            DetailCallout(
+                icon: "folder",
+                color: DesignTokens.warning,
+                message: "远端工作区未设置。请让 Agent 补齐路径。"
+            )
+        }
+
+        if !reclaimableKeepaliveLeaseIDs.isEmpty {
+            ForEach(reclaimableKeepaliveLeaseIDs, id: \.self) { leaseID in
+                let gpuCount = gpus.filter { $0.keepalive.leaseID == leaseID }.count
+                DetailCallout(
+                    icon: "shield.lefthalf.filled.badge.checkmark",
+                    color: DesignTokens.warning,
+                    message: "占卡已停止，但 \(gpuCount) 张 GPU 仍有遗留占卡租约；确认没有进程后可归还。",
+                    actionTitle: isMutating ? "处理中" : "归还遗留占卡",
+                    action: {
+                        guard !isMutating, confirmEmptyKeepaliveCleanup(gpuCount: gpuCount) else { return }
+                        actionError = nil
+                        store.clearEmptyConflictedLease(
+                            endpointID: endpoint.id,
+                            leaseID: leaseID
+                        ) { _, error in actionError = error }
+                    }
+                )
+            }
+        }
+
+        let conflictedGPUCount = gpus.filter { $0.state == "CONFLICT" }.count
+        let legacyWorkloadReviewGPUCount = gpus.filter(gpuHasLegacyWorkloadProcessReview).count
+        if !reclaimableLeases.isEmpty {
+            ForEach(reclaimableLeases) { lease in
+                let conflict = conflictedLeases.contains(where: { $0.id == lease.id })
+                let legacyWorkloadReview = lease.gpuIDs.contains { gpuID in
+                    gpus.first(where: { $0.id == gpuID }).map(gpuHasLegacyWorkloadProcessReview) ?? false
+                }
+                // Count the lease's own cards. Filtering by GPU
+                // state made an unreachable server -- whose
+                // cards all read UNKNOWN_STALE -- announce
+                // "有 0 张 GPU", next to a live button.
+                let gpuCount = lease.gpuCount
+                // The broker waives the emptiness proof only
+                // when the machine has stopped answering, so
+                // that case may not borrow wording that claims
+                // a collection which did not happen.
+                let unreachable = endpoint.monitorStatus != "ONLINE"
+                let task = lease.taskReference ?? lease.purpose ?? "未命名任务"
+                // The broker decides whether this may be
+                // cleared. While it says no there is nothing to
+                // press: the click would come back with the
+                // same refusal, worded the same way.
+                let clearAction: (() -> Void)? = lease.manualRelease.allowed
+                    ? {
+                        guard !isMutating,
+                              confirmEmptyLeaseCleanup(lease, conflict: conflict, unreachable: unreachable)
+                        else { return }
+                        actionError = nil
+                        store.clearEmptyConflictedLease(
+                            endpointID: endpoint.id,
+                            leaseID: lease.id
+                        ) { _, error in actionError = error }
+                    }
+                    : nil
+                DetailCallout(
+                    icon: conflict
+                        ? (legacyWorkloadReview ? "exclamationmark.shield.fill" : "exclamationmark.triangle.fill")
+                        : "clock.badge.exclamationmark",
+                    color: conflict
+                        ? (legacyWorkloadReview ? DesignTokens.warning : DesignTokens.danger)
+                        : DesignTokens.interaction,
+                    message: conflict
+                        ? (legacyWorkloadReview
+                            ? "\(lease.projectID) · \(task) 的计算进程发生变化，\(gpuCount) 张 GPU 暂不能申请。进程重启或替换不会触发自动归还或停止任务。请在「任务」页核对。"
+                            : "\(lease.projectID) · \(task) 有 \(gpuCount) 张 GPU 的归属待核对，暂不能申请。请在「任务」页核对，任务结束后再归还。")
+                        : (unreachable
+                            ? "服务器失联，无法确认 \(lease.projectID) · \(task) 的 \(gpuCount) 张 GPU 上是否还有进程。确认任务结束后可结清记录。"
+                            : "\(lease.projectID) · \(task) 仍占用 \(gpuCount) 张 GPU，当前未观察到进程。确认任务结束后可归还。"),
+                    actionTitle: clearAction == nil
+                        ? nil
+                        : (isMutating
+                            ? "处理中"
+                            : (conflict
+                                ? "任务结束后清理记录"
+                                : (unreachable ? "结清失联服务器的记录" : "归还空闲占用"))),
+                    action: clearAction
+                )
+            }
+        } else if conflictedGPUCount > 0 {
+            DetailCallout(
+                icon: legacyWorkloadReviewGPUCount == conflictedGPUCount
+                    ? "exclamationmark.shield.fill"
+                    : "exclamationmark.triangle.fill",
+                color: legacyWorkloadReviewGPUCount == conflictedGPUCount
+                    ? DesignTokens.warning
+                    : DesignTokens.danger,
+                message: legacyWorkloadReviewGPUCount == conflictedGPUCount
+                    ? "\(conflictedGPUCount) 张 GPU 的计算进程发生变化，归属待核对，暂不能申请。任务运行中也可能更换进程，请结合显存和利用率在「任务」页核对。"
+                    : "\(conflictedGPUCount) 张 GPU 的归属待核对，暂不能申请。请在「任务」页核对任务状态。"
+            )
         }
     }
 
@@ -307,20 +324,78 @@ struct ServerDetailSheet: View {
             ? "，占卡\(endpoint.keepalive.label)"
             : ""
         let groupName = store.snapshot.serverGroup(for: endpoint)?.displayName ?? "未分组"
-        return "\(endpoint.displayName)，服务器组 \(groupName)，\(endpoint.monitorLabel)，\(gpus.count) 块 GPU\(occupancy)"
+        return "\(endpoint.displayName)，服务器组 \(groupName)，\(gpus.count) 块 GPU\(occupancy)"
     }
 
-    /// Facts the table row deliberately leaves out: core count, total RAM, and
-    /// peak temperature.  CPU load, memory pressure, and GPU model already
-    /// live on the row.  Workspace lives on the group card, or on the
-    /// ungrouped metadata card when there is no group.
-    private func hostFactsCard(_ endpoint: EndpointRecord) -> some View {
-        HomeCard(padding: 16) {
-            VStack(alignment: .leading, spacing: 12) {
-                CardSectionLabel(text: "主机")
-                metadataFactGrid(hostFacts(endpoint))
-            }
+    @ViewBuilder
+    private func serverSummary(_ endpoint: EndpointRecord, group: ServerGroupRecord?) -> some View {
+        let restrictions = applyConstraintFacts(group: group, endpoint: endpoint)
+        let hardware = hostFacts(endpoint)
+        let workspace = workspaceFacts(endpoint, group: group)
+        let delegated = group?.allocation == .delegated || endpoint.schedulerCapacity != nil
+        if group?.limits?.leaseEnds == .hardKillAtTimeLimit {
+            let duration = group?.limits?.maxLeaseSeconds.map { "最长运行 \(durationLabel($0))，" } ?? ""
+            Text("\(duration)到期强制终止任务。")
+                .font(Typography.identity)
+                .foregroundStyle(DesignTokens.warning)
         }
+        if store.freshness == .fresh, endpoint.monitorStatus == "ONLINE", !delegated,
+           let limit = endpoint.largestAllocatableBlock, limit < gpus.filter(\.isPubliclyAvailable).count {
+            Text("排队任务优先，本机当前可申请 \(limit) 卡。")
+                .font(Typography.identity)
+        }
+        if let note = endpoint.schedulerCapacity?.note, !note.isEmpty {
+            groupFact(label: "申请说明", value: note, allowWrap: true)
+        }
+        if !hardware.isEmpty || !workspace.isEmpty || !restrictions.isEmpty {
+            DisclosureGroup(isExpanded: $showsMetadata) {
+                HomeCard(padding: 16) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        if !hardware.isEmpty {
+                            metadataFactGrid(hardware)
+                        }
+                        ForEach(workspace, id: \.0) { fact in
+                            groupFact(label: fact.0, value: fact.1, allowWrap: true)
+                        }
+                        if !restrictions.isEmpty {
+                            if !hardware.isEmpty || !workspace.isEmpty { Divider() }
+                            metadataFactGrid(restrictions)
+                        }
+                    }
+                }
+                .padding(.top, 8)
+            } label: {
+                HStack {
+                    Text("服务器信息").font(Typography.label)
+                    Spacer()
+                    Text(group?.displayName ?? "未分组")
+                        .font(Typography.annotation)
+                        .foregroundStyle(DesignTokens.mutedInk)
+                        .lineLimit(1)
+                    if delegated {
+                        Text("按需申请")
+                            .font(Typography.annotation)
+                            .foregroundStyle(DesignTokens.mutedInk)
+                    }
+                }
+            }
+            .accessibilityIdentifier("server-metadata")
+        }
+    }
+
+    private func workspaceFacts(_ endpoint: EndpointRecord, group: ServerGroupRecord?) -> [(String, String)] {
+        guard let group else {
+            guard let path = endpoint.workspacePath, !path.isEmpty else { return [] }
+            return [("远端工作区", path)]
+        }
+        var facts = [
+            ("组默认工作区", group.workspacePath),
+            ("本机路径覆盖", endpoint.workspacePathOverride ?? "未设置，使用组默认路径")
+        ]
+        if !group.description.isEmpty {
+            facts.append(("说明", group.description))
+        }
+        return facts
     }
 
     private func hostFacts(_ endpoint: EndpointRecord) -> [(String, String)] {
@@ -337,135 +412,19 @@ struct ServerDetailSheet: View {
         return facts
     }
 
-    private func groupMetadataCard(_ group: ServerGroupRecord, endpoint: EndpointRecord) -> some View {
-        let shortFacts = groupShortFacts(group: group, endpoint: endpoint)
-        let longFacts = groupLongFacts(group: group, endpoint: endpoint)
-        return HomeCard(padding: 16) {
-            VStack(alignment: .leading, spacing: 12) {
-                CardSectionLabel(
-                    text: "服务器组",
-                    accessory: allocationBadge(group: group, endpoint: endpoint)
-                )
-                if !shortFacts.isEmpty {
-                    metadataFactGrid(shortFacts)
-                }
-                ForEach(longFacts, id: \.0) { fact in
-                    groupFact(label: fact.0, value: fact.1, allowWrap: true)
-                }
-            }
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("server-group-metadata")
-    }
-
-    private func shouldShowUngroupedMetadata(_ endpoint: EndpointRecord) -> Bool {
-        !applyConstraintFacts(group: nil, endpoint: endpoint).isEmpty
-            || ungroupedWorkspacePath(endpoint) != nil
-            || endpoint.schedulerCapacity?.note != nil
-            || allocationBadge(group: nil, endpoint: endpoint) != nil
-    }
-
-    private func ungroupedWorkspacePath(_ endpoint: EndpointRecord) -> String? {
-        guard let path = endpoint.workspacePath?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !path.isEmpty else { return nil }
-        return path
-    }
-
-    private func ungroupedMetadataCard(endpoint: EndpointRecord) -> some View {
-        let constraints = applyConstraintFacts(group: nil, endpoint: endpoint)
-        let longFacts = ungroupedLongFacts(endpoint: endpoint)
-        let badge = allocationBadge(group: nil, endpoint: endpoint)
-        let title = constraints.isEmpty && badge == nil ? "工作区" : "申请约束"
-        return HomeCard(padding: 16) {
-            VStack(alignment: .leading, spacing: 12) {
-                CardSectionLabel(text: title, accessory: badge)
-                if !constraints.isEmpty {
-                    metadataFactGrid(constraints)
-                }
-                ForEach(longFacts, id: \.0) { fact in
-                    groupFact(label: fact.0, value: fact.1, allowWrap: true)
-                }
-            }
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("ungrouped-endpoint-metadata")
-    }
-
-    private func allocationBadge(group: ServerGroupRecord?, endpoint: EndpointRecord) -> String? {
-        if let allocation = group?.allocation {
-            return allocation == .direct ? "本机直接分配" : "调度器按需申请"
-        }
-        if endpoint.schedulerCapacity != nil {
-            return "调度器按需申请"
-        }
-        return nil
-    }
-
-    private func groupShortFacts(group: ServerGroupRecord, endpoint: EndpointRecord) -> [(String, String)] {
-        var facts: [(String, String)] = [("显示名称", group.displayName)]
-        facts.append(contentsOf: applyConstraintFacts(group: group, endpoint: endpoint))
-        return facts
-    }
-
-    private func groupLongFacts(group: ServerGroupRecord, endpoint: EndpointRecord) -> [(String, String)] {
-        var facts: [(String, String)] = []
-        facts.append(("组默认工作区", group.workspacePath))
-        let override = endpoint.workspacePathOverride?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        facts.append(("本机路径覆盖", override.isEmpty ? "未设置，使用组默认路径" : override))
-        if !group.environmentNotes.isEmpty {
-            facts.append(("环境说明", group.environmentNotes))
-        }
-        if !group.description.isEmpty {
-            facts.append(("说明", group.description))
-        }
-        if let note = endpoint.schedulerCapacity?.note {
-            facts.append(("申请说明", note))
-        }
-        return facts
-    }
-
-    private func ungroupedLongFacts(endpoint: EndpointRecord) -> [(String, String)] {
-        var facts: [(String, String)] = []
-        if let workspace = ungroupedWorkspacePath(endpoint) {
-            facts.append(("远端工作区", workspace))
-        }
-        if let note = endpoint.schedulerCapacity?.note {
-            facts.append(("申请说明", note))
-        }
-        return facts
-    }
-
-    /// Short apply-time constraints only.  Allocation is a title chip;
-    /// workspace, notes, and apply copy take a full row outside the grid.
     private func applyConstraintFacts(group: ServerGroupRecord?, endpoint: EndpointRecord) -> [(String, String)] {
         var facts: [(String, String)] = []
-        let leaseEnds = group?.limits?.leaseEnds
-        let maxLeaseSeconds = group?.limits?.maxLeaseSeconds
-        if let leaseEnds {
-            switch leaseEnds {
-            case .onRelease:
-                facts.append(("租约结束", "直到显式归还"))
-                if let maxLeaseSeconds {
-                    facts.append(("租约时限", durationLabel(maxLeaseSeconds)))
-                }
-            case .hardKillAtTimeLimit:
-                if let maxLeaseSeconds {
-                    facts.append(("租约时限", "\(durationLabel(maxLeaseSeconds))，到期硬杀"))
-                } else {
-                    facts.append(("租约时限", "到期硬杀"))
-                }
-            }
-        } else if let maxLeaseSeconds {
-            facts.append(("租约时限", durationLabel(maxLeaseSeconds)))
+        if group?.limits?.leaseEnds != .hardKillAtTimeLimit, let limit = group?.limits?.maxLeaseSeconds {
+            facts.append(("使用时限", durationLabel(limit)))
         }
         // `largest_allocatable_block` is live capacity on one machine right
         // now; `max_gpus_per_lease` is the structural cap.  Never invent the
         // former from the latter when the block is unknown.
-        let currentBlock = group?.largestAllocatableBlock
+        let currentBlock = store.freshness == .fresh ? group?.largestAllocatableBlock : nil
         let leaseMax = group?.limits?.maxGPUsPerLease
             ?? endpoint.schedulerCapacity?.maxGPUsPerLease
         if let currentBlock {
-            facts.append(("现在可申请", "\(currentBlock) 卡"))
+            facts.append(("组内单机当前最多可申请", "\(currentBlock) 卡"))
         }
         if let leaseMax, leaseMax != currentBlock {
             facts.append(("单次上限", "\(leaseMax) 卡"))
@@ -477,13 +436,6 @@ struct ServerDetailSheet: View {
         }
         if let memoryPerGPU {
             facts.append(("每卡内存", memoryMiBLabel(memoryPerGPU)))
-        }
-        if let applyMax = group?.limits?.applyMaxSeconds {
-            facts.append(("申请等待上限", durationLabel(applyMax)))
-        }
-        // Direct groups never queue; the field is a constant, not a constraint.
-        if group?.allocation == .delegated, let queues = group?.limits?.queues {
-            facts.append(("排队", queues ? "会排队" : "不排队"))
         }
         return facts
     }
@@ -514,16 +466,14 @@ struct ServerDetailSheet: View {
                 .textSelection(.enabled)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(label)
-        .accessibilityValue(value)
+        .accessibilityElement(children: .contain)
     }
 
     private func header(_ endpoint: EndpointRecord) -> some View {
         SheetTitle(
             icon: endpoint.monitorStatus == "ONLINE" ? "server.rack" : endpointStateIcon(endpoint.monitorStatus),
             title: "服务器详情",
-            subtitle: endpoint.sshCommand
+            subtitle: endpoint.loginAddress
         )
         // Combine only the header so VoiceOver can still reach the controls.
         .accessibilityElement(children: .combine)
@@ -532,15 +482,20 @@ struct ServerDetailSheet: View {
 
     @ViewBuilder
     private func serverActions(_ endpoint: EndpointRecord) -> some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 9) {
-                primaryServerActions(endpoint)
-                Spacer(minLength: 0)
-                serverOperations()
-            }
-            VStack(alignment: .leading, spacing: 10) {
-                primaryServerActions(endpoint)
-                serverOperations()
+        // A missing GPU inventory must never hide the way to stop an existing hold.
+        if (gpus.isEmpty && occupancyActionStarts) || !store.supportsEndpointKeepalive {
+            serverOperations(endpoint)
+        } else {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 9) {
+                    primaryServerActions(endpoint)
+                    Spacer(minLength: 0)
+                    serverOperations(endpoint)
+                }
+                VStack(alignment: .leading, spacing: 10) {
+                    primaryServerActions(endpoint)
+                    serverOperations(endpoint)
+                }
             }
         }
     }
@@ -566,7 +521,7 @@ struct ServerDetailSheet: View {
                 .buttonStyle(SecondaryActionButtonStyle())
                 .accessibilityIdentifier("endpoint-keepalive-action")
                 .disabled(
-                    gpus.isEmpty
+                    (gpus.isEmpty && occupancyActionStarts)
                         || !store.allowsEndpointLifecycleMutations
                         || isMutating
                 )
@@ -649,24 +604,84 @@ struct ServerDetailSheet: View {
         .help(help)
     }
 
-    @ViewBuilder
-    private func serverOperations() -> some View {
-        if store.supportsEndpointUpdate || store.supportsEndpointDelete {
-            Menu {
-                Button("编辑或移除服务器", systemImage: "slider.horizontal.3", action: edit)
-                    .disabled(isMutating)
-            } label: {
-                Label("服务器操作", systemImage: "ellipsis.circle")
-                    .font(Typography.identity.weight(.semibold))
+    private func serverOperations(_ endpoint: EndpointRecord) -> some View {
+        HStack(spacing: 16) {
+            if store.supportsEndpointUpdate && (!store.snapshot.serverGroups.isEmpty || endpoint.serverGroupID != nil) {
+                Menu {
+                    ForEach(store.snapshot.serverGroups.sorted {
+                        $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending
+                    }) { group in
+                        Button(group.displayName) { move(endpoint, to: group) }
+                            .disabled(endpoint.serverGroupID == group.id)
+                    }
+                    Divider()
+                    Button("未分组") { move(endpoint, to: nil) }
+                        .disabled(endpoint.serverGroupID == nil)
+                } label: {
+                    Label("移到服务器组", systemImage: "folder")
+                        .font(Typography.identity.weight(.semibold))
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .accessibilityIdentifier("move-server-group")
+                .accessibilityLabel("移到服务器组")
+                .accessibilityValue(store.snapshot.serverGroup(for: endpoint)?.displayName ?? "未分组")
+                .disabled(!store.allowsEndpointLifecycleMutations || isMutating)
             }
-            .menuStyle(.borderlessButton)
-            .accessibilityLabel("服务器操作")
-            .help("编辑或移除服务器")
+            if store.supportsEndpointDelete {
+                Button("从 ServerPilot 移除…", role: .destructive) {
+                    guard !isMutating, confirmEndpointsDelete([endpoint]) else { return }
+                    actionError = nil
+                    store.deleteEndpoints([endpoint]) { result in
+                        if let failure = result.failureSummary {
+                            actionError = failure
+                        } else {
+                            dismiss()
+                        }
+                    }
+                }
+                .buttonStyle(.borderless)
+                .font(Typography.identity)
+                .foregroundStyle(DesignTokens.mutedInk)
+                .fixedSize()
+                .accessibilityIdentifier("endpoint-delete-action")
+                .disabled(!store.allowsEndpointLifecycleMutations || isMutating)
+            }
+        }
+    }
+
+    private func move(_ endpoint: EndpointRecord, to group: ServerGroupRecord?) {
+        guard !isMutating, endpoint.serverGroupID != group?.id else { return }
+        let change: ServerMove
+        do {
+            change = try ServerMove(endpoint, to: group)
+        } catch {
+            actionError = "无法确认服务器组或工作区路径。请刷新后重试。"
+            return
+        }
+
+        let alert = NSAlert()
+        alert.messageText = "将 \(endpoint.connectionAddress) 移到「\(group?.displayName ?? "未分组")」？"
+        if let group {
+            let previous = endpoint.workspacePath.flatMap { $0.isEmpty ? nil : $0 } ?? "未设置"
+            alert.informativeText = """
+            当前工作区为 \(previous)。
+            移动后使用组默认路径 \(group.workspacePath)，不再单独设置这台服务器的路径。
+            """
+        } else {
+            alert.informativeText = "移出后保留当前工作区路径 \(change.draft.workspacePath)，不再跟随原组更新。"
+        }
+        alert.addButton(withTitle: "取消").keyEquivalent = "\r"
+        alert.addButton(withTitle: "移动")
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        actionError = nil
+        store.moveServers([change]) { failures in
+            actionError = failures.first?.message
         }
     }
 
     private var occupancyActionHelp: String {
-        if gpus.isEmpty { return "这台服务器没有 GPU。" }
+        if gpus.isEmpty && occupancyActionStarts { return "尚未确认可占用的 GPU。" }
         guard store.allowsEndpointLifecycleMutations else { return store.endpointLifecycleMutationUnavailableReason }
         return occupancyActionStarts
             ? "开始这台服务器上空闲 GPU 的占卡"
@@ -674,9 +689,9 @@ struct ServerDetailSheet: View {
     }
 
     private func keepaliveErrorCalloutMessage(_ endpoint: EndpointRecord) -> String {
-        let count = max(endpoint.keepalive.errorGPUCount, 1)
-        let reason = endpoint.keepalive.message.map(localizedStateReason) ?? "占卡程序未能运行"
-        return "有 \(count) 张 GPU 的空闲占卡异常（\(reason)）。这些空闲卡当前没有保活负载，请检查该服务器工作目录下的 serverpilot-keepalive 与 Python 环境。"
+        let count = endpoint.keepalive.errorGPUCount
+        let scope = count > 0 ? "\(count) 张 GPU " : ""
+        return "\(scope)自动占卡异常，请让 Agent 排查。"
     }
 }
 

@@ -714,9 +714,9 @@ def test_macos_gui_no_longer_owns_or_terminates_server_process() -> None:
         "private func ensureDaemon", maxsplit=1
     )[0]
     assert 'info.capabilities.contains("endpoint_delete")' in health_check
-    assert "危险操作" in source
-    assert "从 ServerPilot 移除…" in source
-    assert "onRemoved()" in source
+    assert 'Button("从 ServerPilot 移除…", role: .destructive)' in source
+    assert "guard !isMutating, confirmEndpointsDelete([endpoint]) else" in source
+    assert "store.deleteEndpoints([endpoint])" in source
     launch_body = source.split(
         "func applicationDidFinishLaunching", maxsplit=1
     )[1].split("func applicationShouldTerminate", maxsplit=1)[0]
@@ -731,6 +731,20 @@ def test_macos_gui_no_longer_owns_or_terminates_server_process() -> None:
         assert forbidden not in source
 
 
+def test_desktop_management_never_requires_input() -> None:
+    desktop = Path(__file__).resolve().parents[1] / "desktop"
+    for path in desktop.glob("*.swift"):
+        for line in path.read_text().splitlines():
+            if any(field in line for field in ("TextField(", "TextEditor(", "SecureField(")):
+                assert 'TextField("搜索' in line, path
+    source = desktop_swift_source(desktop.parent)
+    assert 'Button("管理分组"' in source
+    assert 'accessibilityIdentifier("move-server-group")' in source
+    assert 'accessibilityIdentifier("endpoint-delete-action")' in source
+    for obsolete in ("AddServerSheet", "EditServerSheet", "新建服务器组", "编辑服务器组", "添加服务器"):
+        assert obsolete not in source
+
+
 def test_macos_gui_uses_installed_cli_not_bundled_runtime() -> None:
     source = desktop_swift_source(Path(__file__).resolve().parents[1])
     build_script = (
@@ -743,7 +757,9 @@ def test_macos_gui_uses_installed_cli_not_bundled_runtime() -> None:
     assert "ServerPilotRuntime" not in source
     assert "SERVERPILOT_DAEMON_EXECUTABLE" not in source
     assert 'environment["SERVERPILOT_CLI"]' in source
-    assert "uv tool install --force ." in source
+    for instruction in ("uv tool install --force .", "复制入口路径", "复制 mcpServers 配置",
+                        "entry.commandText", "entry.instructions", "requestMcpEntry()"):
+        assert instruction not in source
     assert 'appendingPathComponent("configs/inventory.yaml")' in source
     assert "pyinstaller" not in build_script
     assert "ServerPilotRuntime" not in build_script
@@ -960,7 +976,7 @@ def test_product_copy_is_anchored_on_one_user_with_projects_and_agents() -> None
     assert "| 核心价值 | ServerPilot 提供什么 |\n| --- | --- |" in readme
     for product_value in (
         "统一资源事实",
-        "Agent 三步闭环",
+        "Agent 自主办理",
         "人类实时监控",
         "逐卡空闲占卡",
     ):

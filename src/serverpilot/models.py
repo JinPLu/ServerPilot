@@ -89,12 +89,15 @@ class ServerGroup(Base):
     """
 
     __tablename__ = "server_groups"
+    __table_args__ = (Index("uq_server_group_name", "display_name", unique=True),)
 
     id: Mapped[str] = mapped_column(String(128), primary_key=True)
     display_name: Mapped[str] = mapped_column(String(120), nullable=False)
     workspace_path: Mapped[str] = mapped_column(String(2000), nullable=False)
-    # Plain text only. Never passed to collector, plugins, keepalive, or env.
+    # Kept privately for reviewing old free text. Only structured, explicitly
+    # entered facts can become an agent guide.
     environment_notes: Mapped[str | None] = mapped_column(Text)
+    guide_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}", server_default="{}")
     description: Mapped[str | None] = mapped_column(String(1000))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -140,6 +143,7 @@ class Endpoint(Base):
     port: Mapped[int] = mapped_column(Integer, nullable=False)
     ssh_user: Mapped[str] = mapped_column(String(64), nullable=False)
     ssh_alias: Mapped[str | None] = mapped_column(String(120))
+    guide_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}", server_default="{}")
     # Remote project/work directory for humans and Agents.  This is metadata
     # only; it never authorizes ServerPilot to launch a workload there.
     workspace_path: Mapped[str | None] = mapped_column(String(2000))
@@ -402,6 +406,19 @@ class Project(Base):
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class ProjectDelegation(Base):
+    """A cleared row retains its revision, so stale editors cannot restore a grant."""
+
+    __tablename__ = "project_delegations"
+
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    group_ids_json: Mapped[str] = mapped_column(Text, nullable=False)
+    max_gpus: Mapped[int | None] = mapped_column(Integer)
+    allow_queue: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class Actor(Base):
@@ -736,7 +753,7 @@ class Job(Base):
     gpu_min: Mapped[int] = mapped_column(Integer, nullable=False)
     gpu_max: Mapped[int] = mapped_column(Integer, nullable=False)
     server_group_id: Mapped[str | None] = mapped_column(String(128))
-    #: A server the job was pinned to, as gpu_apply's server_id.
+    #: A server the job was pinned to, as allocate's server_id.
     pinned_endpoint_id: Mapped[str | None] = mapped_column(String(128))
     #: How long the job says it runs. Null holds its cards with no end.
     duration_seconds: Mapped[int | None] = mapped_column(Integer)
@@ -768,6 +785,13 @@ class Job(Base):
     delivered_hash: Mapped[str | None] = mapped_column(String(64))
     #: A server it is being moved to, once its own server confirms it never started.
     moving_to: Mapped[str | None] = mapped_column(String(128))
+    #: Edit generation. Progress updates and remote receipt do not invalidate it.
+    queue_revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    #: Remote edits take effect only when all selected jobs are still waiting.
+    pending_edit_json: Mapped[str | None] = mapped_column(Text)
+    control_result: Mapped[str | None] = mapped_column(String(40))
+    offline_ready: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0")
+    authorized_once: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
 
 
 class ServerQueue(Base):
@@ -782,5 +806,8 @@ class ServerQueue(Base):
 
     endpoint_id: Mapped[str] = mapped_column(String(128), primary_key=True)
     journal_seq: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    #: Peak project budgets this server may spend offline, held until it confirms any reduction.
+    limits_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}", server_default="{}")
+    limits_version: Mapped[str | None] = mapped_column(String(32))
     synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     sync_error: Mapped[str | None] = mapped_column(String(500))

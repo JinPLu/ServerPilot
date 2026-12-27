@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from serverpilot.agent_identity import project_slug
 from serverpilot.config import (
     KeepaliveAdapterId,
     KeepalivePolicy,
@@ -14,6 +15,8 @@ from serverpilot.config import (
     keepalive_target_field,
     plain_text,
 )
+from serverpilot.directory import GroupName, GuidePatch, Version, reusable_text
+from serverpilot.host_identity import normalize_host, parse_ssh, server_id
 from serverpilot.keepalive_protocol import KeepaliveTargets
 from serverpilot.provider_contract import AllocationFact
 
@@ -164,8 +167,22 @@ class ResourceConstraints(StrictModel):
         return self
 
 
+def _canonical_project(name: str) -> str:
+    """Give every REST writer the same project identity as the MCP client."""
+    normalized = project_slug(name)
+    if not normalized:
+        raise ValueError("choose a valid project name")
+    return normalized
+
+
+ProjectName = Annotated[str, Field(min_length=1, max_length=64), AfterValidator(_canonical_project)]
+
+
 class RequestCreate(StrictModel):
-    project_id: str = Field(min_length=1, max_length=64)
+    group_version: Version | None = None
+    server_version: Version | None = None
+    project_id: ProjectName
+    authorized_once: bool = Field(default=False, strict=True)
     task_ref: str = Field(min_length=1, max_length=255)
     purpose: str = Field(min_length=1, max_length=1000)
     duration_seconds: int = Field(default=DEFAULT_LEASE_WINDOW_SECONDS, ge=60, le=60 * 60 * 24 * 30)
@@ -178,11 +195,38 @@ class RequestCreate(StrictModel):
         return self
 
 
+class ProjectUpdate(StrictModel):
+    action: Literal["set", "clear"]
+    project: str = Field(min_length=1, max_length=64)
+    expected_revision: int = Field(ge=0, strict=True)
+    groups: list[str] = Field(default_factory=list, max_length=256)
+    group_versions: dict[str, str] = Field(default_factory=dict)
+    max_gpus: int | None = Field(default=None, ge=1, le=100_000, strict=True)
+    allow_queue: bool = Field(default=False, strict=True)
+    expires_at: datetime | None = None
+
+    @model_validator(mode="after")
+    def check_scope(self) -> ProjectUpdate:
+        if self.action == "clear":
+            if self.groups or self.group_versions or self.max_gpus is not None or self.allow_queue or self.expires_at:
+                raise ValueError("clear takes no project settings")
+            return self
+        if not self.groups or self.max_gpus is None:
+            raise ValueError("set requires groups and max_gpus")
+        if len(set(self.groups)) != len(self.groups) or not all(self.groups):
+            raise ValueError("groups must be distinct, non-empty names")
+        if self.group_versions and (self.group_versions.keys() != set(self.groups) or not all(self.group_versions.values())):
+            raise ValueError("group_versions must cover exactly the selected groups")
+        if self.expires_at is not None and self.expires_at.tzinfo is None:
+            raise ValueError("expires_at requires a time zone")
+        return self
+
+
 class ServerGroupCreate(StrictModel):
-    id: str = Field(pattern=r"^[a-z][a-z0-9-]{1,127}$")
-    display_name: str = Field(min_length=1, max_length=120)
+    id: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9-]{1,127}$")
+    display_name: GroupName
     workspace_path: str = Field(min_length=1, max_length=2000)
-    environment_notes: str | None = Field(default=None, max_length=8000)
+    guide: GuidePatch | None = None
     description: str | None = Field(default=None, max_length=1000)
 
     @field_validator("workspace_path")
@@ -190,16 +234,18 @@ class ServerGroupCreate(StrictModel):
     def valid_workspace_path(cls, value: str) -> str:
         return absolute_single_line_path(value)
 
-    @field_validator("environment_notes", "description")
+    @field_validator("description")
     @classmethod
     def plain_text_fields(cls, value: str | None) -> str | None:
-        return plain_text(value)
+        plain_text(value)
+        return reusable_text(value) if value else None
 
 
 class ServerGroupUpdate(StrictModel):
-    display_name: str | None = Field(default=None, min_length=1, max_length=120)
+    expected_version: Version | None = None
+    display_name: GroupName | None = None
     workspace_path: str | None = Field(default=None, min_length=1, max_length=2000)
-    environment_notes: str | None = Field(default=None, max_length=8000)
+    guide: GuidePatch | None = None
     description: str | None = Field(default=None, max_length=1000)
 
     @field_validator("workspace_path")
@@ -209,15 +255,20 @@ class ServerGroupUpdate(StrictModel):
             return None
         return absolute_single_line_path(value)
 
-    @field_validator("environment_notes", "description")
+    @field_validator("description")
     @classmethod
     def plain_text_fields(cls, value: str | None) -> str | None:
-        return plain_text(value)
+        plain_text(value)
+        return reusable_text(value) if value else None
 
     @model_validator(mode="after")
     def has_update(self) -> ServerGroupUpdate:
-        if not self.model_fields_set:
+        if not self.model_fields_set - {"expected_version"}:
             raise ValueError("server group update must include at least one mutable field")
+        if "display_name" in self.model_fields_set and self.display_name is None:
+            raise ValueError("display_name cannot be cleared")
+        if "guide" in self.model_fields_set and (not self.guide or not self.expected_version):
+            raise ValueError("provide a guide patch and the observed expected_version")
         if "workspace_path" in self.model_fields_set and self.workspace_path is None:
             raise ValueError("workspace_path cannot be cleared")
         return self
@@ -226,9 +277,11 @@ class ServerGroupUpdate(StrictModel):
 class EndpointCreate(StrictModel):
     """Immutable endpoint identity plus its initial safe monitoring metadata."""
 
+    guide: GuidePatch | None = None
+    group_version: Version | None = None
     id: str = Field(pattern=r"^[a-z][a-z0-9-]{1,127}$")
     host: str = Field(min_length=1, max_length=253)
-    port: int = Field(ge=1, le=65535)
+    port: int = Field(default=22, ge=1, le=65535, strict=True)
     ssh_user: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_-]{0,31}$")
     ssh_alias: str | None = Field(default=None, min_length=1, max_length=120)
     workspace_path: str | None = Field(default=None, min_length=1, max_length=2000)
@@ -247,6 +300,23 @@ class EndpointCreate(StrictModel):
     # Kept only for one-project legacy imports.  Endpoint ownership is now one
     # project, rather than a scheduler placement allowlist.
     project_ids: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def parse_destination(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        values = dict(data)
+        if "ssh" in values:
+            if {"host", "port", "ssh_user"}.intersection(values):
+                raise ValueError("provide ssh or host/port/ssh_user, not both")
+            values["host"], values["port"], values["ssh_user"] = parse_ssh(values.pop("ssh"))
+        if "host" in values:
+            values["host"] = normalize_host(values["host"])
+            port = values.get("port", 22)
+            if "id" not in values and isinstance(port, int):
+                values["id"] = server_id(values["host"], port)
+        return values
 
     @field_validator("labels", "project_ids")
     @classmethod
@@ -295,6 +365,9 @@ class EndpointCreate(StrictModel):
 class EndpointUpdate(StrictModel):
     """Only mutable endpoint metadata; identity and lifecycle use dedicated operations."""
 
+    guide: GuidePatch | None = None
+    group_version: Version | None = None
+    expected_version: Version | None = None
     ssh_user: str | None = Field(default=None, pattern=r"^[A-Za-z_][A-Za-z0-9_-]{0,31}$")
     ssh_alias: str | None = Field(default=None, min_length=1, max_length=120)
     workspace_path: str | None = Field(default=None, min_length=1, max_length=2000)
@@ -342,17 +415,31 @@ class EndpointUpdate(StrictModel):
 
     @model_validator(mode="after")
     def has_update(self) -> EndpointUpdate:
-        if not self.model_fields_set:
+        if not self.model_fields_set - {"expected_version", "group_version"}:
             raise ValueError("endpoint update must include at least one mutable field")
+        if "guide" in self.model_fields_set and (not self.guide or not self.expected_version):
+            raise ValueError("provide a guide patch and the observed expected_version")
+        for field in ("ssh_user", "observation_profile", "labels"):
+            if field in self.model_fields_set and getattr(self, field) is None:
+                raise ValueError(f"{field} cannot be cleared")
         self.stored_workspace_override()
         return self
 
+
+class EndpointTrust(StrictModel):
+    """The exact address and fingerprint shown to the person approving trust."""
+
+    host: str = Field(min_length=1, max_length=253)
+    port: int = Field(ge=1, le=65535, strict=True)
+    fingerprint: str = Field(pattern=r"^SHA256:[A-Za-z0-9+/]{43}$")
+    confirmation: str = Field(min_length=1, max_length=100)
 
 
 class EndpointKeepaliveRequest(StrictModel):
     """The endpoint control: on or off, and what held cards are driven to; never a GPU target."""
 
     enabled: bool
+    expected_version: Version | None = None
     target_utilization_pct: int = keepalive_target_field("target_utilization_pct", required=True)
     target_gpu_memory_pct: int = keepalive_target_field("target_gpu_memory_pct", required=True)
     target_cpu_pct: int = keepalive_target_field("target_cpu_pct", required=True)
@@ -546,22 +633,24 @@ class SessionOpen(StrictModel):
     session_id: str = Field(min_length=8, max_length=64)
     client: str = Field(min_length=1, max_length=120)
     client_version: str | None = Field(default=None, max_length=64)
-    project: str = Field(min_length=1, max_length=64)
+    project: ProjectName
 
 
-class ApplyBody(StrictModel):
-    project: str = Field(min_length=1, max_length=64)
-    task: str = Field(min_length=1, max_length=255)
+class AllocationNeeds(StrictModel):
+    group_version: Version | None = None
+    server_version: Version | None = None
+    project: ProjectName
     duration_seconds: int | None = Field(default=None, ge=60, le=60 * 60 * 24 * 30)
     gpu_count: int = Field(default=1, ge=1, le=1024)
     server_group_id: str | None = None
     server_id: str | None = None
     min_available_cpu_cores: float | None = Field(default=None, ge=0, le=4096)
     min_available_memory_mib: int | None = Field(default=None, ge=0, le=16 * 1024 * 1024)
-    #: Saying the count is meant to differ, so a retry with a typo cannot grow a lease.
-    change: bool = False
-    #: Saying this session is taking the task from one that is gone.
-    take_over: bool = False
+
+
+class ApplyBody(AllocationNeeds):
+    task: str = Field(min_length=1, max_length=255)
+    authorized_once: bool = Field(default=False, strict=True)
 
 
 class JobSpec(StrictModel):
@@ -580,7 +669,9 @@ class JobSpec(StrictModel):
         default=None, ge=60, le=60 * 60 * 24 * 30,
         description="How long it runs; only estimates when the jobs behind it start",
     )
-    server_group_id: str | None = Field(default=None, description="A group from gpu_status(); required when servers are grouped")
+    group_version: Version | None = None
+    server_version: Version | None = None
+    server_group_id: str | None = Field(default=None, description="The target group from the directory")
     server_id: str | None = Field(default=None, description="One server, only when it must run there (its data or container lives there)")
     cwd: str | None = Field(
         default=None, min_length=1, max_length=4096,
@@ -591,35 +682,61 @@ class JobSpec(StrictModel):
         description="Tasks of this project that must succeed first; if one fails, this job is skipped",
     )
     retries: int = Field(default=0, ge=0, le=5, description="Queue it again this many times if it fails")
+    job_id: str | None = Field(default=None, min_length=1, max_length=64)
+    attempt: int | None = Field(default=None, ge=1)
+    version: str | None = Field(default=None, min_length=1, max_length=64)
+
+
+class JobRef(StrictModel):
+    job_id: str = Field(min_length=1, max_length=64)
+    attempt: int = Field(ge=1)
+    version: str = Field(min_length=1, max_length=64)
 
 
 class JobsBody(StrictModel):
-    project: str = Field(min_length=1, max_length=64)
+    project: ProjectName
     jobs: list[JobSpec] = Field(min_length=1, max_length=200)
     replace: bool = False
+    authorized_once: bool = False
 
 
-class JobCancelBody(StrictModel):
-    project: str = Field(min_length=1, max_length=64)
+class JobCancelBody(JobRef):
+    project: ProjectName
     task: str = Field(min_length=1, max_length=255)
-    job_id: str | None = Field(default=None, min_length=1, max_length=64)
+    action: Literal["cancel_waiting", "stop_running"]
+
+
+class JobReorderBody(StrictModel):
+    project: ProjectName
+    jobs: list[JobRef] = Field(min_length=2, max_length=200)
 
 
 class HeartbeatBody(StrictModel):
-    lease_id: str | None = None
-    task: str | None = None
-    project: str | None = None
-    keep_idle: bool = False
-    include_entry: bool = False
+    project: ProjectName
 
 
-class ResizeBody(StrictModel):
-    add_count: int = Field(default=0, ge=0, le=1024)
+class LeaseChange(HeartbeatBody):
+    expected_epoch: int = Field(ge=0, strict=True)
+
+
+class StopBody(LeaseChange):
+    expected_process_keys: list[str]
+
+
+class OperatorReturnBody(StrictModel):
+    reason: str
+    expected_epoch: int = Field(ge=0, strict=True)
+    expected_process_keys: list[str] | None = None
+
+
+class ResizeBody(LeaseChange):
+    group_version: Version | None = None
+    server_version: Version | None = None
+    gpu_count: int = Field(ge=1, le=1024)
     server_id: str | None = None
     server_group_id: str | None = None
-    remove_gpu_ids: list[str] = Field(default_factory=list)
-    expected_epoch: int | None = None
 
 
-class ReleaseBody(StrictModel):
-    outcome: Literal["completed", "failed", "abandoned"] = "completed"
+class ReleaseBody(LeaseChange):
+    outcome: Literal["completed", "failed", "abandoned", "cancelled"] = "completed"
+    gpu_ids: list[str] | None = Field(default=None, min_length=1, max_length=1024)

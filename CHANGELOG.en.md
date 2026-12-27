@@ -4,6 +4,19 @@
 
 This changelog records user-visible changes; implementation details belong in Git history.
 
+## 6.2.3 - 2026-12-27
+
+**Upgrade**  This release removes the old MCP tool names. Update the backend and MCP together, run `serverpilot mcp policy --install` and reconnect clients. Use `status` to check existing runs before taking action. Do not resubmit running jobs.
+
+- Agents now handle server and group setup, including descriptions. The app lets you review groups, move servers, manage keepalive and confirm removal without filling out forms.
+- Settings shows usage and grants inline. Cluster details focus on tasks and resources. CPU-only hosts omit empty GPU charts.
+- Review pending SSH fingerprints directly in server details. Failed rechecks and key changes invalidate the old decision. Switching address formats cannot bypass a stale server or group check.
+- Opening job history, changing pages and retrying now load results even if the window's visibility hasn't updated yet.
+- Agents can register and verify servers by group name. The App and agents share one host key decision. Renaming a group preserves the target of existing tasks.
+- Set allowed groups, concurrent GPUs, queue permission and expiry per project. Sessions share a budget and can resume the same run.
+- Reading status no longer renews a lease. Returning idle cards, cancelling a wait and stopping a run are distinct actions. The new eight-tool MCP interface requires refreshing client tools and rules.
+- The App keeps its server table and task timeline. Review and revoke grants in Settings. Agents handle queue order and logs. Human notes and agent guides are stored separately.
+
 ## 6.2.2 - 2026-12-21
 
 - Tasks loads one page of results at a time. Opening the page, searching and refreshing no longer download a full day of job details. Failed requests can be retried in place.

@@ -21,30 +21,15 @@ struct SheetTitle: View {
                 Text(title)
                     .font(Typography.screenTitle)
                     .foregroundStyle(DesignTokens.ink)
-                Text(subtitle)
-                    .font(Typography.identity)
-                    .foregroundStyle(DesignTokens.mutedInk)
+                if !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(Typography.identity)
+                        .foregroundStyle(DesignTokens.mutedInk)
+                }
             }
         }
     }
 }
-
-
-struct LabeledField: View {
-    let label: String
-    let placeholder: String
-    @Binding var text: String
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(label)
-                .fieldLabel()
-            TextField(placeholder, text: $text)
-                .textFieldStyle(.roundedBorder)
-        }
-    }
-}
-
 
 struct InlineValidation: View {
     let message: String

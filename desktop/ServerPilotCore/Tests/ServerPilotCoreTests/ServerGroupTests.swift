@@ -4,17 +4,33 @@ import Testing
 
 @MainActor
 @Suite(.serialized) struct ServerGroupTests {
-    @Test func aGroupIDComesFromItsNameWhateverTheScript() {
-        #expect(ServerGroupIdentifier.make(from: "训练组", taken: []) == "xun-lian-zu")
-        #expect(ServerGroupIdentifier.make(from: "Training Lab", taken: []) == "training-lab")
-        #expect(ServerGroupIdentifier.make(from: "Training Lab", taken: ["training-lab"]) == "training-lab-2")
-        #expect(ServerGroupIdentifier.make(from: "Training Lab", taken: ["training-lab", "training-lab-2"]) == "training-lab-3")
-        #expect(ServerGroupIdentifier.make(from: "3090 机器", taken: []) == "group-3090-ji-qi")
-        #expect(ServerGroupIdentifier.make(from: "A", taken: []) == "group-a")
-        #expect(ServerGroupIdentifier.make(from: "  ", taken: []) == "group")
-        for name in ["训练组", "Training Lab", "3090 机器", "A", "", "!!", "Ünïcödé — 组 2", String(repeating: "长", count: 200)] {
-            #expect(CoreFieldValidation.isSlugID(ServerGroupIdentifier.make(from: name, taken: [])), "\(name)")
+    @Test func movingNeedsOnlyADestinationAndKeepsConnectionDetails() throws {
+        let endpoint = try #require(EndpointRecord(raw: [
+            "id": "node-a2", "host": "gpu.test", "ssh_user": "collector",
+            "version": "endpoint-1", "server_group_id": "lab-b",
+            "workspace_path": "/work/override", "workspace_path_override": "/work/override",
+        ]))
+        let snapshot = BrokerSnapshot(envelope: Self.groupedEnvelope())
+        let target = try #require(snapshot.serverGroup(id: "lab-a"))
+        let join = try ServerMove(endpoint, to: target)
+        #expect(join.endpoint.version == "endpoint-1" && join.groupVersion == "version-1")
+        #expect(join.draft.serverGroupID == target.id && join.draft.workspacePath.isEmpty)
+        #expect(join.draft.sshUser == "collector" && join.draft.observationProfile == endpoint.observationProfile)
+        #expect(join.draft.workspacePathOverride == nil)
+        let leave = try ServerMove(endpoint, to: nil)
+        #expect(leave.draft.includesGroupAssignment && leave.draft.serverGroupID == nil)
+        #expect(leave.draft.workspacePath == "/work/override" && leave.draft.workspacePathOverride == nil)
+        let unversioned = try #require(snapshot.serverGroup(id: "lab-b"))
+        #expect(throws: EndpointDraftError.self) { try ServerMove(endpoint, to: unversioned) }
+    }
+
+    @Test func aGroupNameIsTheOnlyUserFacingIdentity() throws {
+        for name in ["训练组", "Training Lab", "3090 机器", "A", "Ünïcödé — 组 2"] {
+            let draft = try ServerGroupDraft(displayName: name, workspacePath: "/data")
+            #expect(draft.displayName == name)
         }
+        let snapshot = BrokerSnapshot(envelope: Self.groupedEnvelope())
+        #expect(snapshot.serverGroup(id: "lab-a")?.version == "version-1")
     }
 
     @Test func schedulerNodesPreserveDrainedNodesAndSortNaturally() throws {
@@ -65,7 +81,6 @@ import Testing
         #expect(snapshot.serverGroups.map(\.id) == ["lab-a", "lab-b"])
         #expect(snapshot.serverGroup(id: "lab-a")?.displayName == "Lab A")
         #expect(snapshot.serverGroup(id: "lab-a")?.workspacePath == "/srv/lab-a")
-        #expect(snapshot.serverGroup(id: "lab-a")?.environmentNotes == "weights under /data/lab-a")
         #expect(snapshot.serverGroup(id: "lab-a")?.description == "shared A100 pool")
 
         let inherited = try #require(snapshot.endpoint(id: "node-a1"))
@@ -155,107 +170,32 @@ import Testing
         ]) != nil)
     }
 
-    @Test func testServerGroupDraftRequiresSlugNameAbsolutePathAndPlainNotes() throws {
+    @Test func testServerGroupDraftRequiresNameAbsolutePathAndPlainDescription() throws {
         let draft = try ServerGroupDraft(
-            id: "lab-a",
-            displayName: " Lab A ",
-            workspacePath: "/srv/lab-a",
-            environmentNotes: " weights under /data ",
-            description: " shared pool "
+            displayName: " Lab A ", workspacePath: "/srv/lab-a", description: " shared pool "
         )
-        #expect(draft.id == "lab-a")
         #expect(draft.displayName == "Lab A")
         #expect(draft.workspacePath == "/srv/lab-a")
-        #expect(draft.environmentNotes == "weights under /data")
         #expect(draft.description == "shared pool")
-
         #expect(throws: Never.self) { try ServerGroupDraft(
-            id: "ab",
-            displayName: "AB",
-            workspacePath: "/srv/ab"
-        ) }
-        #expect(throws: Never.self) { try ServerGroupDraft(
-            id: "a" + String(repeating: "x", count: 127),
             displayName: String(repeating: "n", count: 120),
-            workspacePath: "/srv/lab-a",
-            environmentNotes: String(repeating: "e", count: 8_000),
-            description: String(repeating: "d", count: 1_000)
+            workspacePath: "/srv/lab-a", description: String(repeating: "d", count: 1_000)
         ) }
-
-        #expect(throws: (any Error).self) { try ServerGroupDraft(
-            id: "a",
-            displayName: "Lab A",
-            workspacePath: "/srv/lab-a"
-        ) }
-        #expect(throws: (any Error).self) { try ServerGroupDraft(
-            id: "a" + String(repeating: "x", count: 128),
-            displayName: "Lab A",
-            workspacePath: "/srv/lab-a"
-        ) }
-        #expect(throws: (any Error).self) { try ServerGroupDraft(
-            id: "Lab A",
-            displayName: "Lab A",
-            workspacePath: "/srv/lab-a"
-        ) }
-        #expect(throws: (any Error).self) { try ServerGroupDraft(
-            id: "lab_a",
-            displayName: "Lab A",
-            workspacePath: "/srv/lab-a"
-        ) }
-        #expect(throws: (any Error).self) { try ServerGroupDraft(
-            id: "lab-a",
-            displayName: "",
-            workspacePath: "/srv/lab-a"
-        ) }
-        #expect(throws: (any Error).self) { try ServerGroupDraft(
-            id: "lab-a",
-            displayName: String(repeating: "n", count: 121),
-            workspacePath: "/srv/lab-a"
-        ) }
-        #expect(throws: (any Error).self) { try ServerGroupDraft(
-            id: "lab-a",
-            displayName: "Lab\nA",
-            workspacePath: "/srv/lab-a"
-        ) }
-        #expect(throws: (any Error).self) { try ServerGroupDraft(
-            id: "lab-a",
-            displayName: "Lab A",
-            workspacePath: "relative/path"
-        ) }
-        #expect(throws: (any Error).self) { try ServerGroupDraft(
-            id: "lab-a",
-            displayName: "Lab A",
-            workspacePath: "/srv/lab-a",
-            environmentNotes: "bad\0notes"
-        ) }
-        #expect(throws: (any Error).self) { try ServerGroupDraft(
-            id: "lab-a",
-            displayName: "Lab A",
-            workspacePath: "/srv/lab-a",
-            environmentNotes: String(repeating: "e", count: 8_001)
-        ) }
-        #expect(throws: (any Error).self) { try ServerGroupDraft(
-            id: "lab-a",
-            displayName: "Lab A",
-            workspacePath: "/srv/lab-a",
-            description: String(repeating: "d", count: 1_001)
-        ) }
-
-        let update = try ServerGroupUpdateDraft(
-            displayName: "Lab A",
-            workspacePath: "/srv/lab-a",
-            environmentNotes: "notes",
-            description: "desc"
-        )
-        #expect(update.displayName == "Lab A")
-        #expect(throws: (any Error).self) { try ServerGroupUpdateDraft(
-            displayName: "Lab A",
-            workspacePath: ""
-        ) }
-        #expect(throws: (any Error).self) { try ServerGroupUpdateDraft(
-            displayName: String(repeating: "n", count: 121),
-            workspacePath: "/srv/lab-a"
-        ) }
+        for name in ["", " ", "Lab\nA", String(repeating: "n", count: 121)] {
+            #expect(throws: (any Error).self) { try ServerGroupDraft(
+                displayName: name, workspacePath: "/srv/lab-a"
+            ) }
+        }
+        for invalid in ["bad\0notes", String(repeating: "d", count: 1_001)] {
+            #expect(throws: (any Error).self) { try ServerGroupDraft(
+                displayName: "Lab A", workspacePath: "/srv/lab-a", description: invalid
+            ) }
+        }
+        for invalid in ["", "relative/path"] {
+            #expect(throws: (any Error).self) { try ServerGroupDraft(
+                displayName: "Lab A", workspacePath: invalid
+            ) }
+        }
     }
 
     @Test func testEndpointDraftAllowsInheritedPathWhenGroupedAndRejectsOverrideWithoutGroup() throws {
@@ -309,8 +249,8 @@ import Testing
             workspacePath: "/srv/storyboard",
             observationProfile: "server-script-v1"
         )
-        let payload = BrokerStore.endpointUpdatePayload(draft)
-        #expect(Set(payload.keys) == ["ssh_user", "workspace_path", "observation_profile"])
+        let payload = BrokerStore.endpointUpdatePayload(draft, version: "host-v1", groupVersion: nil)
+        #expect(Set(payload.keys) == ["expected_version", "ssh_user", "workspace_path", "observation_profile"])
         #expect(payload["ssh_user"] as? String == "collector")
         #expect(payload["workspace_path"] as? String == "/srv/storyboard")
         #expect(payload["observation_profile"] as? String == "server-script-v1")
@@ -354,8 +294,8 @@ import Testing
             serverGroupID: "lab-a",
             workspacePathOverride: nil
         )
-        let assignedPayload = BrokerStore.endpointUpdatePayload(assigned)
-        #expect(Set(assignedPayload.keys) == ["ssh_user", "observation_profile", "server_group_id", "workspace_path_override"])
+        let assignedPayload = BrokerStore.endpointUpdatePayload(assigned, version: "host-v1", groupVersion: nil)
+        #expect(Set(assignedPayload.keys) == ["expected_version", "ssh_user", "observation_profile", "server_group_id", "workspace_path_override"])
         #expect(assignedPayload["server_group_id"] as? String == "lab-a")
         #expect(assignedPayload["workspace_path_override"] is NSNull)
         #expect(assignedPayload["workspace_path"] == nil)
@@ -367,8 +307,8 @@ import Testing
             serverGroupID: nil,
             workspacePathOverride: nil
         )
-        let unassignedPayload = BrokerStore.endpointUpdatePayload(unassigned)
-        #expect(Set(unassignedPayload.keys) == ["ssh_user", "observation_profile", "workspace_path", "server_group_id"])
+        let unassignedPayload = BrokerStore.endpointUpdatePayload(unassigned, version: "host-v1", groupVersion: nil)
+        #expect(Set(unassignedPayload.keys) == ["expected_version", "ssh_user", "observation_profile", "workspace_path", "server_group_id"])
         #expect(unassignedPayload["server_group_id"] is NSNull)
         #expect(unassignedPayload["workspace_path_override"] == nil)
         #expect(unassignedPayload["workspace_path"] as? String == "/srv/solo")
@@ -386,7 +326,7 @@ import Testing
         let draft = EndpointUpdateDraft(endpoint: inherited)
         #expect(draft.workspacePath == "/srv/lab-a")
         #expect(draft.includesGroupAssignment)
-        let payload = BrokerStore.endpointUpdatePayload(draft)
+        let payload = BrokerStore.endpointUpdatePayload(draft, version: "host-v1", groupVersion: nil)
         #expect(payload["server_group_id"] as? String == "lab-a")
         #expect(payload["workspace_path_override"] is NSNull)
         #expect(payload["workspace_path"] == nil)
@@ -446,14 +386,15 @@ import Testing
         try await waitUntil { store.freshness == .fresh && !store.isRefreshing }
 
         let createRecorder = CompletionRecorder()
-        store.createServerGroup(try ServerGroupDraft(
-            id: "lab-c",
+        GroupRouteURLProtocol.responseData = try JSONSerialization.data(withJSONObject: [
+            "snapshot_revision": 102, "server_group": ["id": "random-id", "version": "v1", "display_name": "Lab C", "workspace_path": "/srv/lab-c"],
+        ])
+        store.saveServerGroup(try ServerGroupDraft(
             displayName: "Lab C",
             workspacePath: "/srv/lab-c",
-            environmentNotes: "sync nightly",
             description: "new pool"
-        )) { success, message in
-            createRecorder.success = success
+        ), editing: nil) { saved, message in
+            createRecorder.success = saved?.id == "random-id"
             createRecorder.message = message
         }
         try await waitUntil { createRecorder.success != nil }
@@ -464,25 +405,26 @@ import Testing
         let createPayload = try #require(
             try JSONSerialization.jsonObject(with: createPayloadBody) as? [String: Any]
         )
-        #expect(createPayload["id"] as? String == "lab-c")
+        #expect(createPayload["id"] == nil)
         #expect(createPayload["display_name"] as? String == "Lab C")
         #expect(createPayload["workspace_path"] as? String == "/srv/lab-c")
-        #expect(createPayload["environment_notes"] as? String == "sync nightly")
+        #expect(createPayload["environment_notes"] == nil)
         #expect(createPayload["description"] as? String == "new pool")
         #expect(createPayload["environment"] == nil)
         #expect(createPayload["command"] == nil)
 
         let updateRecorder = CompletionRecorder()
-        store.updateServerGroup(
-            group,
-            draft: try ServerGroupUpdateDraft(
+        GroupRouteURLProtocol.responseData = try JSONSerialization.data(withJSONObject: [
+            "snapshot_revision": 102, "server_group": ["id": "lab-a", "version": "v2", "display_name": "Lab A2", "workspace_path": "/srv/lab-a2"],
+        ])
+        store.saveServerGroup(
+            try ServerGroupDraft(
                 displayName: "Lab A2",
                 workspacePath: "/srv/lab-a2",
-                environmentNotes: "moved",
                 description: "updated"
-            )
-        ) { success, message in
-            updateRecorder.success = success
+            ), editing: group
+        ) { saved, message in
+            updateRecorder.success = saved?.version == "v2"
             updateRecorder.message = message
         }
         try await waitUntil { updateRecorder.success != nil }
@@ -496,6 +438,8 @@ import Testing
         #expect(updatePayload["display_name"] as? String == "Lab A2")
         #expect(updatePayload["workspace_path"] as? String == "/srv/lab-a2")
         #expect(updatePayload["id"] == nil)
+        #expect(updatePayload["expected_version"] as? String == "version-1")
+        #expect(updatePayload["environment_notes"] == nil)
 
         let deleteRecorder = CompletionRecorder()
         store.deleteServerGroup(group) { success, message in
@@ -505,6 +449,7 @@ import Testing
         try await waitUntil { deleteRecorder.success != nil }
         #expect(deleteRecorder.success == true)
         #expect(GroupRouteURLProtocol.lastRequest?.httpMethod == "DELETE")
+        #expect(GroupRouteURLProtocol.lastRequest?.url?.query() == "expected_version=version-1")
         #expect(GroupRouteURLProtocol.lastRequest?.url?.path == "/api/v2/server-groups/lab-a")
     }
 
@@ -520,7 +465,7 @@ import Testing
             refreshIntervalSeconds: 0,
             mutationSession: mutationSession
         )
-        GroupRouteURLProtocol.responseData = try JSONSerialization.data(withJSONObject: ["snapshot_revision": 102])
+        GroupRouteURLProtocol.responseData = try JSONSerialization.data(withJSONObject: ["snapshot_revision": 102, "endpoint": ["id": "registered-id"], "observation": ["verified": true]])
         defer { GroupRouteURLProtocol.reset() }
         store.connectForTesting(
             snapshotClient: GroupRepeatingClient(snapshot),
@@ -540,7 +485,7 @@ import Testing
             serverGroupID: "lab-a",
             workspacePathOverride: "/mnt/override"
         )) { success, message in
-            groupedRecorder.success = success
+            groupedRecorder.success = success?.id == "registered-id"
             groupedRecorder.message = message
         }
         try await waitUntil { groupedRecorder.success != nil }
@@ -552,6 +497,8 @@ import Testing
             try JSONSerialization.jsonObject(with: groupedPayloadBody) as? [String: Any]
         )
         #expect(groupedPayload["server_group_id"] as? String == "lab-a")
+        #expect(groupedPayload["id"] == nil)
+        #expect(groupedPayload["group_version"] as? String == "version-1")
         #expect(groupedPayload["workspace_path_override"] as? String == "/mnt/override")
         #expect(groupedPayload["workspace_path"] == nil)
 
@@ -565,7 +512,7 @@ import Testing
             suppliedID: "node-inherit",
             serverGroupID: "lab-a"
         )) { success, message in
-            inheritRecorder.success = success
+            inheritRecorder.success = success?.id == "registered-id"
             inheritRecorder.message = message
         }
         try await waitUntil { inheritRecorder.success != nil }
@@ -587,7 +534,7 @@ import Testing
             observationProfile: "linux-nvidia",
             suppliedID: "legacy-node"
         )) { success, message in
-            legacyRecorder.success = success
+            legacyRecorder.success = success?.id == "registered-id"
             legacyRecorder.message = message
         }
         try await waitUntil { legacyRecorder.success != nil }
@@ -621,12 +568,11 @@ import Testing
         #expect(!(liveStore.supportsServerGroupCRUD))
 
         let createRecorder = CompletionRecorder()
-        liveStore.createServerGroup(try ServerGroupDraft(
-            id: "lab-c",
+        liveStore.saveServerGroup(try ServerGroupDraft(
             displayName: "Lab C",
             workspacePath: "/srv/lab-c"
-        )) { success, message in
-            createRecorder.success = success
+        ), editing: nil) { saved, message in
+            createRecorder.success = saved?.id == "random-id"
             createRecorder.message = message
         }
         try await waitUntil { createRecorder.success != nil }
@@ -668,7 +614,7 @@ import Testing
                             "id": "lab-a",
                             "display_name": "Lab A",
                             "workspace_path": "/srv/lab-a",
-                            "environment_notes": "weights under /data/lab-a",
+                            "version": "version-1",
                             "description": "shared A100 pool",
                         ],
                         [

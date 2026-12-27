@@ -21,7 +21,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Python-3.12%2B-2563EB?logo=python&logoColor=white" alt="Python 3.12+">
   <img src="https://img.shields.io/badge/macOS-native%20App-111827?logo=apple&logoColor=white" alt="Native macOS App">
-  <img src="https://img.shields.io/badge/MCP-4%20tools-7C3AED" alt="Four MCP tools">
+  <img src="https://img.shields.io/badge/MCP-8%20tools-7C3AED" alt="Eight MCP tools">
   <a href="https://github.com/JinPLu/ServerPilot/blob/master/LICENSE"><img src="https://img.shields.io/badge/license-MIT-334155" alt="MIT License"></a>
 </p>
 
@@ -46,7 +46,7 @@ plane.
 | What it gives you | How |
 | --- | --- |
 | One source of truth | The GUI, the CLI, and MCP all read the daemon's committed snapshot instead of each deriving state. |
-| A three-step loop for agents | `gpu_status → gpu_apply` (or `gpu_queue`) `→ gpu_release` covers routine and unattended coordination. |
+| Agent workflows | Agents can register hosts with permission, start interactive work or submit unattended jobs within a shared project budget. |
 | A view for humans | Servers, tasks, ownership, and failures, with bounded manual correction when something is wrong. |
 | Per-card idle holding | Optional keepalive yields only the card being requested and restores the rest. |
 
@@ -61,7 +61,7 @@ plane.
 
 ### Tasks — per-server Gantt timeline, live job progress, and unattended queue
 <p align="center">
-  <img src="docs/assets/screenshot-tasks.png" width="960" alt="ServerPilot Tasks page showing server Gantt timeline, running job progress, queued jobs, and completed history">
+  <img src="docs/assets/screenshot-tasks.png" width="960" alt="ServerPilot Tasks page showing server Gantt timeline, running job progress and queued jobs">
 </p>
 
 ## ✨ What it does
@@ -70,19 +70,22 @@ plane.
 
 The app opens on the Servers table. Server state refreshes on the collection interval you set. Free cards, busy
 cards, which task owns what, and collector failures are all visible in the app.
-Servers can sit in a first-class group that carries a shared workspace plus
-environment and data/weight notes; a member inherits that workspace or
-overrides it. Environment notes are descriptive only. Allocatable capacity is
-shown group → server → SKU, not as a menu of individual free cards.
+A group has one editable name and a shared working directory. Individual
+servers can override that directory. The optional description is for people.
+Agents read verified environment and storage details through MCP.
 
-### 🧩 Agents allocate for themselves
+### 🧩 Work across sessions
 
-The MCP surface is exactly four tools:
+An agent can take an SSH destination and a group name, check for an existing
+entry and register the host. If the server presents an unfamiliar key, verify
+the host, port and fingerprint before approving it. A saved host can be
+checked again without re-entering it. Removing it leaves remote files intact.
 
-- 🔎 `gpu_status` — free cards, your tasks and your queue, or one task, or one server
-- 🎯 `gpu_apply` — declare what a task needs and get how to enter its cards
-- 📋 `gpu_queue` — hand over a batch of commands to run unattended, each when its cards are free
-- 🧹 `gpu_release` — return a task's cards, all of them or some, or cancel or stop a queued job
+Tell your agent which groups a project may use, its GPU limit, whether it
+may queue work and when the grant should expire. The agent sets that scope
+for all sessions. In Settings you can review usage and revoke a grant.
+Revocation leaves running jobs alone. A server that is offline may still run work it already received.
+The App shows pending changes until that server acknowledges them.
 
 Each server with queued work runs a small queue of its own, which ServerPilot
 installs under `~/.serverpilot/queue/` and which runs only while there is work
@@ -98,12 +101,12 @@ out of work takes a job still waiting on another server it may run.
 The app's Tasks page draws each server as a Gantt chart, with progress on
 running jobs and waiting jobs where the plan puts them. Search jobs that ended
 in the last 24 hours by name or project and filter by outcome. Tasks fetches
-15 results at a time. Expand a row to see the command, exit code and log path.
+15 results at a time. Expand an active job to check whether it can continue
+offline. The agent manages queue order, commands and logs.
 
-A successful request returns the SSH connection, the remote working directory,
-a CUDA selector, and a `lease_id`, so an agent never has to guess a server, a
-directory, or a GPU index. Deleting a server stays in the app and REST; it is
-not an MCP tool, and it refuses while that server holds active leases.
+For interactive work the agent gets an SSH destination, working directory,
+CUDA selectors and a run reference. Returning idle cards never stops a job.
+A request to cancel a wait expires if the command has already started.
 
 ### 🛠️ You step in only when something is wrong
 
@@ -203,7 +206,12 @@ machine rather than rejected.
 ssh user@host nvidia-smi -L  # on a GPU host, must list the cards
 ```
 
-Then add the SSH connection and an absolute remote working directory in the app.
+Give your agent the SSH command and group name to register the server.
+Your agent handles group creation, names, descriptions, login details and
+working directories. Review group membership in the app and delete empty
+groups there. Open a server to move it, manage keepalive or remove it. The
+confirmation shows which directory the server will use after a move.
+
 A GPU becomes allocatable only after a fresh collection succeeds. Bare metal
 uses the built-in `linux` observation profile, a fixed read-only SSH probe;
 nothing needs to be installed on the remote host. The full contract is in
@@ -244,11 +252,9 @@ Antigravity: refresh/reconnect in **MCP Servers** or reload; Gemini CLI: restart
 and check `/mcp`) so it runs `tools/list` again.
 
 Clients without MCP `roots` or a workspace `cwd` (such as Antigravity's single
-global `serverpilot-mcp` running with `cwd=/`) resolve `project` on every call
-rather than caching it: pass `project` on `gpu_status`, `gpu_apply`,
-`gpu_queue`, and `gpu_release` (each `(MCP process, project)` is isolated in its
-own session). Avoid setting a global `SERVERPILOT_PROJECT` when one config
-serves multiple projects; only set it for a single-project config.
+global `serverpilot-mcp` running with `cwd=/`) resolve `project` on every call. Pass `project` explicitly in shared clients (each MCP
+process gives each project its own session). Set `SERVERPILOT_PROJECT` only for
+a single-project configuration.
 
 To paste it yourself, `serverpilot mcp config --client all` prints the
 registration without writing anything. The standard block is:
@@ -269,52 +275,24 @@ Full per-client notes are in the
 
 ## 🤖 How an agent uses it
 
-```text
-prepare code and data (no cards) → gpu_status → gpu_apply(duration_seconds=<expected seconds>, server_group_id=<group>, gpu_count=<launch config>, task="my task") → start the job at once → gpu_release(lease_id)
-```
+Ask your agent to check whether a particular group can fit a job on one host.
+It can check availability without holding any cards. For interactive work it
+should finish preparing the environment before asking for GPUs. For unattended
+work it can submit a batch, track delivery and review the server's exit code
+and logs after reconnecting.
 
-- Apply only when the GPU job is ready to launch, never to reserve cards while
-  coding or debugging; release between runs that will not start soon.
-
-- Routine apply is `gpu_apply(task, gpu_count=1, server_group_id?, server_id?, duration_seconds?, change?, take_over?, project?)`.
-  Repeating it is safe: it returns the same task's entry. `change=true` grows or
-  shrinks a task, and `take_over=true` takes it from a session that is gone.
-  `gpu_count` is exact job parallelism from the launch script or config. The
-  safe default is 1. Never infer it from free capacity.
-- On a grouped host — bare-metal `direct` or plugin `delegated` — pass
-  `server_group_id`; the broker then best-fits one host inside that group.
-  Add `server_id` only when the work must run on that specific host (its data or
-  container lives there), or for ungrouped hosts. A plugin-adapted cluster appears as
-  an ordinary group, with `allocation`, `limits`, and
-  `largest_allocatable_block` (one apply's max cards, not remaining pool size;
-  `null` means unknown — do not invent a number).
-- Register hosts with `serverpilot endpoint add` or in the app. Remove a server
-  in the app or REST, which refuses while it holds
-  active leases.
-- Assess a group's workspace, environment notes, and data/weight notes before
-  claiming. Endpoints inherit the group workspace or override it. Environment
-  notes are descriptive only — they are not executed or injected.
-- Allocatable capacity is grouped group → server → SKU (`name`, `vram_mib`,
-  `total_count`, `available_count`), not a per-free-card menu, and carries no
-  telemetry. Load observable on a free card comes from ServerPilot's own
-  keepalive hold, which is stopped before the card is handed over, so it is not
-  evidence that the card is busy. Telemetry follows the lease:
-  `gpu_status(task=…, telemetry=true)` returns rolling ten-minute averages for
-  `leased_gpus` plus a `lease` summary (`min_memory_free_mib`, `slowest_gpu`)
-  for judging whether your own job is using the cards well.
-- SSH in, `cd` to the returned `cwd`, then set the returned `env`.
-  That path is a working directory, not a code repository.
-- Release immediately if CUDA fails to initialise or the workload does not
-  start.
-- `no_capacity` means nothing was allocated and nothing was queued. It comes
-  back as data, not as an error, and it is not worth retrying in the same turn.
+The [generated MCP contract](docs/AGENT_MCP_policy.en.md) lists the eight tools.
+This is a breaking change. Upgrade the local service and MCP together, refresh
+the installed rules and reconnect clients. Old tool names are unavailable.
 
 ## 🖥️ The desktop app
 
-The Settings page shows this installation's MCP entry as an absolute path
-and the pasteable `mcpServers` JSON. Copy either into Codex, Claude Code,
-Cursor, Antigravity, or Gemini CLI. If the executable is missing, the same panel
-says so and repeats the install hint instead of inventing a path.
+Review servers, move them between groups and manage keepalive in Servers.
+Open a server to review a pending SSH fingerprint from an agent. Confirming it
+triggers a fresh check. Use Tasks to follow progress, cancel a wait or stop a
+run. Settings shows project usage and grants with a direct revoke action.
+The only text inputs are optional searches. For MCP setup, use
+`serverpilot mcp config --client all` to inspect client configuration.
 
 ### macOS
 
@@ -330,22 +308,19 @@ There is no browser UI.
 
 ## 🛡️ Boundaries and security
 
-- ServerPilot manages the lifecycle of its own occupancy processes and of
-  plugin-side allocations. It does not start, migrate, or preempt your
-  workloads. The one time it ends a process of yours is when you return a task
-  in the App and confirm: after checking each one, it stops the processes on
-  that task's cards that belong to the SSH login account (SIGTERM, then
-  SIGKILL ten seconds later). Keepalive starts and stops a per-GPU CUDA process on the remote
+- The queue starts submitted commands under the SSH account. An explicitly
+  authorized stop targets the selected attempt or the verified interactive
+  processes on that run's cards. The App asks for confirmation. Keepalive starts and stops a per-GPU CUDA process on the remote
   host that keeps that card's GPU utilization and VRAM use, and its share of the
   server's CPU and host memory, at the targets set per server in the App (CPU 0%
   and the rest 85% by default; CPU and host memory are shared out per card and
-  given back when other programs need them), and `gpu_apply` stops it before handing the card over. A plugin that declares `apply` / `release` performs the
+  given back when other programs need them), and `allocate` stops it before handing the card over. A plugin that declares `apply` / `release` performs the
   matching cluster allocation on request and release.
 - Server state comes from fixed collection: the built-in `linux` SSH probe (a
   fixed read-only query, nothing installed on the remote), or a local plugin's
   `observe`. The plugin calling contract is fixed v5 verbs — `info`,
-  `observe`, `apply`, `release`, and optional `connect` / `disconnect`. No arbitrary remote command is accepted, and no
-  password or private key is provided. See [OBSERVATION_zh.md](https://github.com/JinPLu/ServerPilot/blob/master/docs/OBSERVATION_zh.md).
+  `observe`, `apply`, `release`, and optional `connect` / `disconnect`. Plugins receive no shell,
+  password or private key. See [OBSERVATION_zh.md](https://github.com/JinPLu/ServerPilot/blob/master/docs/OBSERVATION_zh.md).
 - Stale collection, connection errors, unknown processes, and resource conflicts
   all refuse allocation locally. That holds for what collection **reports**:
   the SSH user is trusted, and for a delegated cluster the plugin executable is

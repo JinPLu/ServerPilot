@@ -5,6 +5,26 @@ import Testing
 
 @MainActor
 @Suite(.serialized) struct BrokerStoreTests {
+    @Test func snapshotDistinguishesACPUOnlyReportFromAnEmptyInventory() throws {
+        func snapshot(_ kind: String?) -> BrokerSnapshot {
+            var endpoint: [String: Any] = [
+                "id": "node", "host": "cpu.test", "ssh_user": "collector",
+                "monitor": ["status": "ONLINE", "gpu_count": 0] as [String: Any],
+            ]
+            endpoint["resource_kind"] = kind
+            return BrokerSnapshot(envelope: ["data": ["current": ["endpoints": [endpoint]]]])
+        }
+        let cpu = snapshot("cpu_only")
+        let endpoint = try #require(cpu.endpoint(id: "node"))
+        #expect(endpoint.resourceKind == "cpu_only")
+        #expect(cpu.gpus(for: endpoint).isEmpty)
+        for kind in ["gpu", "unknown", nil] {
+            let other = snapshot(kind)
+            #expect(other.endpoint(id: "node")?.resourceKind == kind)
+            #expect(!cpu.isSemanticallyEquivalentForRefresh(to: other))
+        }
+    }
+
     @Test func testManualTriggersCoalesceBehindSingleActiveRefresh() async throws {
         let client = DelayedSequenceClient(
             snapshots: [try Self.snapshot(named: "1"), try Self.snapshot(named: "8")],
@@ -840,6 +860,7 @@ import Testing
         let snapshot = try Self.snapshot(named: "1")
         let lease = try #require(LeaseRecord(raw: [
             "id": "lease-owned-by-agent",
+            "resource_epoch": 7,
             "actor_id": "agent-a",
             "project_id": "project-a",
             "kind": "workload",
@@ -864,7 +885,7 @@ import Testing
         try await waitUntil { store.freshness == .fresh && !store.isRefreshing }
 
         let recorder = CompletionRecorder()
-        store.releaseLease(lease) { success, message in
+        store.releaseLease(lease, confirmedProcesses: []) { success, message in
             recorder.success = success
             recorder.message = message
         }
@@ -873,7 +894,11 @@ import Testing
         #expect(recorder.success == true)
         #expect(StateRouteURLProtocol.lastRequest?.httpMethod == "POST")
         #expect(StateRouteURLProtocol.lastRequest?.url?.path == "/api/v2/operator/leases/lease-owned-by-agent/release")
-        #expect(StateRouteURLProtocol.lastRequest?.value(forHTTPHeaderField: "Idempotency-Key") == "return-lease-owned-by-agent")
+        #expect(StateRouteURLProtocol.lastRequest?.value(forHTTPHeaderField: "Idempotency-Key") == "return-lease-owned-by-agent-7")
+        let body = try #require(StateRouteURLProtocol.lastBody)
+        let payload = try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(payload["expected_epoch"] as? Int == 7)
+        #expect(payload["expected_process_keys"] as? [String] == [])
         #expect(StateRouteURLProtocol.lastRequest?.value(forHTTPHeaderField: "X-ServerPilot-Actor") == "human")
         #expect(StateRouteURLProtocol.lastRequest?.value(forHTTPHeaderField: "X-ServerPilot-Client") == "desktop-app")
     }
@@ -1536,12 +1561,19 @@ import Testing
     @Test func cancellationTargetsTheDisplayedJobAndWaitsForServerConfirmation() async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [StateRouteURLProtocol.self]
-        let snapshot = try Self.snapshot(named: "queue")
-        let job = try #require(snapshot.jobsByState.queued.first)
+        var snapshot = try Self.snapshot(named: "queue")
+        let job = try #require(JobRecord(raw: [
+            "job_id": "job-queue", "task": "demo", "project_id": "demo-project",
+            "state": "queued", "version": "3", "attempt": 2,
+        ]))
+        snapshot.jobs = [try #require(JobRecord(raw: [
+            "job_id": job.id, "task": job.task, "project_id": job.projectID, "state": "stopping",
+            "pending_action": "cancel_waiting", "version": "3", "attempt": 2,
+        ]))]
         let store = BrokerStore(actorID: "tester", refreshIntervalSeconds: 0,
                                 mutationSession: URLSession(configuration: configuration))
         let pending = try JSONSerialization.data(withJSONObject: [
-            "data": ["job": ["job_id": job.id, "state": "stopping"]],
+            "data": ["job": ["job_id": job.id, "state": "stopping", "pending_action": "cancel_waiting", "attempt": 2]],
         ])
         let changed = try JSONSerialization.data(withJSONObject: [
             "error": ["code": "job_changed", "message": "no longer active"],
@@ -1550,16 +1582,142 @@ import Testing
         defer { StateRouteURLProtocol.reset() }
         store.connectForTesting(snapshotClient: RepeatingClient(snapshot), baseURL: URL(string: "http://broker.test/")!)
         try await waitUntil { store.freshness == .fresh && !store.isRefreshing }
-        store.cancelJob(job) { _, _ in }
+        store.controlJob(job, action: .cancelWaiting) { _, _ in }
         try await waitUntil { store.cancellingJobIDs.isEmpty }
         let body = try #require(StateRouteURLProtocol.lastBody)
-        let payload = try JSONSerialization.jsonObject(with: body) as? [String: String]
-        #expect(payload == ["job_id": job.id, "project": job.projectID, "task": job.task])
+        let payload = try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(payload.string("job_id") == job.id)
+        #expect(payload.string("project") == job.projectID)
+        #expect(payload.string("task") == job.task)
+        #expect(payload.string("version") == "3")
+        #expect(payload.optionalInt("attempt") == 2)
+        #expect(payload.string("action") == "cancel_waiting")
         #expect(store.feedback?.kind == .pending)
-        store.cancelJob(job) { _, _ in }
+        store.controlJob(job, action: .cancelWaiting) { _, _ in }
         try await waitUntil { store.cancellingJobIDs.isEmpty }
         #expect(store.feedback?.kind == .failure)
-        #expect(store.feedback?.message.contains("未取消同名作业") == true)
+        #expect(store.feedback?.message.contains("操作未生效") == true)
+    }
+
+    private func isolatedMutationStore() async throws -> BrokerStore {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StateRouteURLProtocol.self]
+        let store = BrokerStore(actorID: "human", refreshIntervalSeconds: 0,
+                                mutationSession: URLSession(configuration: configuration))
+        store.connectForTesting(
+            snapshotClient: RepeatingClient(try Self.snapshot(named: "queue")),
+            serviceInfo: ServiceInfo(schemaVersion: "v1", capabilities: []),
+            baseURL: URL(string: "http://broker.test/")!
+        )
+        try await waitUntil { store.freshness == .fresh && !store.isRefreshing }
+        return store
+    }
+
+    @Test func verifyOnlyShowsTheFingerprintUntilAPersonAccepts() async throws {
+        defer { StateRouteURLProtocol.reset() }
+        let store = try await isolatedMutationStore()
+        let challenge: [String: Any] = [
+            "host": "gpu.lab.test", "port": 7212, "algorithm": "ssh-ed25519",
+            "fingerprint": "SHA256:TEST", "confirmation": "bound-token", "replacing": false,
+        ]
+        let pending = try JSONSerialization.data(withJSONObject: [
+            "endpoint": ["id": "server-a"], "registered": true,
+            "observation": ["verified": false, "error_code": "host_key_rejected"],
+            "host_key": challenge,
+        ])
+        let success = try JSONSerialization.data(withJSONObject: [
+            "endpoint": ["id": "server-a"], "registered": true,
+            "observation": ["verified": true, "gpu_count": 8, "available_gpu_count": 3],
+        ])
+        StateRouteURLProtocol.queuedResponses = [(200, pending), (200, success)]
+        var result: BrokerStore.RegistrationOutcome?
+        store.verifyEndpoint(id: "server-a") { response, _ in result = response }
+        try await waitUntil { result != nil }
+        let key = try #require(result?.hostKey)
+        #expect(result?.reachable == false)
+        #expect(StateRouteURLProtocol.requests.filter { $0.httpMethod == "POST" }.map(\.url?.path)
+            == ["/api/v2/endpoints/server-a/verify"])
+        store.verifyEndpoint(id: "server-a", trusting: key) { response, _ in result = response }
+        try await waitUntil { result?.reachable == true }
+        #expect(result?.message.contains("可申请 3 张") == true)
+        #expect(result?.hostKey == nil)
+        #expect(StateRouteURLProtocol.lastRequest?.url?.path == "/api/v2/endpoints/server-a/trust")
+        let body = try #require(StateRouteURLProtocol.lastBody)
+        let fields = try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(fields.string("host") == "gpu.lab.test")
+        #expect(fields.int("port") == 7212)
+        #expect(fields.string("confirmation") == "bound-token")
+        #expect(fields.string("fingerprint") == "SHA256:TEST")
+    }
+
+    @Test func projectRevocationConflictsStayInsideTheReviewSheet() async throws {
+        defer { StateRouteURLProtocol.reset() }
+        let store = try await isolatedMutationStore()
+        let row: [String: Any] = [
+            "project": "lab", "state": "active", "revision": 4, "max_gpus": 8, "used_gpus": 4,
+            "groups": ["Lab A"], "allow_queue": true, "queued": [],
+        ]
+        StateRouteURLProtocol.responseData = try JSONSerialization.data(withJSONObject: ["projects": [row]])
+        let loaded = await store.projectDelegations()
+        let current = try #require(loaded?.first)
+        #expect(current.usedGPUs == 4)
+        let cleared: [String: Any] = [
+            "project": "lab", "state": "cleared", "revision": 5, "used_gpus": 4,
+            "groups": [], "allow_queue": false, "queued": [],
+        ]
+        StateRouteURLProtocol.queuedResponses = [
+            (409, try JSONSerialization.data(withJSONObject: ["error": ["code": "project_changed"]])),
+            (200, try JSONSerialization.data(withJSONObject: cleared)),
+        ]
+        let previous = store.feedback
+        var failure: String?
+        store.revokeProject(current) { _, message in failure = message }
+        try await waitUntil { failure != nil }
+        #expect(failure?.contains("其他窗口已更改委托") == true)
+        #expect(store.feedback == previous)
+        #expect(store.errorMessage == nil)
+        var saved: ProjectDelegation?
+        store.revokeProject(current) { response, _ in saved = response }
+        try await waitUntil { saved != nil }
+        #expect(saved?.status == .cleared)
+        #expect(saved?.revision == 5)
+        #expect(StateRouteURLProtocol.lastRequest?.url?.path == "/api/v2/projects")
+        let clearBody = try #require(StateRouteURLProtocol.lastBody)
+        let clear = try #require(try JSONSerialization.jsonObject(with: clearBody) as? [String: Any])
+        #expect(clear.int("expected_revision") == 4)
+        #expect(clear.string("action") == "clear")
+        #expect(clear.keys.count == 3)
+    }
+
+    @Test func cancelAndStopNeverSubstituteAnotherActionOrAttempt() async throws {
+        defer { StateRouteURLProtocol.reset() }
+        let store = try await isolatedMutationStore()
+        func record(_ jobID: String, _ project: String, _ state: String) throws -> JobRecord {
+            try #require(JobRecord(raw: [
+                "job_id": jobID, "task": jobID, "project_id": project,
+                "attempt": 2, "version": "3", "state": state,
+            ]))
+        }
+        let queued = try record("queued", "lab", "queued")
+        let running = try record("running", "lab", "running")
+        store.controlJob(running, action: .cancelWaiting) { _, _ in }
+        store.controlJob(queued, action: .stopRunning) { _, _ in }
+        #expect(StateRouteURLProtocol.requests.filter { $0.httpMethod == "POST" }.isEmpty)
+        StateRouteURLProtocol.queuedResponses = [
+            (200, try JSONSerialization.data(withJSONObject: [
+                "job": ["job_id": running.id, "attempt": 3, "state": "cancelled"],
+            ])),
+        ]
+        var canceled: Bool?
+        store.controlJob(running, action: .stopRunning) { success, _ in canceled = success }
+        try await waitUntil { canceled != nil }
+        #expect(canceled == false)
+        #expect(store.feedback?.kind == .pending)
+        let stopBody = try #require(StateRouteURLProtocol.lastBody)
+        let stop = try #require(try JSONSerialization.jsonObject(with: stopBody) as? [String: Any])
+        #expect(stop.int("attempt") == 2)
+        #expect(stop.string("action") == "stop_running")
+        #expect(stop.string("version") == "3")
     }
 
     @Test func movingServersBetweenGroupsReportsARefusalAndMovesTheRest() async throws {
@@ -1605,7 +1763,7 @@ import Testing
 
         #expect(reported == [ServerMoveFailure(
             endpointName: refusing.connectionAddress,
-            message: "提交失败：这台服务器正在占卡，改连接设置或工作路径前要先停掉占卡。"
+            message: "提交失败：这台服务器正在占卡，请先结束占卡再移动。"
         )])
         #expect(StateRouteURLProtocol.requests.filter { $0.httpMethod != "GET" }.map(\.url?.path) == [
             "/api/v2/endpoints/\(refusing.id)", "/api/v2/endpoints/\(moving.id)",
@@ -1978,7 +2136,7 @@ private final class StateRouteURLProtocol: URLProtocol, @unchecked Sendable {
     @Test func testReachableHostReportsTheGPUsItFound() {
         let outcome = BrokerStore.registrationOutcome(
             id: "server-a",
-            payload: ["observation": ["observed": true, "gpu_count": 8, "error": NSNull()]]
+            payload: ["observation": ["observed": true, "verified": true, "gpu_count": 8, "error": NSNull()]]
         )
 
         #expect(outcome.reachable)
@@ -1993,6 +2151,8 @@ private final class StateRouteURLProtocol: URLProtocol, @unchecked Sendable {
             payload: [
                 "observation": [
                     "observed": false,
+                    "verified": false,
+                    "error_code": "host_key_rejected",
                     "gpu_count": 0,
                     "error": "CollectionError: Host key verification failed.",
                 ]
@@ -2000,13 +2160,29 @@ private final class StateRouteURLProtocol: URLProtocol, @unchecked Sendable {
         )
 
         #expect(!outcome.reachable)
-        #expect(outcome.message.contains("Host key verification failed"))
+        #expect(outcome.message.contains("指纹"))
+    }
+
+    @Test func serverConfigurationProblemsHaveNoManualDataEntryInstructions() {
+        for code in ["auth_failed", "remote_error", "dns_failure", "plugin_error", "ssh_failed"] {
+            let outcome = BrokerStore.registrationOutcome(
+                id: "test", payload: ["observation": ["verified": false, "error_code": code]]
+            )
+            #expect(!outcome.reachable)
+            #expect(outcome.message.contains("Agent"))
+            #expect(!outcome.message.contains("nvidia-smi"))
+        }
+        let conflict = BrokerStore.registrationOutcome(
+            id: "test", payload: ["host_key_error": ["code": "host_key_conflict"]]
+        )
+        #expect(conflict.message.contains("冲突"))
+        #expect(conflict.hostKey == nil)
     }
 
     @Test func testConnectedHostWithoutGPUsPointsAtTheObservationProfile() {
         let outcome = BrokerStore.registrationOutcome(
             id: "server-c",
-            payload: ["observation": ["observed": true, "gpu_count": 0]]
+            payload: ["observation": ["observed": true, "verified": true, "gpu_count": 0]]
         )
 
         #expect(outcome.reachable)
@@ -2016,7 +2192,7 @@ private final class StateRouteURLProtocol: URLProtocol, @unchecked Sendable {
     @Test func testConnectedCPUOnlyHostReportsCPUNode() {
         let outcome = BrokerStore.registrationOutcome(
             id: "cpu-node-1",
-            payload: ["observation": ["observed": true, "gpu_count": 0, "resource_kind": "cpu_only"]]
+            payload: ["observation": ["observed": true, "verified": true, "gpu_count": 0, "resource_kind": "cpu_only"]]
         )
 
         #expect(outcome.reachable)

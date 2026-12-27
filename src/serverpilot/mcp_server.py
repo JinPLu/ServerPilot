@@ -7,6 +7,7 @@ import inspect
 import math
 import os
 import secrets
+import unicodedata
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -16,10 +17,10 @@ import anyio
 import httpx
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.types import ToolAnnotations
-from pydantic import Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from serverpilot import __version__
-from serverpilot.agent_contract import CARD_STATUS_BY_STATE, render_mcp_instructions
+from serverpilot.agent_contract import AGENT_TOOLS, CARD_STATUS_BY_STATE, render_mcp_instructions
 from serverpilot.agent_identity import normalize_client, resolve_project
 from serverpilot.client import (
     CONTROL_PLANE_CLAIM_TIMEOUT_SECONDS,
@@ -33,8 +34,8 @@ from serverpilot.client import (
 )
 from serverpilot.config import control_plane_url
 from serverpilot.daemon import ensure_broker_ready_for_mcp
+from serverpilot.host_identity import parse_ssh, split_address
 from serverpilot.plugins import is_plugin_profile
-from serverpilot.schemas import JobSpec
 
 ROUTINE_UNNAMED_TASK = "unnamed task"
 
@@ -561,145 +562,53 @@ def _routine_lease_view(
 _SESSION_ID = secrets.token_hex(16)
 _session_state: dict[str, Any] = {}
 
-#: Refusals an agent is expected to act on. Everything else is a fault.
-DOCUMENTED_REFUSALS = frozenset({
-    "no_capacity", "group_selection_required", "task_already_held", "resize_unsupported",
-    "epoch_conflict", "card_in_use", "card_not_held", "use_release", "nothing_to_change",
-    "lease_not_found", "lease_forbidden", "lease_taken_over", "lease_ended",
-    "takeover_project_mismatch", "project_required", "allocation_unconfirmed", "duration_required",
-    "entry_unusable", "restart_client", "server_required", "server_group_not_found",
-    "endpoint_not_found", "keepalive_helper_unreachable", "gpu_count_too_large",
-    # Clearing another project's abandoned task: the App's release, refused.
-    "lease_holder_recently_alive", "conflict_process_present", "conflict_observation_stale",
-    "conflict_observation_incomplete", "lease_has_no_resources", "lease_endpoint_mismatch",
-    # The job queue.
-    "task_is_job", "duplicate_task", "duplicate_command", "invalid_gpu_range", "no_direct_server",
-    "job_not_found", "job_forbidden", "unknown_dependency", "server_not_in_group",
-})
 RETRYABLE_REFUSALS = frozenset({
     "no_capacity", "allocation_unconfirmed", "keepalive_helper_unreachable",
     "lease_holder_recently_alive", "conflict_observation_stale", "conflict_observation_incomplete",
+    "observation_pending", "capacity_unknown", "observation_stale",
 })
-# What only a person can do, said where an agent would otherwise retry forever.
-_ASK_A_PERSON = "Ask a person to return this task in the ServerPilot app"
+_ASK_A_PERSON = "Ask the user to review the task in ServerPilot."
 
 
-def _next_step(code: str, details: dict[str, Any]) -> dict[str, Any] | None:
-    if code == "task_already_held" and "tasks" in details:
-        tasks = details.get("tasks") or []
-        existing = [item for item in (details.get("existing") or []) if isinstance(item, dict)]
-        all_queued_jobs = bool(existing) and all(
-            item.get("kind") == "job" and item.get("state") == "queued" for item in existing
-        )
-        if all_queued_jobs:
-            if len(tasks) == 1:
-                return {
-                    "tool": "gpu_queue",
-                    "args": (
-                        f"check gpu_status(task={tasks[0]!r}) first; pass replace=True to update it "
-                        f"in place, or gpu_release(task={tasks[0]!r}) to cancel it"
-                    ),
-                }
-            return {
-                "tool": "gpu_queue",
-                "args": (
-                    "check gpu_status() first; pass replace=True to update queued jobs in place, "
-                    "or gpu_release(task) to cancel them"
-                ),
-            }
-        if len(tasks) == 1:
-            return {
-                "tool": "gpu_status",
-                "args": (
-                    f"inspect task={tasks[0]!r}; wait for it or call gpu_release(task={tasks[0]!r}) "
-                    "to stop it before re-queueing (do not stack a duplicate under a new name)"
-                ),
-            }
-        return {"tool": "gpu_status", "args": {}}
-    if code == "duplicate_command":
-        duplicates = [item for item in (details.get("duplicates") or []) if isinstance(item, dict)]
-        if len(duplicates) == 1 and duplicates[0].get("existing_task"):
-            existing_task = duplicates[0]["existing_task"]
-            if duplicates[0].get("existing_state") == "queued":
-                return {
-                    "tool": "gpu_status",
-                    "args": (
-                        f"inspect task={existing_task!r}; update it with gpu_queue(..., replace=True) "
-                        f"or cancel it with gpu_release(task={existing_task!r}) instead of queueing a duplicate"
-                    ),
-                }
-            return {
-                "tool": "gpu_status",
-                "args": (
-                    f"inspect task={existing_task!r}; it is already {duplicates[0].get('existing_state', 'active')} "
-                    f"(call gpu_release(task={existing_task!r}) first if you need to replace it)"
-                ),
-            }
-        return {"tool": "gpu_status", "args": {}}
-    if code == "task_is_job":
-        return {"tool": "gpu_status", "args": {"task": "<this task>"}}
-    if code == "task_already_held":
-        flag = "change" if details.get("held_by_you") else "take_over"
-        return {"tool": "gpu_apply", "args": {flag: True}}
-    if code == "resize_unsupported":
-        return {"tool": "gpu_apply", "args": {"task": "<a new task name>"}}
-    if code == "allocation_unconfirmed":
-        return {"tool": "gpu_apply", "args": "repeat the same call"}
-    if code == "group_selection_required":
-        return {"tool": "gpu_apply", "args": {"server_group_id": "<one of details.groups>"}}
-    if code == "lease_taken_over":
-        return {"tool": "gpu_status", "args": {}}
-    if code == "no_capacity":
-        if details.get("reason") == "reserved_for_queue":
-            return {
-                "tool": "gpu_apply",
-                "args": "a server's queued jobs wait for these cards; repeat after retry_after_seconds, or queue this run",
-            }
-        if details.get("reason") == "insufficient_host_resources":
-            return {
-                "tool": "gpu_status",
-                "args": "check available CPU/memory per group or server, or retry once host load drops",
-            }
-        return {"tool": "gpu_apply", "args": "repeat the same call after retry_after_seconds"}
-    if code in {"lease_not_found", "endpoint_not_found", "server_group_not_found", "job_not_found"}:
-        return {"tool": "gpu_status", "args": {}}
-    if code == "card_not_held":
-        return {"tool": "gpu_release", "args": {"gpu_ids": "<gpu_id values from details.held>"}}
-    if code == "gpu_count_too_large":
-        if details.get("grows_on"):
-            return {"tool": "gpu_apply", "args": {"change": True, "server_id": "<another server with free cards, from gpu_status()>"}}
-        return {"human": "No server can give this task that many cards; ask a person to change its card count"}
-    if code == "duration_required":
-        return {"tool": "gpu_apply", "args": {"duration_seconds": "<how long the job runs>"}}
-    if code == "project_required":
-        target = details.pop("tool", None) or "gpu_status"
-        return {"tool": target, "args": {"project": "<this workspace or repository name>"}}
-    if code == "lease_holder_recently_alive":
-        return {"tool": "gpu_release", "args": "repeat the same call after retry_after_seconds"}
-    if code in {"conflict_observation_stale", "conflict_observation_incomplete"}:
-        if details.get("endpoint_unreachable"):
-            return {"human": _ASK_A_PERSON}
-        return {"tool": "gpu_release", "args": "repeat the same call"}
-    if code in {"conflict_process_present", "lease_forbidden", "takeover_project_mismatch"}:
-        return {"human": _ASK_A_PERSON}
-    return None
+def _invalid(message: str, *, code: str = "invalid_arguments") -> BrokerClientError:
+    return BrokerClientError(message, code=code, status_code=422)
 
 
-def _refusal(exc: BrokerClientError) -> dict[str, Any]:
-    if exc.code not in DOCUMENTED_REFUSALS:
-        raise exc
-    details = dict(exc.details or {})
+def _refusal(exc: BrokerClientError, *, run: str | None = None) -> dict[str, Any]:
+    code = exc.code or ("invalid_arguments" if exc.status_code == 422 else "broker_unavailable")
+    details = dict(exc.details)
+    if run and code in {"epoch_conflict", "process_set_changed", "card_in_use", "job_changed", "version_required"}:
+        details["scope"] = {"run": run}
     error: dict[str, Any] = {
-        "code": exc.code,
-        "message": str(exc).split(": ", 2)[-1],
-        "retryable": exc.code in RETRYABLE_REFUSALS,
+        "code": code,
+        "message": str(exc).split(": ", 2)[-1] if str(exc).startswith("broker HTTP") else str(exc),
+        "retryable": code in RETRYABLE_REFUSALS or exc.unsent,
     }
     retry_after = details.pop("retry_after_seconds", None)
     if retry_after is not None:
         error["retry_after_seconds"] = retry_after
-    following = _next_step(exc.code, details)
-    if following is not None:
-        error["next"] = following
+    if code == "project_required":
+        details.pop("tool", None)
+        error["next"] = {"human": "Provide the workspace or repository name as project."}
+    elif code in {"conflict_process_present", "lease_forbidden", "takeover_project_mismatch"}:
+        error["next"] = {"human": _ASK_A_PERSON}
+    elif code == "gpu_count_too_large" and not details.get("grows_on"):
+        error["next"] = {"human": "No single server fits. Confirm a different target or parallelism."}
+    elif code in {"project_expired", "project_cleared", "project_scope", "project_queue_disabled"}:
+        error["next"] = {"human": "Confirm the permitted scope. Do not change delegation yourself."}
+    elif code in {"process_set_changed", "card_in_use", "state_changed", "target_changed", "job_changed", "epoch_conflict", "group_selection_required", "task_is_job",
+                  "lease_taken_over", "server_group_not_found", "endpoint_not_found",
+                  "task_already_held", "duplicate_command", "lease_not_found", "job_not_found",
+                  "no_capacity", "project_changed", "project_quota", "card_not_held", "resize_unsupported",
+                  "server_group_changed", "endpoint_changed", "duration_required", "version_required"}:
+        tasks = details.get("tasks") or []
+        duplicates = details.get("duplicates") or []
+        target = tasks[0] if len(tasks) == 1 else None
+        if len(duplicates) == 1:
+            target = duplicates[0].get("existing_task")
+        error["next"] = {"tool": "status", "args": {"task": target} if target else details.pop("scope", {})}
+    elif code in {"allocation_unconfirmed", "lease_holder_recently_alive"}:
+        error["next"] = {"retry": "Repeat the same call after retry_after_seconds."}
     if details:
         error["details"] = details
     return {"ok": False, "error": error}
@@ -741,7 +650,7 @@ async def _identity(
     context: Context | None,
     explicit: str | None = None,
     *,
-    tool: str = "gpu_status",
+    tool: str = "status",
 ) -> tuple[Any, str]:
     """The client for this process and call's project, registering once per project."""
 
@@ -778,7 +687,7 @@ async def _identity(
             session_id=session_id,
         )
     registered: set[str] = _session_state.setdefault("registered", set())
-    if project not in registered:
+    if tool != "status" and project not in registered:
         await _client_call(client, "post", "/api/v2/sessions", {
             "session_id": session_id,
             "client": actor,
@@ -890,7 +799,7 @@ def _is_direct_cpu_endpoint(endpoint: dict[str, Any], gpus: list[dict[str, Any]]
 
 
 def _server_view(endpoint: dict[str, Any], data: dict[str, Any]) -> dict[str, Any]:
-    """Server-level metadata beside `nodes[]` on `gpu_status(server_id)`."""
+    """Server-level metadata beside `nodes[]` on `status(server=...)`."""
 
     monitor = endpoint.get("monitor") if isinstance(endpoint.get("monitor"), dict) else {}
     status = str(monitor.get("status") or "PENDING").lower()
@@ -901,21 +810,14 @@ def _server_view(endpoint: dict[str, Any], data: dict[str, Any]) -> dict[str, An
     }
     if endpoint.get("workspace_path"):
         view["cwd"] = endpoint["workspace_path"]
-    group_id = endpoint.get("server_group_id")
-    if group_id:
-        view["server_group_id"] = group_id
-        group = next(
-            (item for item in data.get("server_groups", []) if isinstance(item, dict) and item.get("id") == group_id),
-            None,
-        )
-        if group and group.get("environment_notes"):
-            view["notes"] = group["environment_notes"]
     if is_plugin_profile(str(endpoint.get("observation_profile") or "")) or endpoint.get("scheduler_capacity"):
         view["provider"] = True
     elif _is_direct_cpu_endpoint(endpoint, data.get("gpus", [])):
         ssh = _routine_ssh(endpoint)
         if ssh is not None:
             view["ssh"] = ssh
+    elif endpoint.get("ssh_user"):
+        view["ssh_user"] = endpoint["ssh_user"]
     return view
 
 
@@ -1090,268 +992,757 @@ def _clean(groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 LEASE_SUMMARY_KEYS = ("recent_average", "slowest_gpu")
 
-_HEARTBEAT = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True)
+_READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 _ACTS = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
 _RETURNS = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True)
+_CONTROL = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True)
+
+ProjectName = Annotated[str | None, Field(description=_PROJECT_DESCRIPTION)]
+Run = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{1,128}$", description="Exact run from status")]
+Count = Annotated[int, Field(ge=1, le=1024, description=ROUTINE_GPU_COUNT_DESCRIPTION)]
+Duration = Annotated[int, Field(ge=60, le=2592000, description="Seconds. Required for cluster allocations")]
+Cores = Annotated[float, Field(ge=0, le=4096)]
+Memory = Annotated[int, Field(ge=0, le=16 * 1024 * 1024)]
 
 
-async def _task_view(client: Any, project: str, task: str) -> dict[str, Any]:
-    return await _client_call(client, "post", "/api/v2/leases/heartbeat", {"task": task, "project": project})
+class _Input(BaseModel):
+    model_config = ConfigDict(extra="forbid")
 
 
-@mcp.tool(annotations=_HEARTBEAT)
-async def gpu_status(
-    task: Annotated[str | None, Field(description="Your task: its state, card models, what changed, and cards at risk. Counts as your heartbeat")] = None,
-    server_id: Annotated[str | None, Field(description="One server's nodes, CPU/memory, cards and processes")] = None,
-    telemetry: Annotated[bool, Field(description="With task: per-card and host CPU/memory use, for tuning batch size and workers")] = False,
-    project: Annotated[str | None, Field(description=_PROJECT_DESCRIPTION)] = None,
+class Needs(_Input):
+    gpu_count: Count
+    min_available_cpu_cores: Cores | None = None
+    min_available_memory_mib: Memory | None = None
+    duration_seconds: Duration | None = None
+
+
+class JobReference(_Input):
+    run: Run
+    attempt: int = Field(ge=1)
+    version: str = Field(min_length=1)
+
+
+class QueuedJob(_Input):
+    task: str = Field(min_length=1, max_length=255)
+    command: str = Field(min_length=1, max_length=20000)
+    gpu_count: Count = 1
+    max_gpus: Count | None = None
+    group: str | None = None
+    server: str | None = None
+    cwd: str | None = None
+    after: list[str] = Field(default_factory=list, max_length=50)
+    retries: int = Field(default=0, ge=0, le=5)
+    duration_seconds: Duration | None = None
+    run: Run | None = None
+    attempt: int | None = Field(default=None, ge=1)
+    version: str | None = None
+
+
+class Guide(_Input):
+    """One or two verified facts per topic. Omit to preserve, null to remove."""
+
+    environment: str | None = None
+    data: str | None = None
+    network: str | None = None
+    storage: str | None = None
+
+
+class HostKey(_Input):
+    """Copy from the challenge only after the user verifies this host, port and key."""
+
+    host: str
+    port: int = Field(ge=1, le=65535)
+    fingerprint: str
+    confirmation: str
+    algorithm: str | None = None
+    replacing: bool | None = None
+
+
+def _defined(**values: Any) -> dict[str, Any]:
+    return {key: value for key, value in values.items() if value is not None}
+
+
+def _selector(kind: str, key: str) -> str:
+    """Normalize only the cache key. The broker still checks the original SSH account."""
+    key = key.strip()
+    if kind == "group":
+        return unicodedata.normalize("NFC", key)
+    try:
+        if key.split(maxsplit=1)[:1] == ["ssh"] and len(key) > 3:
+            host, port, _ = parse_ssh(key)
+        elif ":" in key:
+            host, port = split_address(key)
+        else:
+            return key
+    except ValueError:
+        return key
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
+def _remember(project: str, kind: str, key: str, version: str | None, *, summary: bool = False) -> None:
+    if version:
+        # A routine fleet refresh is not a review of a changed target.
+        versions = _session_state.setdefault("versions", {})
+        key = _selector(kind, key)
+        if summary:
+            versions.setdefault((project, kind, key), version)
+        else:
+            versions[project, kind, key] = version
+
+
+def _remember_server(project: str, item: dict[str, Any], *, summary: bool = False) -> None:
+    host = item.get("host")
+    port = item.get("port")
+    address = None
+    if host and port:
+        address = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    for name in (item["id"], item.get("ssh_alias"), address):
+        if name:
+            _remember(project, "server", name, item.get("version"), summary=summary)
+
+
+async def _directory(client: Any, project: str, kind: str, key: str, *,
+                     writing: bool = False, version: str | None = None) -> dict[str, Any]:
+    if not key.strip():
+        raise _invalid(f"Supply a {kind} name.")
+    versions = _session_state.get("versions", {})
+    cached = versions.get((project, kind, _selector(kind, key)))
+    expected = version if version is not None else cached if writing else None
+    try:
+        doc = await _client_call(client, "get", "/api/v2/directory",
+                                 params=_defined(**{kind: key}, expected_version=expected))
+    except BrokerClientError as exc:
+        if exc.code == "state_changed":
+            exc.details["scope"] = {kind: key}
+        raise
+    item = doc["server_group" if kind == "group" else "endpoint"]
+    if writing and version is None and kind == "server":
+        # A newly assigned alias may be unknown, even for a reviewed server.
+        expected = versions.get((project, kind, item["id"]), expected)
+    if expected is not None and item.get("version") != expected:
+        raise BrokerClientError(
+            "Target changed. Inspect the current target before editing.", code="state_changed",
+            status_code=409, details={"scope": {kind: key}},
+        )
+    if kind == "server":
+        _remember_server(project, item, summary=True)
+        if parent := doc.get("server_group"):
+            _remember(project, "group", parent["display_name"], parent.get("version"), summary=True)
+    else:
+        _remember(project, kind, key, item.get("version"), summary=True)
+        if not writing:
+            for endpoint in doc.get("endpoints", []):
+                _remember_server(project, endpoint, summary=True)
+    return doc
+
+
+async def _target(client: Any, project: str, group: str | None, server: str | None,
+                  *, writing: bool = True) -> tuple[dict[str, Any], dict[str, Any]]:
+    body: dict[str, Any] = {}
+    doc: dict[str, Any] = {}
+    if group is not None:
+        doc = await _directory(client, project, "group", group, writing=writing)
+        entry = doc["server_group"]
+        body.update(_defined(server_group_id=entry["id"], group_version=entry.get("version")))
+    if server is not None:
+        doc = await _directory(client, project, "server", server, writing=writing)
+        entry = doc["endpoint"]
+        if group is not None and entry.get("server_group_id") != body["server_group_id"]:
+            raise _invalid("This server is outside the requested group.", code="server_not_in_group")
+        body.update(_defined(server_id=entry["id"], server_version=entry.get("version")))
+    return body, doc
+
+
+def _guides(doc: dict[str, Any]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    group = doc.get("server_group") or {}
+    if group:
+        result["group"] = group["display_name"]
+    for scope, entry in (("group", group), ("server", doc.get("endpoint") or {})):
+        if entry.get("guide"):
+            result[f"{scope}_guide"] = entry["guide"]
+            if entry.get("guide_sources"):
+                result[f"{scope}_sources"] = entry["guide_sources"]
+    return result
+
+
+def _runs(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep one reference name across actions, overview and delegation."""
+    return [{("run" if k == "job_id" else k): v for k, v in row.items() if k != "server_group_id"}
+            for row in items]
+
+
+def _delegation(policy: dict[str, Any]) -> dict[str, Any]:
+    return {**policy, "queued": _runs(policy.get("queued", []))}
+
+
+def _job_view(job: dict[str, Any], *, include_spec: bool = False) -> dict[str, Any]:
+    keys = (
+        "task", "state", "position", "waiting_for", "attempt", "version", "server_id",
+        "pinned_server_id", "gpu_count", "max_gpus", "expected_start", "started_at",
+        "expected_end", "progress", "progress_label", "ended_at", "exit_code", "end_reason",
+        "log_path", "delivery", "pending_action", "control_result", "sync_error", "synced_at",
+        "wait_reason", "progress_source", "offline_ready", "group", "moving_to",
+        "blocked_by", "project_change_pending",
+    )
+    if include_spec:
+        keys += ("command", "cwd", "duration_seconds", "after", "retries")
+    view = {k: job[k] for k in keys if k in job and (job[k] is not None or k == "ended_at")}
+    if job.get("job_id"):
+        view["run"] = job["job_id"]
+    if job.get("server_group_name"):
+        view["group"] = job["server_group_name"]
+    if job.get("gpu_min") and job.get("gpu_max", 0) > job["gpu_min"]:
+        view.update(gpu_min=job["gpu_min"], max_gpus=job["gpu_max"])
+    return view
+
+
+async def _task_view(client: Any, project: str, task: str | None, run: str | None) -> dict[str, Any]:
+    return await _client_call(client, "get", "/api/v2/leases/status",
+                              params=_defined(project=project, task=task, run=run))
+
+
+async def _inspect_task(client: Any, project: str, task: str | None, run: str | None,
+                        telemetry: bool) -> dict[str, Any]:
+    view = dict(await _task_view(client, project, task, run))
+    if "job" in view:
+        lease_id = view["job"].get("lease_id")
+        view["job"] = _job_view(view["job"], include_spec=True)
+        running = view["job"]["state"] == "running"
+    else:
+        lease_id = view["run"] = view.pop("lease_id")
+        view["version"] = view.pop("resource_epoch")
+        detail = view.pop("lease", None)
+        if detail is not None:
+            _session_state.setdefault("processes", {})[project, lease_id, view["version"]] = detail["process_keys"]
+            view["observed_process_count"] = len(set(detail["process_keys"]))
+        running = "ended" not in view
+    if telemetry and running and lease_id:
+        payload = await _client_call(client, "snapshot")
+        detail = _lease_telemetry(payload, lease_id=lease_id)
+        metrics: dict[str, Any] = {
+            "cards": [
+                {key: value for key, value in row.items() if key not in {"name", "server_id"}}
+                for row in detail.get("leased_gpus", [])
+            ],
+            "summary": {key: (detail.get("lease") or {}).get(key) for key in LEASE_SUMMARY_KEYS},
+        }
+        if hosts := _lease_host_telemetry(payload, detail):
+            metrics["hosts"] = hosts
+        view["telemetry"] = metrics
+    return {"ok": True, **view}
+
+
+async def _overview(client: Any, project: str) -> dict[str, Any]:
+    capacity = await _client_call(client, "get", "/api/v2/capacity")
+    groups = _clean(capacity["groups"])
+    cpu_nodes = [dict(node) for node in capacity.get("cpu_nodes") or []]
+    for row in groups + cpu_nodes:
+        row.pop("server_group_id", None)
+        row.pop("notes", None)
+        name = row.get("name") or row.get("group")
+        if name:
+            _remember(project, "group", name, row.pop("group_version", None) or row.pop("version", None),
+                      summary=True)
+        if row.get("server_id"):
+            _remember(project, "server", row["server_id"], row.pop("version", None), summary=True)
+    listing = await _client_call(client, "get", "/api/v2/leases/mine", params={"project": project})
+    for category in ("mine", "recoverable", "abandoned"):
+        for entry in listing.get(category, []):
+            if category == "mine" and entry.get("project") == project:
+                entry.pop("project")
+            entry["run"] = entry.pop("lease_id")
+            if "resource_epoch" in entry:
+                entry["version"] = entry.pop("resource_epoch")
+    jobs = listing.get("jobs") or {}
+    if "active" in jobs:
+        jobs["active"] = _runs(jobs["active"])
+    response = await _client_call(client, "get", "/api/v2/projects", params={"project": project})
+    for policy in response["projects"]:
+        if policy["state"] != "none":
+            listing["delegation"] = _delegation(policy)
+    return {"ok": True, "project": project, "groups": groups, "cpu_nodes": cpu_nodes, **listing}
+
+
+@mcp.tool(annotations=_READ)
+async def status(
+    task: str | None = None,
+    run: Run | None = None,
+    group: str | None = None,
+    server: str | None = None,
+    needs: Needs | None = None,
+    telemetry: bool = False,
+    project: ProjectName = None,
     context: Context | None = None,
 ) -> dict[str, Any]:
-    """Where cards, direct CPU nodes, and CPU/memory are free plus what you hold, or one task, or one server."""
+    """Read capacity and project activity, a group, a server (name, host:port or full SSH command to check the account), or one task/run. needs checks placement without taking cards. No heartbeat."""
 
     try:
-        client, resolved = await _identity(context, project, tool="gpu_status")
-        if task is not None:
-            view = await _task_view(client, resolved, task)
-            if "job" in view:
-                view["job"] = _job_view(view["job"], include_spec=True)
-            lease_id = view["job"].get("lease_id") if "job" in view else view.get("lease_id")
-            running = view["job"]["state"] == "running" if "job" in view else "ended" not in view
-            if telemetry and running and lease_id:
-                payload = await _client_call(client, "snapshot")
-                detail = _lease_telemetry(payload, lease_id=lease_id)
-                telemetry_view: dict[str, Any] = {
-                    "cards": [
-                        {key: value for key, value in row.items() if key not in {"name", "server_id"}}
-                        for row in detail.get("leased_gpus", [])
-                    ],
-                    "summary": {key: (detail.get("lease") or {}).get(key) for key in LEASE_SUMMARY_KEYS},
-                }
-                hosts = _lease_host_telemetry(payload, detail)
-                if hosts:
-                    telemetry_view["hosts"] = hosts
-                view["telemetry"] = telemetry_view
-            return {"ok": True, **view}
-        if server_id is not None:
+        if (task is not None or run is not None) and (
+            (task is not None and run is not None) or group is not None or server is not None or needs
+        ):
+            raise _invalid("Inspect either task or run separately from resources.")
+        client, resolved = await _identity(context, project)
+        if task is not None or run is not None:
+            return await _inspect_task(client, resolved, task, run, telemetry)
+        if telemetry:
+            raise _invalid("Telemetry requires a task or run.")
+        if group is None and server is None and needs is None:
+            return await _overview(client, resolved)
+        target, doc = await _target(client, resolved, group, server, writing=False)
+        if needs is not None:
+            preview = await _client_call(client, "get", "/api/v2/leases/preview", params={
+                "project": resolved, **target, **needs.model_dump(exclude_none=True),
+            })
+            return {"ok": True, "preview": preview, **_guides(doc)}
+        if server is not None:
+            server_id = target["server_id"]
             payload = await _client_call(client, "snapshot", endpoint_id=server_id)
-            endpoint = next(
-                (item for item in payload["data"].get("endpoints", []) if item.get("id") == server_id),
-                None,
-            )
+            endpoint = next((item for item in payload["data"].get("endpoints", [])
+                             if item.get("id") == server_id), None)
             if endpoint is None:
-                # The snapshot filter answers an unknown id with nothing, which
-                # reads as a server with no nodes rather than no such server.
-                raise BrokerClientError(
-                    f"broker HTTP 404: endpoint_not_found: no server {server_id}",
-                    code="endpoint_not_found", status_code=404,
-                )
-            return {
-                "ok": True,
-                "server": _server_view(endpoint, payload["data"]),
-                "nodes": [_node_view(node) for node in _server_resource_nodes(payload)],
-            }
-        capacity = await _client_call(client, "get", "/api/v2/capacity")
-        answer: dict[str, Any] = {
-            "ok": True,
-            "project": resolved,
-            "groups": _clean(capacity["groups"]),
-            "cpu_nodes": capacity.get("cpu_nodes") or [],
+                raise _invalid(f"No server {server}.", code="endpoint_not_found")
+            detail = _server_view(endpoint, payload["data"])
+            detail.update(_defined(version=doc["endpoint"].get("version")), **_guides(doc))
+            _remember_server(resolved, doc["endpoint"])
+            return {"ok": True, "server": detail,
+                    "nodes": [_node_view(node) for node in _server_resource_nodes(payload)]}
+        entry = doc["server_group"]
+        _remember(resolved, "group", group, entry["version"])
+        members = [{"server_id": item["id"], "host": item["host"], "port": item["port"],
+                    **({"has_guide": True} if item.get("has_guide") else {})}
+                   for item in doc.get("endpoints", [])]
+        return {"ok": True, **_guides(doc), "version": entry["version"],
+                "cwd": entry.get("workspace_path"), "description": entry.get("description"), "servers": members}
+    except BrokerClientError as exc:
+        return _refusal(exc)
+
+
+@mcp.tool(annotations=_ACTS)
+async def allocate(
+    task: Annotated[str | None, Field(min_length=1, max_length=255)] = None,
+    gpu_count: Count | None = None,
+    group: str | None = None,
+    server: str | None = None,
+    duration_seconds: Duration | None = None,
+    min_available_cpu_cores: Cores | None = None,
+    min_available_memory_mib: Memory | None = None,
+    action: Literal["acquire", "resume", "heartbeat", "resize"] = "acquire",
+    run: Run | None = None,
+    version: int | None = None,
+    authorized_once: bool = False,
+    project: ProjectName = None,
+    context: Context | None = None,
+) -> dict[str, Any]:
+    """Acquire for immediate use (task, default 1 GPU), resume or heartbeat by run, or resize by run, version and new total gpu_count."""
+
+    try:
+        if action == "acquire" and (not task or run is not None or version is not None):
+            raise _invalid("Acquire needs a task, without an existing run or version.")
+        acquire_options = _defined(task=task, duration_seconds=duration_seconds,
+                                   min_available_cpu_cores=min_available_cpu_cores,
+                                   min_available_memory_mib=min_available_memory_mib)
+        if action != "acquire" and (not run or acquire_options or authorized_once):
+            raise _invalid(f"{action} requires a run. Task and launch constraints apply only to acquire.")
+        if action == "resize" and (version is None or gpu_count is None):
+            raise _invalid("Resize requires the observed version and new total gpu_count.")
+        if action in {"heartbeat", "resume"} and any(x is not None for x in (version, gpu_count, group, server)):
+            raise _invalid(f"{action} takes only run and project.")
+        client, resolved = await _identity(context, project, tool="allocate")
+        target, doc = await _target(client, resolved, group, server)
+        body: dict[str, Any] = {"project": resolved, **target}
+        if action == "acquire":
+            body.update(acquire_options, gpu_count=gpu_count if gpu_count is not None else 1,
+                        authorized_once=authorized_once)
+            path = "/api/v2/leases"
+        else:
+            path = f"/api/v2/leases/{run}/{action}"
+            if action == "resize":
+                body.update(expected_epoch=version, gpu_count=gpu_count)
+        payload = await _post(client, path, body)
+        lease = payload["lease"]
+        answer = {
+            "ok": True, "run": lease["id"], "version": lease["resource_epoch"],
+            "existing": bool(payload.get("existing")), "servers": _cards_by_server(lease),
+            "heartbeat_within_seconds": payload.get("heartbeat_within_seconds"),
         }
-        answer.update(await _client_call(client, "get", "/api/v2/leases/mine", params={"project": resolved}))
+        for key in ("idle_reclaim_seconds", "changes", "removed_gpu_ids", "added_gpu_ids"):
+            if payload.get(key):
+                answer[key] = payload[key]
+        if payload.get("added_gpu_ids"):
+            answer["restart_required"] = True
+        if action != "heartbeat":
+            for endpoint in answer["servers"]:
+                # The claim is already committed. Never hide the run if a follow-up read fails.
+                try:
+                    if (doc.get("endpoint") or {}).get("id") == endpoint["server_id"]:
+                        selected = doc
+                    else:
+                        selected = await _directory(client, resolved, "server", endpoint["server_id"])
+                except BrokerClientError:
+                    endpoint["guide_unavailable"] = True
+                else:
+                    endpoint.update(_guides(selected))
+        if action == "acquire":
+            launch = ("Existing allocation. Check status(run=...) and the job log before starting anything. "
+                      "Do not launch a duplicate." if answer["existing"] else "Enter servers[] and start now.")
+            answer["next"] = (f"{launch} Use allocate(action='heartbeat',run=...) while running. "
+                              "Call release(run,version) when done or if the next run will not start soon.")
+            if answer.get("idle_reclaim_seconds"):
+                answer["next"] += (
+                    f" Keepalive reclaims idle cards after {answer['idle_reclaim_seconds'] // 60} min "
+                    "even with heartbeats."
+                )
         return answer
     except BrokerClientError as exc:
         return _refusal(exc)
 
 
 @mcp.tool(annotations=_ACTS)
-async def gpu_apply(
-    task: Annotated[str, Field(min_length=1, max_length=255, description="What this work is, stable across restarts")],
-    gpu_count: Annotated[int, Field(ge=1, le=1024, description=ROUTINE_GPU_COUNT_DESCRIPTION)] = 1,
-    server_group_id: Annotated[str | None, Field(description="A group from gpu_status(); required when its servers are grouped")] = None,
-    server_id: Annotated[str | None, Field(description="One server, only when the work must run there (its data or container lives there); narrows a group to it")] = None,
-    duration_seconds: Annotated[int | None, Field(ge=60, le=2592000, description="Required on clusters, whose jobs end at this limit")] = None,
-    min_available_cpu_cores: Annotated[float | None, Field(ge=0, le=4096, description="Require at least this many free CPU cores on the chosen host")] = None,
-    min_available_memory_mib: Annotated[int | None, Field(ge=0, le=16 * 1024 * 1024, description="Require at least this much free host RAM (MiB) on the chosen host")] = None,
-    change: Annotated[bool, Field(description="The count differs from what this task holds, on purpose")] = False,
-    take_over: Annotated[bool, Field(description="Take this task from a session that is gone")] = False,
-    project: Annotated[str | None, Field(description=_PROJECT_DESCRIPTION)] = None,
+async def queue(
+    jobs: Annotated[list[QueuedJob | JobReference], Field(min_length=1, max_length=200)],
+    action: Literal["submit", "replace", "reorder"] = "submit",
+    request_id: Annotated[str | None, Field(min_length=1, max_length=100, description="Stable across retries of the exact submit or replace batch")] = None,
+    authorized_once: bool = False,
+    project: ProjectName = None,
     context: Context | None = None,
 ) -> dict[str, Any]:
-    """Declare what a task needs, only once its GPU job is ready to start: cards that run nothing are kept from others. Returns its cards (model, VRAM), host resources, and how to enter them, or why not; nothing queues. Repeating is safe."""
-
+    """Queue unattended commands. Replace includes task, full new spec, run, attempt and version. Reorder takes just the ordered references of waiting jobs."""
     try:
-        client, resolved = await _identity(context, project, tool="gpu_apply")
-        body: dict[str, Any] = {
-            "project": resolved, "task": task, "duration_seconds": duration_seconds,
-            "gpu_count": gpu_count, "server_group_id": server_group_id, "server_id": server_id,
-            "change": change, "take_over": take_over,
+        client, resolved = await _identity(context, project, tool="queue")
+        batch: list[dict[str, Any]] = []
+        targets: dict[tuple[str | None, str | None], dict[str, Any]] = {}
+        for item in jobs:
+            if action == "reorder":
+                if not isinstance(item, JobReference) or request_id is not None or authorized_once or len(jobs) < 2:
+                    raise _invalid("Reorder requires at least two {run,attempt,version} references only.")
+                batch.append({"job_id": item.run, "attempt": item.attempt, "version": item.version})
+                continue
+            if not isinstance(item, QueuedJob):
+                raise _invalid("Each command needs a task and a command.")
+            ref = (item.run, item.attempt, item.version)
+            if action == "replace" and None in ref:
+                raise _invalid("Replace requires run, attempt and version from status.")
+            if action == "submit" and any(x is not None for x in ref):
+                raise _invalid("Use replace for an existing job.")
+            key = (item.group, item.server)
+            if key not in targets:
+                targets[key], _ = await _target(client, resolved, *key)
+            spec = item.model_dump(exclude={"group", "server", "run"}, exclude_none=True)
+            if item.run:
+                spec["job_id"] = item.run
+            batch.append({**spec, **targets[key]})
+        body: dict[str, Any] = {"project": resolved, "jobs": batch}
+        path = "/api/v2/jobs"
+        if action == "reorder":
+            path += "/reorder"
+        else:
+            body.update(replace=action == "replace", authorized_once=authorized_once)
+        options: dict[str, Any] = {}
+        if request_id is not None:
+            options["idempotency_key"] = hashlib.sha256(f"{resolved}:{request_id}".encode()).hexdigest()
+        payload = await _client_call(client, "post", path, body, **options)
+        answer = {
+            "ok": True, "jobs": [_job_view(job) for job in payload["jobs"]],
+            "next": "Check status(run=...) for delivery, progress and exit. Only offline_ready means the server can proceed offline.",
         }
-        if min_available_cpu_cores is not None:
-            body["min_available_cpu_cores"] = min_available_cpu_cores
-        if min_available_memory_mib is not None:
-            body["min_available_memory_mib"] = min_available_memory_mib
-        payload = await _post(client, "/api/v2/leases", body)
+        if payload.get("replaced"):
+            answer["replaced"] = payload["replaced"]
+        if payload.get("pending_replacements"):
+            answer["pending_replacements"] = payload["pending_replacements"]
+        if payload.get("existing_queued"):
+            answer["existing_queued"] = _runs(payload["existing_queued"])
+            answer["next"] += " Review existing_queued for stale commands before submitting more."
+        return answer
     except BrokerClientError as exc:
         return _refusal(exc)
-    lease = payload["lease"]
-    idle_reclaim = payload.get("idle_reclaim_seconds")
-    if isinstance(idle_reclaim, int) and idle_reclaim > 0:
-        minutes = max(1, idle_reclaim // 60)
-        next_step = (
-            f"Enter each server in servers[] and start the job now. This server has keepalive "
-            f"enabled: cards without a running process are reclaimed after {minutes} min "
-            f"(heartbeats do not hold idle cards). Call gpu_release(task, outcome) when it ends."
-        )
-    else:
-        next_step = (
-            "Enter each server in servers[] and start the job now. While it runs, call "
-            "gpu_status(task) within heartbeat_within_seconds; call gpu_release(task, outcome) "
-            "when it ends, or if the next run will not start soon."
-        )
-    answer = {
-        "ok": True,
-        "lease_id": lease["id"],
-        "existing": bool(payload.get("existing")),
-        "heartbeat_within_seconds": payload.get("heartbeat_within_seconds"),
-        "servers": _cards_by_server(lease),
-        "next": next_step,
-    }
-    if isinstance(idle_reclaim, int) and idle_reclaim > 0:
-        answer["idle_reclaim_seconds"] = idle_reclaim
-    if payload.get("added_gpu_ids"):
-        # A running process cannot see cards that were not there when it started.
-        answer["restart_required"] = True
-    return answer
-
-
-#: What an agent reads of a job: where it stands, not who filed it or how.
-JOB_VIEW_KEYS = (
-    "task", "state", "position", "waiting_for", "attempt", "server_id", "gpu_count", "max_gpus",
-    "expected_start", "started_at", "expected_end", "progress", "progress_label",
-    "ended_at", "exit_code", "end_reason", "log_path", "lease_id",
-)
-#: Additional spec details returned on single-job inspection (`gpu_status(task)`).
-JOB_SPEC_VIEW_KEYS = ("command", "cwd", "duration_seconds", "after", "retries")
-
-
-def _job_view(job: dict[str, Any], *, include_spec: bool = False) -> dict[str, Any]:
-    keys = (*JOB_VIEW_KEYS, *JOB_SPEC_VIEW_KEYS) if include_spec else JOB_VIEW_KEYS
-    view = {key: job[key] for key in keys if key in job and (job[key] is not None or key == "ended_at")}
-    # A first attempt, zero retries, and empty dependency lists say nothing.
-    if view.get("attempt") == 1:
-        view.pop("attempt")
-    if not view.get("waiting_for"):
-        view.pop("waiting_for", None)
-    if not view.get("after"):
-        view.pop("after", None)
-    if view.get("retries") == 0:
-        view.pop("retries", None)
-    return view
-
-
-@mcp.tool(annotations=_ACTS)
-async def gpu_queue(
-    jobs: Annotated[list[JobSpec], Field(min_length=1, max_length=200, description="Runs to queue, in order")],
-    replace: Annotated[bool, Field(description="Update matching queued jobs of this project in place, keeping their queue position (never stops running jobs)")] = False,
-    project: Annotated[str | None, Field(description=_PROJECT_DESCRIPTION)] = None,
-    context: Context | None = None,
-) -> dict[str, Any]:
-    """Hand over commands to run unattended: each starts when its cards are free and returns them when it exits. Set replace=True to update queued jobs in place."""
-
-    try:
-        client, resolved = await _identity(context, project, tool="gpu_queue")
-        body: dict[str, Any] = {
-            "project": resolved,
-            "jobs": [job.model_dump(exclude_none=True) for job in jobs],
-        }
-        if replace:
-            body["replace"] = True
-        payload = await _client_call(client, "post", "/api/v2/jobs", body)
-    except BrokerClientError as exc:
-        return _refusal(exc)
-    existing_queued = payload.get("existing_queued") or []
-    next_hint = (
-        "Nothing to watch: gpu_status() lists your queue, gpu_status(task) shows one job, "
-        "gpu_queue(..., replace=True) updates a queued job in place, gpu_release(task) cancels or stops it."
-    )
-    if existing_queued:
-        next_hint = (
-            "Review existing_queued: earlier queued jobs for this project are still waiting — "
-            "update stale ones with gpu_queue(..., replace=True) or cancel superseded ones with gpu_release(task). "
-            + next_hint
-        )
-    answer: dict[str, Any] = {
-        "ok": True,
-        "jobs": [_job_view(job) for job in payload["jobs"]],
-        "next": next_hint,
-    }
-    if payload.get("replaced"):
-        answer["replaced"] = payload["replaced"]
-    if existing_queued:
-        answer["existing_queued"] = existing_queued
-    return answer
 
 
 @mcp.tool(annotations=_RETURNS)
-async def gpu_release(
-    task: Annotated[str | None, Field(description="The task name you applied or queued with")] = None,
-    lease_id: Annotated[str | None, Field(description="From gpu_status(): your task's, or an abandoned one's")] = None,
-    gpu_ids: Annotated[list[str] | None, Field(description="Return only these cards; omit to end the task")] = None,
+async def release(
+    run: Run,
+    version: Annotated[int | None, Field(ge=0)] = None,
+    gpu_ids: Annotated[list[str] | None, Field(min_length=1)] = None,
     outcome: Literal["completed", "failed", "abandoned", "cancelled"] = "completed",
-    project: Annotated[str | None, Field(description=_PROJECT_DESCRIPTION)] = None,
+    project: ProjectName = None,
     context: Context | None = None,
 ) -> dict[str, Any]:
-    """Return a task's cards: all when it ends or fails, or some when they have no work left."""
-
-    name = task or lease_id
-    if name is None:
-        return {"ok": False, "error": {
-            "code": "task_required", "message": "Name the task, or pass a lease_id from gpu_status().",
-            "retryable": False, "next": {"tool": "gpu_status", "args": {}},
-        }}
+    """Return verified idle cards only. Pass the run and version, optionally a subset of gpu_ids. Never signals a process or cancels a job."""
     try:
-        client, resolved = await _identity(context, project, tool="gpu_release")
+        client, resolved = await _identity(context, project, tool="release")
         try:
-            view = await _task_view(client, resolved, name)
+            view = await _task_view(client, resolved, None, run)
         except BrokerClientError as exc:
-            if exc.code != "lease_forbidden":
+            if exc.code != "lease_forbidden" or gpu_ids is not None:
                 raise
-            return await _release_abandoned(client, resolved, name)
+            return await _release_abandoned(client, resolved, run)
         if "job" in view:
-            # A queued job: drop it from the queue, or have its command stopped.
-            if view["job"]["ended_at"] is not None:
-                return {"ok": True, "job": _job_view(view["job"]), "ended": True}
-            payload = await _client_call(client, "post", "/api/v2/jobs/cancel", {"project": resolved, "task": name})
-            return {"ok": True, "job": _job_view(payload["job"])}
-        lease_id = view["lease_id"]
+            raise _invalid("Queued jobs return cards on exit. Use task_control for explicit cancellation.", code="task_is_job")
         if "ended" in view:
-            return {"ok": True, "lease_id": lease_id, "ended": True}
-        if gpu_ids:
-            try:
-                payload = await _client_call(
-                    client, "post", f"/api/v2/leases/{lease_id}/resize", {"remove_gpu_ids": gpu_ids}
-                )
-                return {
-                    "ok": True,
-                    "lease_id": lease_id,
-                    "removed": payload["removed_gpu_ids"],
-                    "servers": _cards_by_server(payload["lease"]),
-                }
-            except BrokerClientError as exc:
-                # Every card it holds: that is the task ending.
-                if exc.code != "use_release":
-                    raise
-        lease_outcome = "abandoned" if outcome == "cancelled" else outcome
-        await _client_call(client, "post", f"/api/v2/leases/{lease_id}/release", {"outcome": lease_outcome})
+            return {"ok": True, "run": run, "ended": True}
+        if version is None:
+            raise _invalid("Read status(run=...) and pass the observed version.", code="version_required")
+        payload = await _client_call(client, "post", f"/api/v2/leases/{run}/release", _defined(
+            project=resolved, expected_epoch=version, outcome=outcome, gpu_ids=gpu_ids))
+        answer: dict[str, Any] = {"ok": True, "run": run, "ended": payload["ended"]}
+        if payload.get("removed_gpu_ids"):
+            answer["removed"] = payload["removed_gpu_ids"]
+        if not answer["ended"]:
+            answer["servers"] = _cards_by_server(payload["lease"])
+            answer["version"] = payload["lease"]["resource_epoch"]
+        return answer
+    except BrokerClientError as exc:
+        return _refusal(exc, run=run)
+
+
+@mcp.tool(annotations=_CONTROL)
+async def task_control(
+    action: Literal["cancel_waiting", "stop_running"],
+    run: Run,
+    version: str | int,
+    attempt: Annotated[int | None, Field(ge=1)] = None,
+    project: ProjectName = None,
+    context: Context | None = None,
+) -> dict[str, Any]:
+    """Act on one observed run only. Queued commands require attempt. For interactive stops first inspect status(run=...) in this client. Never convert cancel_waiting to stop_running."""
+    try:
+        client, resolved = await _identity(context, project, tool="task_control")
+        view = await _task_view(client, resolved, None, run)
+        if "job" in view:
+            if attempt is None or not isinstance(version, str):
+                raise _invalid("Copy the queued job's attempt and version from status.")
+            payload = await _client_call(client, "post", "/api/v2/jobs/cancel", {
+                "project": resolved, "task": view["job"]["task"], "job_id": run,
+                "version": version, "attempt": attempt, "action": action,
+            })
+            return {"ok": True, "job": _job_view(payload["job"])}
+        if action != "stop_running" or attempt is not None or not isinstance(version, int):
+            raise _invalid("An interactive run takes stop_running and its numeric version only.")
+        # An observation made while executing the stop cannot authorize it.
+        # Process identities can change without any change to the assigned cards.
+        keys = _session_state.get("processes", {}).get((resolved, run, version))
+        if keys is None:
+            raise _invalid("Inspect status(run=...) in this client before confirming a stop.",
+                           code="version_required")
+        payload = await _client_call(client, "post", f"/api/v2/leases/{run}/stop", {
+            "project": resolved, "expected_epoch": version, "expected_process_keys": keys,
+        })
+        return {"ok": True, "run": run, "ended": payload["ended"],
+                "stopped_processes": payload.get("stopped_processes", [])}
+    except BrokerClientError as exc:
+        return _refusal(exc, run=run)
+
+
+async def _mutation(client: Any, method: str, path: str, body: dict[str, Any]) -> dict[str, Any]:
+    arguments = {"params": body} if method == "DELETE" else {"json_body": body}
+    return await _client_call(client, "request", method, path,
+                              idempotency_key=secrets.token_hex(16), **arguments)
+
+
+def _check_options(action: str, options: dict[str, Any], allowed: set[str]) -> None:
+    if extra := options.keys() - allowed:
+        raise _invalid(f"{action} does not accept {', '.join(sorted(extra))}.")
+
+
+class Keepalive(_Input):
+    """Target percentages. Omitted targets keep their configured values."""
+
+    enabled: bool
+    target_utilization_pct: int | None = None
+    target_gpu_memory_pct: int | None = None
+    target_cpu_pct: int | None = None
+    target_memory_pct: int | None = None
+
+
+@mcp.tool(annotations=_CONTROL)
+async def server(
+    action: Literal["add", "verify", "trust", "update", "keepalive", "remove"],
+    server: Annotated[str | None, Field(description="Existing name, host:port or SSH destination")] = None,
+    ssh: Annotated[str | None, Field(description="For add, e.g. ssh -p 7212 gpu@node.lab.test")] = None,
+    group: str | None = None,
+    cwd: str | None = None,
+    inherit_cwd: bool = False,
+    alias: str | None = None,
+    ssh_user: Annotated[str | None, Field(description="Update only. Change the login account and invalidate prior observations.")] = None,
+    profile: str | None = None,
+    guide: Guide | None = None,
+    host_key: HostKey | None = None,
+    keepalive: Keepalive | None = None,
+    version: str | None = None,
+    project: ProjectName = None,
+    context: Context | None = None,
+) -> dict[str, Any]:
+    """Manage a host on explicit instructions. Add inherits group cwd. Registration can succeed before observation.verified becomes true. Verify collects once. Trust requires user approval of host_key. Update can move groups. Remove only unregisters."""
+    try:
+        fields = {"group", "cwd", "alias", "profile", "guide"}
+        allowed = {
+            "add": fields | {"ssh"}, "update": fields | {"inherit_cwd", "ssh_user"},
+            "trust": {"host_key"}, "verify": set(), "keepalive": {"keepalive"}, "remove": set(),
+        }
+        options = _defined(ssh=ssh, ssh_user=ssh_user, group=group, cwd=cwd, alias=alias, profile=profile, guide=guide,
+                           host_key=host_key, keepalive=keepalive, inherit_cwd=inherit_cwd or None)
+        _check_options(action, options, allowed[action])
+        if action == "add":
+            if not ssh or server is not None or version is not None:
+                raise _invalid("Add requires ssh. Use server for existing hosts.")
+        elif not server:
+            raise _invalid(f"{action} needs an existing server.")
+        if action == "trust" and host_key is None:
+            raise _invalid("Ask the user to verify host_key from add or verify before trust.")
+        if action == "keepalive" and keepalive is None:
+            raise _invalid("Supply keepalive with enabled and optional target percentages.")
+        if cwd is not None and inherit_cwd:
+            raise _invalid("Choose cwd or inherit_cwd.")
+        if action == "update" and not options:
+            raise _invalid("Provide the fields to change.")
+        client, resolved = await _identity(context, project, tool="server")
+        path = "/api/v2/endpoints"
+        body = _defined(ssh=ssh, ssh_user=ssh_user, ssh_alias=alias, observation_profile=profile, workspace_path_override=cwd)
+        if guide is not None:
+            body["guide"] = guide.model_dump(exclude_unset=True)
+        if inherit_cwd:
+            body["workspace_path_override"] = None
+        if group is not None:
+            target, _ = await _target(client, resolved, group, None)
+            body.update(target)
+        method = "POST"
+        if server is not None:
+            doc = await _directory(client, resolved, "server", server,
+                                   writing=action != "verify", version=version)
+            item = doc["endpoint"]
+            path += "/" + item["id"]
+            if action == "update":
+                method = "PATCH"
+                body["expected_version"] = item["version"]
+            elif action == "remove":
+                method = "DELETE"
+                body["expected_version"] = item["version"]
+            elif action == "keepalive" and keepalive:
+                path += "/keepalive"
+                body.update(keepalive.model_dump(exclude_none=True), expected_version=item["version"])
+                for target_key in Keepalive.model_fields.keys() - {"enabled"}:
+                    body.setdefault(target_key, item[f"keepalive_{target_key}"])
+            elif action == "trust" and host_key:
+                path += "/trust"
+                body.update(host_key.model_dump(include={"host", "port", "fingerprint", "confirmation"}))
+            else:
+                path += "/verify"
+            if group is None:
+                group = (doc.get("server_group") or {}).get("display_name")
+        result = await _mutation(client, method, path, body)
+        if action == "remove":
+            return {"ok": True, "removed": server}
+        if action == "keepalive":
+            _remember_server(resolved, {**item, "version": result["version"]})
+            return {"ok": True, **result}
+        endpoint = result["endpoint"]
+        _remember_server(resolved, endpoint)
+        answer = _defined(ok=True, server=endpoint["id"], version=endpoint["version"], group=group,
+                          ssh=_routine_ssh(endpoint), cwd=endpoint.get("workspace_path"),
+                          registered=result.get("registered"), changed=result.get("changed"),
+                          observation=result.get("observation"), host_key_error=result.get("host_key_error"))
+        if result.get("host_key"):
+            answer["host_key"] = result["host_key"]
+            answer["next"] = {"human": "Verify this host, port and fingerprint before trust. Registration is saved."}
+        elif result.get("host_key_error"):
+            answer["next"] = {"human": "Review the host key error before attempting verification again."}
+        elif ((result.get("observation") or {}).get("verified") is False
+              or action == "update" and (ssh_user or profile)):
+            answer["next"] = {"tool": "server", "args": {"action": "verify", "server": endpoint["id"]}}
+        return answer
     except BrokerClientError as exc:
         return _refusal(exc)
-    return {"ok": True, "lease_id": lease_id, "ended": True}
 
 
+@mcp.tool(annotations=_CONTROL)
+async def group(
+    action: Literal["create", "update", "rename", "remove"],
+    group: str,
+    new_name: str | None = None,
+    cwd: str | None = None,
+    description: Annotated[str | None, Field(
+        max_length=1000, description="One short sentence for people in the App. Omit to preserve, empty string to clear.",
+    )] = None,
+    guide: Guide | None = None,
+    version: str | None = None,
+    project: ProjectName = None,
+    context: Context | None = None,
+) -> dict[str, Any]:
+    """Manage the current unique group name. Create requires cwd. Update shared facts by topic. Rename preserves tasks. Only empty groups may be removed."""
+    try:
+        values = _defined(new_name=new_name, cwd=cwd, description=description, guide=guide, version=version)
+        _check_options(action, values, {"create": {"cwd", "description", "guide"}, "rename": {"new_name", "version"},
+                                       "update": {"cwd", "description", "guide", "version"}, "remove": {"version"}}[action])
+        if action == "create" and not cwd:
+            raise _invalid("Create requires an absolute cwd.")
+        if action == "rename" and not new_name:
+            raise _invalid("Rename requires new_name.")
+        if action == "update" and not (cwd or guide or description is not None):
+            raise _invalid("Provide cwd, description or a guide topic to update.")
+        client, resolved = await _identity(context, project, tool="group")
+        path = "/api/v2/server-groups"
+        body = _defined(workspace_path=cwd, display_name=new_name)
+        if description is not None:
+            if description and not description.strip():
+                raise _invalid("Supply visible text or an empty string to clear the description.")
+            body["description"] = description or None
+        if guide is not None:
+            body["guide"] = guide.model_dump(exclude_unset=True)
+        if action == "create":
+            method = "POST"
+            body["display_name"] = group
+        else:
+            doc = await _directory(client, resolved, "group", group, writing=True, version=version)
+            item = doc["server_group"]
+            method = "DELETE" if action == "remove" else "PATCH"
+            path += "/" + item["id"]
+            body["expected_version"] = item["version"]
+        result = await _mutation(client, method, path, body)
+        if action == "remove":
+            return {"ok": True, "removed": group}
+        row = result["server_group"]
+        _remember(resolved, "group", row["display_name"], row["version"])
+        return {"ok": True, "group": row["display_name"], "version": row["version"],
+                "cwd": row.get("workspace_path"), "description": row.get("description"), "changed": result["changed"]}
+    except BrokerClientError as exc:
+        return _refusal(exc)
+
+
+@mcp.tool(annotations=_CONTROL)
+async def project(
+    action: Literal["set", "clear"],
+    project: str,
+    revision: Annotated[int, Field(ge=0, description="Observed delegation revision, 0 if none")],
+    groups: list[str] | None = None,
+    max_gpus: Annotated[int | None, Field(ge=1)] = None,
+    allow_queue: bool = False,
+    expires_at: Annotated[str | None, Field(description="ISO 8601 with time zone")] = None,
+    context: Context | None = None,
+) -> dict[str, Any]:
+    """Set or clear one project-wide delegation only on explicit user instructions. Read status(project=...) first. Never raise your own limits."""
+    try:
+        if action == "clear" and (groups is not None or max_gpus is not None or allow_queue or expires_at):
+            raise _invalid("Clear only takes project and revision.")
+        if action == "set" and (not groups or not max_gpus):
+            raise _invalid("Set requires groups and max_gpus.")
+        client, resolved = await _identity(context, project, tool="project")
+        body = _defined(action=action, project=resolved, expected_revision=revision,
+                        groups=groups, max_gpus=max_gpus, allow_queue=allow_queue, expires_at=expires_at)
+        if groups:
+            versions = {}
+            for name in groups:
+                doc = await _directory(client, resolved, "group", name, writing=True)
+                versions[doc["server_group"]["display_name"]] = doc["server_group"]["version"]
+            body["groups"] = [_selector("group", name) for name in groups]
+            body["group_versions"] = versions
+        result = await _client_call(client, "post", "/api/v2/projects", body)
+        return {"ok": True, "delegation": _delegation(result)}
+    except BrokerClientError as exc:
+        return _refusal(exc)
 async def _release_abandoned(client: Any, project: str, lease_id: str) -> dict[str, Any]:
     """Another project's task, freed only on proof that nobody is using it.
 
-    gpu_status() lists it under abandoned; each of its servers is collected
+    status() lists it under abandoned; each of its servers is collected
     again and must show its cards empty before the task is let go, the same
     release a person makes in the App.
     """
@@ -1369,10 +1760,18 @@ async def _release_abandoned(client: Any, project: str, lease_id: str) -> dict[s
             client, "post", f"/api/v2/endpoints/{server}/leases/{lease_id}/release-empty", {},
             idempotency_key=secrets.token_hex(16), timeout=CONTROL_PLANE_CLAIM_TIMEOUT_SECONDS,
         )
-    return {"ok": True, "lease_id": lease_id, "ended": True, "left_by": left["project"]}
+    return {"ok": True, "run": lease_id, "ended": True, "left_by": left["project"]}
 
 
-ROUTINE_MCP_TOOL_NAMES = ("gpu_status", "gpu_apply", "gpu_queue", "gpu_release")
+ROUTINE_MCP_TOOL_NAMES = tuple(tool.name for tool in AGENT_TOOLS)
+
+# FastMCP's generated argument model otherwise discards unknown top-level keys.
+# Dropping a misspelled host or group constraint could allocate on another host.
+for _tool in mcp._tool_manager.list_tools():
+    _arguments = _tool.fn_metadata.arg_model
+    _arguments.model_config.update(extra="forbid", hide_input_in_errors=True)
+    _arguments.model_rebuild(force=True)
+    _tool.parameters = _arguments.model_json_schema(by_alias=True)
 
 
 def main() -> None:

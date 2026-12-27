@@ -146,6 +146,7 @@ public final class BrokerStore: ObservableObject {
     @Published public private(set) var mutatingEndpointIDs: Set<String> = []
     @Published public private(set) var releasingLeaseIDs: Set<String> = []
     @Published public private(set) var cancellingJobIDs: Set<String> = []
+    private var pendingJobFeedback: (feedbackID: UUID, jobID: String)?
     @Published public private(set) var endpointTelemetryHistory: [String: EndpointTelemetryHistory] = [:]
     @Published public private(set) var endpointTelemetryHistoryLoading: Set<String> = []
     @Published public private(set) var endpointTelemetryHistoryErrors: [String: String] = [:]
@@ -517,7 +518,6 @@ public final class BrokerStore: ObservableObject {
                 return
             }
             self.collectorSettings = settings
-            self.notice = "数据采集间隔已设为 \(settings.intervalSeconds) 秒。"
             self.errorMessage = nil
             self.reload()
             completion(true, nil)
@@ -557,67 +557,128 @@ public final class BrokerStore: ObservableObject {
         }
     }
 
-    public func addEndpoint(_ draft: EndpointDraft, completion: @escaping @MainActor @Sendable (Bool, String?) -> Void) {
-        guard allowsMutations else {
-            let message = mutationUnavailableMessage
-            errorMessage = message
-            completion(false, message)
+    func addEndpoint(
+        _ draft: EndpointDraft,
+        completion: @escaping @MainActor @Sendable (RegistrationOutcome?, String?) -> Void
+    ) {
+        var payload = Self.endpointCreatePayload(draft)
+        payload["group_version"] = draft.serverGroupID.flatMap { snapshot.serverGroup(id: $0)?.version }
+        performObservation(path: "api/v2/endpoints", payload: payload, id: nil, completion: completion)
+    }
+
+    func pendingHostKey(for endpoint: EndpointRecord) async -> HostKey? {
+        guard endpoint.monitorErrorCode == "host_key_rejected",
+              let version = endpoint.version,
+              let reply = await requestJSON(path: "api/v2/endpoints/\(endpoint.id)/host-key"),
+              reply.string("version") == version,
+              let raw = reply["host_key"] as? [String: Any], let key = HostKey(raw),
+              key.host == endpoint.host, key.port == endpoint.port else { return nil }
+        return key
+    }
+
+    func verifyEndpoint(
+        id: String, trusting key: HostKey? = nil,
+        completion: @escaping @MainActor @Sendable (RegistrationOutcome?, String?) -> Void
+    ) {
+        guard mutatingEndpointIDs.insert(id).inserted else {
+            completion(nil, "这台服务器正在更新，请稍候。")
             return
         }
-        // Registration observes the host once before it answers, so the
-        // outcome is known here rather than "正在确认状态" and a red row a
-        // minute later.
-        performMutationWithPayload(
-            path: "api/v2/endpoints",
-            payload: Self.endpointCreatePayload(draft)
-        ) { [weak self] payload, error in
-            guard let self else { return }
-            if let error {
-                completion(false, error)
-                return
-            }
-            let outcome = Self.registrationOutcome(id: draft.id, payload: payload)
-            self.feedback = Feedback(outcome.reachable ? .success : .refused, outcome.message)
-            self.reload()
-            completion(true, nil)
+        let action = key == nil ? "verify" : "trust"
+        performObservation(path: "api/v2/endpoints/\(id)/\(action)", payload: key?.payload ?? [:], id: id) { [weak self] result, error in
+            self?.mutatingEndpointIDs.remove(id)
+            completion(result, error)
         }
     }
 
-    struct RegistrationOutcome {
+    private func performObservation(
+        path: String, payload: [String: Any], id: String?,
+        completion: @escaping @MainActor @Sendable (RegistrationOutcome?, String?) -> Void
+    ) {
+        performMutationWithPayload(path: path, payload: payload) { [weak self] result, error in
+            guard let self else { return }
+            defer { self.reload() }
+            if let error {
+                completion(nil, error)
+                return
+            }
+            guard let endpoint = result?["endpoint"] as? [String: Any],
+                  let endpointID = endpoint.string("id"), !endpointID.isEmpty,
+                  id == nil || id == endpointID else {
+                completion(nil, "尚未确认登记结果，请刷新查看。")
+                return
+            }
+            let outcome = Self.registrationOutcome(id: endpointID, payload: result)
+            self.errorMessage = nil
+            if outcome.reachable {
+                self.feedback = Feedback(.success, outcome.message)
+            }
+            completion(outcome, nil)
+        }
+    }
+
+    struct HostKey: Sendable, Equatable {
+        let host: String
+        let port: Int
+        let algorithm: String
+        let fingerprint: String
+        let confirmation: String
+        let replacing: Bool
+
+        init?(_ raw: [String: Any]) {
+            guard let host = raw.string("host"), let port = raw.optionalInt("port"),
+                  let algorithm = raw.string("algorithm"),
+                  let fingerprint = raw.string("fingerprint"), fingerprint.hasPrefix("SHA256:"),
+                  let confirmation = raw.string("confirmation"), !confirmation.isEmpty else { return nil }
+            self.host = host
+            self.port = port
+            self.algorithm = algorithm
+            self.fingerprint = fingerprint
+            self.confirmation = confirmation
+            self.replacing = raw.bool("replacing", default: false)
+        }
+
+        var address: String {
+            // This is an SSH address, so the port must never use grouping separators.
+            let name = host.contains(":") ? "[\(host)]" : host
+            return "\(name):\(port)"
+        }
+
+        var payload: [String: Any] {
+            ["host": host, "port": port, "fingerprint": fingerprint, "confirmation": confirmation]
+        }
+    }
+
+    struct RegistrationOutcome: Sendable {
+        let id: String
         let reachable: Bool
         let message: String
+        let hostKey: HostKey?
     }
 
     static func registrationOutcome(id: String, payload: [String: Any]?) -> RegistrationOutcome {
         let observation = payload?["observation"] as? [String: Any]
-        guard let observation else {
-            return RegistrationOutcome(reachable: true, message: "已添加服务器 \(id)，正在确认状态。")
+        let observed = observation?.bool("verified", default: false) == true
+        let count = observation?.int("gpu_count") ?? 0
+        let key = (payload?["host_key"] as? [String: Any]).flatMap(HostKey.init)
+        let message: String
+        if !observed, let issue = payload?["host_key_error"] as? [String: Any] {
+            message = issue.string("code") == "host_key_conflict"
+                ? "本机密钥记录存在冲突，请让 Agent 协助核对。"
+                : "暂时无法读取主机指纹，请稍后重试。"
+        } else if !observed {
+            let reason = EndpointRecord.causeText(for: observation?.string("error_code"))
+            message = key == nil ? (reason ?? "还没有连上服务器，请稍后重试。")
+                : (key?.replacing == true ? "主机指纹已变更，请重新核对。" : "等待核对主机指纹。")
+        } else if count > 0 {
+            let available = observation?.optionalInt("available_gpu_count")
+            message = "已连上服务器，发现 \(count) 张 GPU" + (available.map { "，可申请 \($0) 张。" } ?? "。")
+        } else if observation?.string("resource_kind") == "cpu_only" {
+            message = "已连上服务器，识别为纯 CPU 节点。"
+        } else {
+            message = "已连接，暂未发现 GPU。请让 Agent 核对观测方式。"
         }
-        let observed = observation["observed"] as? Bool ?? false
-        let gpuCount = observation["gpu_count"] as? Int ?? 0
-        if !observed {
-            let reason = (observation["error"] as? String) ?? "未收到采集结果"
-            return RegistrationOutcome(
-                reachable: false,
-                message: "已添加服务器 \(id)，但还没有连上：\(reason)"
-            )
-        }
-        if gpuCount == 0 {
-            if (observation["resource_kind"] as? String) == "cpu_only" {
-                return RegistrationOutcome(
-                    reachable: true,
-                    message: "已添加服务器 \(id)，已连上并识别为纯 CPU 节点。"
-                )
-            }
-            return RegistrationOutcome(
-                reachable: true,
-                message: "已添加服务器 \(id)，已连上但没有发现 GPU，请确认观测方式是否选对。"
-            )
-        }
-        return RegistrationOutcome(
-            reachable: true,
-            message: "已添加服务器 \(id)，已连上并发现 \(gpuCount) 张 GPU。"
-        )
+        return RegistrationOutcome(id: id, reachable: observed, message: message, hostKey: observed ? nil : key)
     }
 
     public func clearEmptyConflictedLease(
@@ -732,6 +793,7 @@ public final class BrokerStore: ObservableObject {
         performMutationWithPayload(
             path: "api/v2/endpoints/\(endpoint.id)",
             method: "DELETE",
+            expectedVersion: endpoint.version,
             payload: [:]
         ) { [weak self] _, error in
             guard let self else { return }
@@ -760,7 +822,7 @@ public final class BrokerStore: ObservableObject {
             endpoint,
             path: "api/v2/endpoints/\(endpoint.id)",
             method: "PATCH",
-            payload: Self.endpointUpdatePayload(draft),
+            payload: Self.endpointUpdatePayload(draft, version: endpoint.version, groupVersion: draft.serverGroupID.flatMap { snapshot.serverGroup(id: $0)?.version }),
             successMessage: "已更新服务器设置，正在确认状态。",
             completion: completion
         )
@@ -808,7 +870,7 @@ public final class BrokerStore: ObservableObject {
         performMutationWithPayload(
             path: "api/v2/endpoints/\(move.endpoint.id)",
             method: "PATCH",
-            payload: Self.endpointUpdatePayload(move.draft)
+            payload: Self.endpointUpdatePayload(move.draft, version: move.endpoint.version, groupVersion: move.groupVersion)
         ) { [weak self] _, error in
             guard let self else { return }
             self.mutatingEndpointIDs.remove(move.endpoint.id)
@@ -829,12 +891,15 @@ public final class BrokerStore: ObservableObject {
             completion(false, message)
             return
         }
+        var keepalivePayload: [String: Any] = ["enabled": enabled]
+        keepalivePayload.merge(targets.payload) { _, target in target }
+        keepalivePayload["expected_version"] = endpoint.version
         let changed = KeepaliveTarget.allCases.filter { targets[$0] != endpoint.keepalive.targets[$0] }
         performEndpointMutation(
             endpoint,
             path: "api/v2/endpoints/\(endpoint.id)/keepalive",
             method: "POST",
-            payload: (["enabled": enabled] as [String: Any]).merging(targets.payload) { _, target in target },
+            payload: keepalivePayload,
             successMessage: changed.isEmpty
                 ? (enabled
                     ? (endpoint.keepalive.isEnabled && endpoint.keepalive.cooldownRemainingSeconds > 0
@@ -848,60 +913,50 @@ public final class BrokerStore: ObservableObject {
         )
     }
 
-    public func createServerGroup(
+    public func saveServerGroup(
         _ draft: ServerGroupDraft,
-        completion: @escaping @MainActor @Sendable (Bool, String?) -> Void
+        editing group: ServerGroupRecord?,
+        completion: @escaping @MainActor @Sendable (ServerGroupRecord?, String?) -> Void
     ) {
+        let action = group == nil ? "创建服务器分组" : "更新服务器分组"
         guard supportsServerGroupCRUD else {
-            let message = endpointCompatibilityMessage("创建服务器分组", capability: "server_group_crud")
+            let message = endpointCompatibilityMessage(action, capability: "server_group_crud")
             errorMessage = message
-            completion(false, message)
+            completion(nil, message)
             return
         }
-        performMutation(
-            path: "api/v2/server-groups",
-            payload: [
-                "id": draft.id,
-                "display_name": draft.displayName,
-                "workspace_path": draft.workspacePath,
-                "environment_notes": draft.environmentNotes,
-                "description": draft.description,
-            ],
-            successMessage: "已创建分组 \(draft.displayName)。",
-            completion: completion
-        )
-    }
-
-    public func updateServerGroup(
-        _ group: ServerGroupRecord,
-        draft: ServerGroupUpdateDraft,
-        completion: @escaping @MainActor @Sendable (Bool, String?) -> Void
-    ) {
-        guard supportsServerGroupCRUD else {
-            let message = endpointCompatibilityMessage("更新服务器分组", capability: "server_group_crud")
-            errorMessage = message
-            completion(false, message)
-            return
-        }
-        performMutationWithPayload(
-            path: "api/v2/server-groups/\(group.id)",
-            method: "PATCH",
-            payload: [
-                "display_name": draft.displayName,
-                "workspace_path": draft.workspacePath,
-                "environment_notes": draft.environmentNotes,
-                "description": draft.description,
-            ]
-        ) { [weak self] _, error in
-            guard let self else { return }
-            if let error {
-                completion(false, error)
+        var payload: [String: Any] = [
+            "display_name": draft.displayName,
+            "workspace_path": draft.workspacePath,
+            "description": draft.description,
+        ]
+        if let group {
+            guard let version = group.version else {
+                completion(nil, "请先刷新分组，再重新打开编辑。")
                 return
             }
-            self.notice = "已更新分组 \(draft.displayName)。"
+            payload["expected_version"] = version
+        }
+        performMutationWithPayload(
+            path: "api/v2/server-groups" + (group.map { "/\($0.id)" } ?? ""),
+            method: group == nil ? "POST" : "PATCH",
+            payload: payload
+        ) { [weak self] result, error in
+            guard let self else { return }
+            defer { self.reload() }
+            if let error {
+                completion(nil, error)
+                return
+            }
+            guard let raw = result?["server_group"] as? [String: Any],
+                  let saved = ServerGroupRecord(raw: raw),
+                  saved.version != nil, group == nil || saved.id == group?.id else {
+                completion(nil, "尚未确认分组的保存结果。请刷新后再调整成员。")
+                return
+            }
+            self.notice = group == nil ? "已创建分组 \(saved.displayName)。" : "已更新分组 \(saved.displayName)。"
             self.errorMessage = nil
-            self.reload()
-            completion(true, nil)
+            completion(saved, nil)
         }
     }
 
@@ -918,6 +973,7 @@ public final class BrokerStore: ObservableObject {
         performMutationWithPayload(
             path: "api/v2/server-groups/\(group.id)",
             method: "DELETE",
+            expectedVersion: group.version,
             payload: [:]
         ) { [weak self] _, error in
             guard let self else { return }
@@ -934,7 +990,6 @@ public final class BrokerStore: ObservableObject {
 
     static func endpointCreatePayload(_ draft: EndpointDraft) -> [String: Any] {
         var payload: [String: Any] = [
-            "id": draft.id,
             "host": draft.host,
             "port": draft.port,
             "ssh_user": draft.sshUser,
@@ -954,11 +1009,13 @@ public final class BrokerStore: ObservableObject {
         return payload
     }
 
-    static func endpointUpdatePayload(_ draft: EndpointUpdateDraft) -> [String: Any] {
+    static func endpointUpdatePayload(_ draft: EndpointUpdateDraft, version: String?, groupVersion: String?) -> [String: Any] {
         var payload: [String: Any] = [
             "ssh_user": draft.sshUser,
             "observation_profile": draft.observationProfile,
         ]
+        payload["expected_version"] = version
+        payload["group_version"] = groupVersion
         if let serverGroupID = draft.serverGroupID {
             payload["server_group_id"] = serverGroupID
             payload["workspace_path_override"] = draft.workspacePathOverride ?? NSNull()
@@ -1017,7 +1074,7 @@ public final class BrokerStore: ObservableObject {
         return error["code"] as? String
     }
 
-    public func releaseLease(_ lease: LeaseRecord, completion: @escaping @MainActor @Sendable (Bool, String?) -> Void) {
+    public func releaseLease(_ lease: LeaseRecord, confirmedProcesses: [GPUProcessRecord], completion: @escaping @MainActor @Sendable (Bool, String?) -> Void) {
         guard supportsOperatorLeaseRelease else {
             let message = "当前本机服务版本不支持人工归还其他 Agent 的租约，请先升级并重启 ServerPilot。"
             errorMessage = message
@@ -1040,7 +1097,18 @@ public final class BrokerStore: ObservableObject {
             completion(false, message)
             return
         }
-        guard let body = try? JSONSerialization.data(withJSONObject: ["reason": "desktop release"]) else {
+        guard let epoch = lease.resourceEpoch else {
+            let message = "尚未确认任务所用的卡，请刷新后再归还。"
+            errorMessage = message
+            completion(false, message)
+            return
+        }
+        let requestBody: [String: Any] = [
+            "reason": "desktop release",
+            "expected_epoch": epoch,
+            "expected_process_keys": Set(confirmedProcesses.map(\.id)).sorted(),
+        ]
+        guard let body = try? JSONSerialization.data(withJSONObject: requestBody) else {
             let message = "无法编码归还请求。"
             errorMessage = message
             completion(false, message)
@@ -1062,7 +1130,7 @@ public final class BrokerStore: ObservableObject {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(actorID, forHTTPHeaderField: "X-ServerPilot-Actor")
         request.setValue("desktop-app", forHTTPHeaderField: "X-ServerPilot-Client")
-        request.setValue("return-\(lease.id)", forHTTPHeaderField: "Idempotency-Key")
+        request.setValue("return-\(lease.id)-\(epoch)", forHTTPHeaderField: "Idempotency-Key")
         mutationSession.dataTask(with: request) { [weak self] data, response, error in
             Task { @MainActor in
                 guard let self else { return }
@@ -1095,16 +1163,28 @@ public final class BrokerStore: ObservableObject {
         }.resume()
     }
 
-    /// Take a job out of the queue, or have its running command stopped:
-    /// TERM to its process group, KILL ten seconds later if it is still there.
-    public func cancelJob(_ job: JobRecord, completion: @escaping @MainActor @Sendable (Bool, String?) -> Void) {
+    /// Preserve what the person confirmed even if a refresh arrived while
+    /// the alert was open. The server rechecks the job and its attempt.
+    func controlJob(
+        _ job: JobRecord, action: JobRecord.Control,
+        completion: @escaping @MainActor @Sendable (Bool, String?) -> Void
+    ) {
+        guard job.control == action, let version = job.version else {
+            let message = "当前无法\(action.label)，请刷新后核对状态。"
+            feedback = Feedback(.refused, message)
+            completion(false, message)
+            return
+        }
         guard cancellingJobIDs.insert(job.id).inserted else {
-            completion(false, "这个作业正在取消，请稍候。")
+            completion(false, "这个作业已有请求正在处理。")
             return
         }
         performMutationWithPayload(
             path: "api/v2/jobs/cancel",
-            payload: ["project": job.projectID, "task": job.task, "job_id": job.id],
+            payload: [
+                "project": job.projectID, "task": job.task, "job_id": job.id, "attempt": job.attempt,
+                "version": version, "action": action.rawValue,
+            ],
             desktopClient: true
         ) { [weak self] payload, error in
             guard let self else { return }
@@ -1115,19 +1195,45 @@ public final class BrokerStore: ObservableObject {
                 return
             }
             guard let result = payload?["job"] as? [String: Any], result.string("job_id") == job.id,
-                  let state = result.string("state"), ["cancelled", "stopping"].contains(state) else {
-                let message = "尚未确认取消结果，请查看最新作业状态。"
+                  result.optionalInt("attempt") == job.attempt,
+                  let state = result.string("state"), ["cancelled", "stopping"].contains(state),
+                  state != "stopping" || result.string("pending_action") == action.rawValue else {
+                let message = "尚未确认\(action.label)结果，请查看最新作业状态。"
                 self.feedback = Feedback(.pending, message)
                 completion(false, message)
                 return
             }
             self.errorMessage = nil
             if state == "cancelled" {
-                self.notice = "已从队列中取消 \(job.task)。"
+                self.notice = action == .cancelWaiting ? "已取消排队「\(job.task)」。" : "已停止作业「\(job.task)」。"
             } else {
-                self.feedback = Feedback(.pending, "已请求停止 \(job.task)，等待服务器确认。")
+                self.showPendingJob(job, message: "已请求\(action.label)「\(job.task)」，等待服务器确认。")
             }
             completion(true, nil)
+        }
+    }
+
+    private func showPendingJob(_ job: JobRecord, message: String) {
+        let item = Feedback(.pending, message)
+        feedback = item
+        pendingJobFeedback = (item.id, job.id)
+    }
+
+    private func reconcilePendingJobs(_ snapshot: BrokerSnapshot) {
+        guard let pending = pendingJobFeedback else { return }
+        guard feedback?.id == pending.feedbackID else {
+            pendingJobFeedback = nil
+            return
+        }
+        let current = snapshot.jobsByState.activeByID[pending.jobID]
+        guard current?.pendingAction == nil else { return }
+        pendingJobFeedback = nil
+        if current?.controlChanged == true {
+            feedback = Feedback(.refused, "作业状态已变，操作未生效。请核对后再决定。")
+        } else {
+            // Absence from the active list alone does not prove cancellation.
+            // Show the actual outcome in the job results.
+            feedback = nil
         }
     }
 
@@ -1397,6 +1503,7 @@ public final class BrokerStore: ObservableObject {
                         self.errorMessage = message
                     }
                 } else {
+                    reconcilePendingJobs(snapshot)
                     let shouldPublishSnapshot = !self.snapshot.isSemanticallyEquivalentForRefresh(to: snapshot)
                     if shouldPublishSnapshot {
                         self.snapshot = snapshot
@@ -1497,6 +1604,38 @@ public final class BrokerStore: ObservableObject {
         }
     }
 
+    func projectDelegations() async -> [ProjectDelegation]? {
+        guard let reply = await requestJSON(path: "api/v2/projects"),
+              let rows = reply["projects"] as? [[String: Any]] else { return nil }
+        let result = rows.compactMap(ProjectDelegation.init)
+        return result.count == rows.count ? result : nil
+    }
+
+    func revokeProject(
+        _ project: ProjectDelegation,
+        completion: @escaping @MainActor @Sendable (ProjectDelegation?, String?) -> Void
+    ) {
+        guard let payload = project.revocation else {
+            completion(nil, "这项委托已失效。")
+            return
+        }
+        // The project list owns errors and retries. A conflict here must never
+        // leave a second, stale error banner above unrelated tasks.
+        performMutationWithPayload(path: "api/v2/projects", payload: payload, inlineErrors: true) { [weak self] result, error in
+            if let error {
+                completion(nil, error)
+                return
+            }
+            guard let result, let saved = ProjectDelegation(raw: result), saved.id == project.id,
+                  saved.status == .cleared, saved.revision > project.revision else {
+                completion(nil, "尚未确认撤销结果，请重新读取。")
+                return
+            }
+            completion(saved, nil)
+            self?.reload()
+        }
+    }
+
     func jobHistory(_ query: JobHistory.Query) async -> JobHistory.Page? {
         guard let payload = await requestJSON(path: "api/v2/jobs/history", items: query.items) else { return nil }
         return JobHistory.Page(payload: payload)
@@ -1566,32 +1705,15 @@ public final class BrokerStore: ObservableObject {
         isRefreshing = false
     }
 
-    private func performMutation(
-        path: String,
-        payload: [String: Any],
-        successMessage: String,
-        completion: @escaping @MainActor @Sendable (Bool, String?) -> Void
-    ) {
-        performMutationWithPayload(path: path, payload: payload) { [weak self] _, error in
-            guard let self else { return }
-            if let error {
-                completion(false, error)
-                return
-            }
-            self.notice = successMessage
-            self.errorMessage = nil
-            self.reload()
-            completion(true, nil)
-        }
-    }
-
     /// What the control plane may spend before answering, for the paths that
     /// wait on a server; everything else is a local database write. Giving
     /// every mutation ten seconds made the app report "提交失败" for a
     /// keepalive switch or a cleanup the server went on to finish.
     private static let slowMutationTimeouts: [(path: String, suffix: Bool, seconds: TimeInterval)] = [
         // Registering observes the new host once.
-        ("api/v2/endpoints", false, 60),
+        ("api/v2/endpoints", false, 90),
+        ("/verify", true, 90),
+        ("/trust", true, 90),
         // Starting or stopping keepers, then observing.
         ("/keepalive", true, 200),
         // A provider's connect or disconnect.
@@ -1608,25 +1730,30 @@ public final class BrokerStore: ObservableObject {
     private func performMutationWithPayload(
         path: String,
         method: String = "POST",
+        expectedVersion: String? = nil,
         payload: [String: Any],
         desktopClient: Bool = false,
+        inlineErrors: Bool = false,
         completion: @escaping @MainActor @Sendable ([String: Any]?, String?) -> Void
     ) {
         guard allowsMutations else {
             let message = mutationUnavailableMessage
-            errorMessage = message
+            if !inlineErrors { errorMessage = message }
             completion(nil, message)
             return
         }
-        guard let url = baseURL?.appendingPathComponent(path) else {
+        guard var url = baseURL?.appendingPathComponent(path) else {
             let message = "本机服务尚未连接。"
-            errorMessage = message
+            if !inlineErrors { errorMessage = message }
             completion(nil, message)
             return
+        }
+        if let expectedVersion {
+            url = url.appending(queryItems: [URLQueryItem(name: "expected_version", value: expectedVersion)])
         }
         guard let body = try? JSONSerialization.data(withJSONObject: payload) else {
             let message = "无法编码提交内容。"
-            errorMessage = message
+            if !inlineErrors { errorMessage = message }
             completion(nil, message)
             return
         }
@@ -1646,25 +1773,26 @@ public final class BrokerStore: ObservableObject {
                 guard let self else { return }
                 if let error {
                     let message = "提交失败：\(error.localizedDescription)"
-                    self.errorMessage = message
+                    if !inlineErrors { self.errorMessage = message }
                     completion(nil, message)
                     return
                 }
                 guard let response = response as? HTTPURLResponse else {
                     let message = "提交失败：未收到有效响应。"
-                    self.errorMessage = message
+                    if !inlineErrors { self.errorMessage = message }
                     completion(nil, message)
                     return
                 }
                 guard (200..<300).contains(response.statusCode) else {
-                    if [404, 405, 501].contains(response.statusCode) {
+                    if [404, 405, 501].contains(response.statusCode), Self.apiErrorCode(from: data) == nil {
                         let message = "当前本机服务尚不支持此操作。请升级 ServerPilot 服务后再试。"
-                        self.errorMessage = message
+                        if !inlineErrors { self.errorMessage = message }
                         completion(nil, message)
                         return
                     }
-                    let message = "提交失败：\(self.apiErrorMessage(from: data) ?? "服务拒绝了此操作。")"
-                    self.errorMessage = message
+                    let reason = self.apiErrorMessage(from: data) ?? "服务拒绝了此操作。"
+                    let message = inlineErrors ? reason : "提交失败：\(reason)"
+                    if !inlineErrors { self.errorMessage = message }
                     completion(nil, message)
                     return
                 }
@@ -1758,6 +1886,8 @@ public final class BrokerStore: ObservableObject {
         switch code {
         case "endpoint_not_found":
             return "这台服务器已经不在本机资源池中。"
+        case "endpoint_has_active_jobs":
+            return "这台服务器有未结束的托管作业，请先核对任务页。"
         case "endpoint_has_active_leases":
             return "这台服务器上还有进行中的任务，请先在“任务”页归还后再删除。"
         case "endpoint_keepalive_active":
@@ -1769,11 +1899,11 @@ public final class BrokerStore: ObservableObject {
         case "server_group_has_members":
             return "这个分组下还有服务器，请先移出后再删除。"
         case "keepalive_endpoint_connection_in_use":
-            return "这台服务器正在占卡，改连接设置或工作路径前要先停掉占卡。"
+            return "这台服务器正在占卡，请先结束占卡再移动。"
         case "idempotency_conflict":
             return "该请求标识已用于另一次操作，请核对最新状态后重试。"
         case "job_changed":
-            return "所选作业已结束或已被替换，未取消同名作业。"
+            return "作业状态已改变，本次操作未生效。请检查当前进度。"
         case "idempotency_key_required":
             return "本次操作缺少防重复标识，请重试。"
         case "validation_error":
@@ -1840,14 +1970,57 @@ public final class BrokerStore: ObservableObject {
             return "仍观察到运行中的进程，不能释放这张 GPU 的占用。"
         case "connection_management_unavailable":
             return "这个提供方不管理连接。"
+        case "unknown_dependency":
+            return "作业不能移到依赖的作业之前，请核对前置任务。"
+        case "duplicate_task":
+            return "请选择不同的排队作业。"
         case "job_not_found":
             return "找不到这个排队作业，可能已经结束。"
         case "job_forbidden":
             return "这个排队作业属于其他项目。"
-        case "server_group_exists":
-            return "这个服务器分组编号已经存在。"
+        case "server_group_exists", "server_group_name_exists":
+            return "组名已被使用，请让 Agent 核对分组。"
+        case "server_group_delegated":
+            return "该组仍有项目委托。可让 Agent 调整范围，或在设置中撤销委托。"
+        case "project_changed":
+            return "其他窗口已更改委托，请重新读取后核对。"
+        case "state_changed":
+            return "其他窗口已更新这条记录，请刷新后重新核对。"
+        case "endpoint_address_exists":
+            return "这个地址和端口已经登记。请打开已有服务器核对账号和分组。"
+        case "host_key_changed", "host_key_expired":
+            return "指纹已变更或确认已过期。请重新检查连接并核对指纹。"
+        case "host_key_unavailable":
+            return "暂时无法获取主机指纹，请检查网络后重试。"
+        case "host_key_conflict":
+            return "本机保存的主机密钥与这次检查不一致，请重新核对。"
+        case "host_key_write_failed":
+            return "无法保存主机密钥，请让 Agent 检查本机权限。"
+        case "epoch_conflict":
+            return "这个任务所用的卡已改变，请刷新后重新确认。"
+        case "process_set_changed":
+            return "确认后进程发生变化，未发送停止信号。请刷新后重新核对。"
+        case "process_stop_unconfirmed":
+            return "尚未确认进程已结束，暂时保留这些卡。请检查服务器状态。"
+        case "observation_required", "card_in_use":
+            return "尚未确认这些卡空闲，请检查进程和采集状态。"
+        case "project_active":
+            return "项目委托已生效，请按当前范围操作。"
+        case "project_expired":
+            return "项目委托已过期，如需续期请告知 Agent。"
+        case "project_cleared":
+            return "项目委托已撤销，请重新核对项目。"
+        case "project_scope":
+            return "请先在设置中核对项目委托涉及的服务器组。"
+        case "invalid_project":
+            return "项目名无效，请让 Agent 核对。"
+        case "project_quota":
+            return "已达到项目并发上限，请等待其他任务归还。"
+        case "project_queue_disabled":
+            return "该项目未允许托管。"
+
         case "endpoint_workspace_required":
-            return "服务器需要工作目录，或加入带默认工作目录的分组。"
+            return "服务器缺少工作目录。可移入有默认路径的组，或让 Agent 补齐。"
         case "keepalive_helper_incompatible":
             return "远端占卡 helper 版本或能力不匹配；请先完成该服务器的 helper 升级。"
         case "keepalive_helper_unreachable":

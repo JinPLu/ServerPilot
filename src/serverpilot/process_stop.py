@@ -19,7 +19,7 @@ instead, and one is stopped only when all of this holds:
 * it is the login account's and has a GPU device open;
 * its ``CUDA_VISIBLE_DEVICES`` names only this task's cards, by UUID or, under
   ``CUDA_DEVICE_ORDER=PCI_BUS_ID``, by the index nvidia-smi prints, which is
-  the environment gpu_apply hands an agent (a process can open every card's
+  the environment allocate hands an agent (a process can open every card's
   device file, so the device files alone cannot say whose it is);
 * it has not been running longer than the task has existed.
 

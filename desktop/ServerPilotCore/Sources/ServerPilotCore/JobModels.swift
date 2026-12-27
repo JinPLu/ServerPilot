@@ -37,6 +37,16 @@ public struct JobRecord: Identifiable, Equatable, Sendable {
     /// When this Mac last heard from the server whose queue has the job.
     public let syncedAt: Date?
 
+    let version: String?
+    let pendingAction: String?
+    let offlineReady: Bool
+    let syncError: Bool
+    let waitReason: String?
+    let controlChanged: Bool
+    let stopUnverified: Bool
+    let moving: Bool
+    let projectChangePending: Bool
+
     public init?(raw: [String: Any]) {
         guard let id = raw.string("job_id"), let task = raw.string("task"), let projectID = raw.string("project_id") else {
             return nil
@@ -70,11 +80,56 @@ public struct JobRecord: Identifiable, Equatable, Sendable {
         self.attempt = raw.optionalInt("attempt") ?? 1
         self.retries = raw.optionalInt("retries") ?? 0
         self.syncedAt = JobRecord.date(raw.string("synced_at"))
+        self.version = raw.string("version")
+        let delivery = raw.string("delivery")
+        self.pendingAction = raw.string("pending_action")
+        self.syncError = raw.string("sync_error")?.isEmpty == false
+        self.waitReason = raw.string("blocked_by") ?? raw.string("wait_reason")
+        self.controlChanged = raw.string("control_result") == "job_changed"
+        self.stopUnverified = raw.string("control_result") == "stop_unverified"
+        self.moving = raw.string("moving_to") != nil
+        self.projectChangePending = raw.bool("project_change_pending", default: false)
+        self.offlineReady = raw.bool("offline_ready", default: false)
+            && ["received", "running"].contains(delivery) && pendingAction == nil
     }
 
     public var isQueued: Bool { state == "queued" }
     public var isRunning: Bool { ["starting", "running", "stopping"].contains(state) }
     public var hasEnded: Bool { endedAt != nil }
+
+    enum Control: String {
+        case cancelWaiting = "cancel_waiting"
+        case stopRunning = "stop_running"
+
+        var label: String { self == .cancelWaiting ? "取消排队" : "停止作业" }
+    }
+
+    var control: Control? {
+        guard !hasEnded, pendingAction == nil, !moving, version?.isEmpty == false, attempt > 0 else { return nil }
+        switch state {
+        case "queued": return .cancelWaiting
+        case "running": return .stopRunning
+        default: return nil
+        }
+    }
+
+    var waitingLabel: String? {
+        if moving { return "正在重新分配服务器" }
+        if pendingAction == "replace" { return "等待服务器确认修改" }
+        if pendingAction == "reorder" { return "等待服务器确认顺序" }
+        switch waitReason {
+        case "dependency": return "等待前置作业"
+        case "capacity": return "等待空闲资源"
+        case "placement": return "等待分配服务器"
+        case "sync": return "等待服务器同步"
+        case "project_quota": return "已达到项目并发上限"
+        case "project_expired": return "项目委托已过期"
+        case "project_cleared": return "项目委托已撤销"
+        case "project_scope": return "目标不在项目委托范围内"
+        case "project_queue_disabled": return "项目未允许托管"
+        default: return nil
+        }
+    }
 
     /// A queued job with a flexible card range shows its range until it claims cards.
     public var gpuCountLabel: String {

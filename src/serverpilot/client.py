@@ -46,8 +46,10 @@ def control_plane_request_timeout(
 
     if timeout is not None:
         return timeout
-    if path.endswith("/resize"):
+    if path.endswith(("/resize", "/stop", "/keepalive", "/release")):
         return CONTROL_PLANE_CLAIM_TIMEOUT_SECONDS
+    if path.endswith(("/verify", "/trust")):
+        return CONTROL_PLANE_REGISTER_TIMEOUT_SECONDS
     return _CONTROL_PLANE_PATH_TIMEOUTS.get(path, default)
 
 

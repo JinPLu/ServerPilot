@@ -32,6 +32,10 @@ runner = CliRunner()
 # name in the contract sends a caller looking for a tool or a field that is
 # not there, which is worse than saying nothing.
 RETIRED_VOCABULARY = (
+    "gpu_status",
+    "gpu_apply",
+    "gpu_queue",
+    "gpu_release",
     "gpu_claim",
     "gpu_bind_observed_workload",
     "gpu_renew_lease",

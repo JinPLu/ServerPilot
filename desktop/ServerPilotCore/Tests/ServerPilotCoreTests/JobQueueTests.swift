@@ -169,6 +169,27 @@ struct JobQueueTests {
         #expect(history.request(refreshedAt: now) == nil)
     }
 
+    @Test func occlusionPausesOnlyAutomaticHistoryRefresh() throws {
+        var history = JobHistory()
+        let first = try #require(history.request(refreshedAt: now, windowVisible: false))
+        history.receive(try historyPage(number: 1, total: 16), for: first)
+        let later = now.addingTimeInterval(60)
+        #expect(history.request(refreshedAt: later, windowVisible: false) == nil)
+        #expect(history.request(refreshedAt: later, windowVisible: true) != nil)
+        history.query.number = 2
+        let page = try #require(history.request(refreshedAt: later, windowVisible: false))
+        history.receive(nil, for: page)
+        #expect(history.failed && history.request(refreshedAt: later, windowVisible: false) == nil)
+        history.retryPage()
+        let retry = try #require(history.request(refreshedAt: later, windowVisible: false))
+        history.receive(try historyPage(number: 2, total: 16), for: retry)
+        #expect(history.request(refreshedAt: later, windowVisible: false) == nil)
+        history.query.number = 1
+        #expect(history.request(refreshedAt: later, windowVisible: false)?.query.number == 1)
+        history.query.search = "train"
+        #expect(history.request(refreshedAt: later, windowVisible: false)?.query.search == "train")
+    }
+
     @Test func aFailedRefreshKeepsTheLastGoodPageAndAllowsRetry() throws {
         var history = JobHistory()
         let first = try #require(history.request(refreshedAt: now))

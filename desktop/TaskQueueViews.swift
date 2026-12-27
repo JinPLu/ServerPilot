@@ -152,7 +152,7 @@ struct LaneTimeline: View {
     private func group(_ lane: TaskLane, color: Color) -> some View {
         let cards = store.snapshot.gpus.filter { $0.endpointID == lane.id }
         let model = cards.first.map { shortModel($0.name, vramMiB: $0.totalVRAMMiB) } ?? "GPU"
-        let address = store.snapshot.endpoint(id: lane.id)?.connectionAddress ?? lane.id
+        let address = store.snapshot.endpoint(id: lane.id)?.connectionAddress ?? "未知服务器"
         let busy = Set(lane.blocks.flatMap(\.gpuIDs)).count
         let waiting = lane.queuedCount
         let rows = lane.blocks.sorted { order($0) < order($1) }
@@ -313,10 +313,8 @@ struct LaneTimeline: View {
         guard let job = job(block) else {
             return block.end.map { "\(block.title) · 预计 \(clock($0)) 结束" } ?? "\(block.title) · 结束时间待定"
         }
-        var lines = [job.task, job.stateLabel, job.gpuCountLabel]
-        if let label = job.progressLabel {
-            lines.append("进度 \(label)")
-        } else if let pct = job.progress(at: now) {
+        var lines = [job.task, job.projectID, job.gpuCountLabel]
+        if let pct = job.progress(at: now) {
             lines.append("进度 \(progressText(pct, estimated: job.reportedProgress == nil))")
         }
         if job.isQueued, let start = job.expectedStart {
@@ -487,86 +485,123 @@ private struct JobRow: View {
     let job: JobRecord
     let now: Date
 
-    /// The next scheduled event, or elapsed time for a running job.
+    @State private var expanded = false
+
+    private var scope: String { job.scopeLabel(in: store.snapshot) }
+
     private var timing: String {
-        if job.isQueued {
-            if !job.waitingFor.isEmpty { return "等待 \(job.waitingFor.joined(separator: "、")) 完成" + attemptNote }
-            guard let start = job.expectedStart, start > now else { return "开始时间待定" + attemptNote }
-            return "预计 \(clock(start)) 开始" + attemptNote
-        }
+        if job.stopUnverified { return "还未确认停止，卡仍保留" }
+        if job.controlChanged { return "作业状态已变，上次操作未生效" }
+        if job.projectChangePending { return "等待服务器确认项目权限" }
         if job.state == "stopping" { return "等待服务器确认" }
-        if job.isRunning, let startedAt = job.startedAt {
-            let ran = elapsedLabel(Int(now.timeIntervalSince(startedAt)))
-            let prefix = job.progressLabel.map { "\($0) · " } ?? ""
-            guard let declared = job.durationSeconds else { return "\(prefix)已运行 \(ran) · 未声明时长" + attemptNote }
-            if job.isOverdue(at: now) { return "\(prefix)已运行 \(ran) · 超出声明的 \(durationLabel(declared))" + attemptNote }
-            return "\(prefix)已运行 \(ran) / \(durationLabel(declared))" + attemptNote
+        if job.isQueued {
+            if job.waitReason == "dependency", !job.waitingFor.isEmpty {
+                return "等待 \(job.waitingFor.joined(separator: "、")) 完成"
+            }
+            if let start = job.expectedStart, start > now,
+               job.waitReason == "capacity" || job.waitReason == nil {
+                return "预计 \(clock(start)) 开始"
+            }
+            return job.waitingLabel ?? "开始时间待定"
         }
-        return "等待启动" + attemptNote
+        guard let start = job.startedAt else { return "等待服务器确认" }
+        let elapsed = max(0, Int(now.timeIntervalSince(start)))
+        let ran = elapsed < 60 ? "\(elapsed) 秒" : elapsedLabel(elapsed)
+        if job.isOverdue(at: now) { return "已运行 \(ran) · 已超过预计时长" }
+        guard let end = job.expectedEnd else { return "已运行 \(ran)" }
+        return "已运行 \(ran) · 预计 \(clock(end)) 结束"
     }
 
-    /// A rerun says which run it is; a first run says nothing.
-    private var attemptNote: String {
-        job.attempt > 1 ? " · 第 \(job.attempt) 次" : ""
+    private var offlineNote: String {
+        if store.freshness != .fresh || job.syncError || job.stopUnverified ||
+            job.syncedAt.map({ now.timeIntervalSince($0) >= 120 }) == true {
+            return "暂时无法确认能否离线，请保持这台 Mac 在线。"
+        }
+        if job.offlineReady && !job.projectChangePending && !job.moving {
+            return job.isQueued ? "作业可离线继续排队，满足条件后自动启动。" : "作业可离线继续运行。"
+        }
+        return "请保持这台 Mac 在线。"
     }
 
     var body: some View {
-        let cancelling = store.cancellingJobIDs.contains(job.id) || job.state == "stopping"
-        let action = job.isQueued || (job.state == "stopping" && job.startedAt == nil) ? "取消" : "停止"
         let detail = timing
-        HStack(alignment: .center, spacing: 16) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(job.task)
-                    .font(Typography.rowPrimary)
-                    .foregroundStyle(DesignTokens.ink)
-                    .lineLimit(1)
-                    .help(job.command)
-                Text("\(job.projectID) · \(job.serverLabel(in: store.snapshot)) · \(job.gpuCountLabel)")
-                    .font(Typography.annotation)
-                    .foregroundStyle(DesignTokens.mutedInk)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            .frame(minWidth: 140, maxWidth: .infinity, alignment: .leading)
-            JobStatusLabel(job: job)
-                .frame(width: 86, alignment: .leading)
-            if job.isRunning {
-                ZStack {
-                    if let progress = job.progress(at: now) {
-                        ProgressBattery(fraction: progress, estimated: job.reportedProgress == nil)
+        VStack(spacing: 0) {
+            HStack(alignment: .center, spacing: 16) {
+                Button { expanded.toggle() } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(job.task)
+                            .font(Typography.rowPrimary)
+                            .foregroundStyle(DesignTokens.ink)
+                            .lineLimit(1)
+                        Text(scope)
+                            .font(Typography.annotation)
+                            .foregroundStyle(DesignTokens.mutedInk)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                     }
+                    .frame(minWidth: 140, maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
-                .frame(width: 160)
+                .buttonStyle(.plain)
+                .help(expanded ? "收起作业详情" : "查看作业详情")
+                .accessibilityValue(expanded ? "已展开" : "已折叠")
+                .accessibilityHint("查看作业详情")
+                .accessibilityIdentifier("job-detail-\(job.task)")
+                JobStatusLabel(job: job)
+                    .frame(width: 86, alignment: .leading)
+                if job.isRunning {
+                    ZStack {
+                        if let progress = job.progress(at: now) {
+                            ProgressBattery(fraction: progress, estimated: job.reportedProgress == nil)
+                        }
+                    }
+                    .frame(width: 160)
+                }
+                Text(detail)
+                    .font(Typography.annotation)
+                    .monospacedDigit()
+                    .foregroundStyle(job.controlChanged || job.stopUnverified ? DesignTokens.warning : DesignTokens.mutedInk)
+                    .lineLimit(1)
+                    .frame(width: 230, alignment: .leading)
+                    .help(detail)
+                control.frame(width: 64)
             }
-            Text(detail)
-                .font(Typography.annotation)
-                .monospacedDigit()
-                .foregroundStyle(DesignTokens.mutedInk)
-                .lineLimit(1)
-                .frame(width: 230, alignment: .leading)
-                .help([detail, job.endReason, job.logPath.map { "日志  \($0)" }].compactMap { $0 }.joined(separator: "\n"))
-            Button(cancelling ? "\(action)中" : action, action: cancel)
-                .buttonStyle(SecondaryActionButtonStyle())
-                .disabled(!store.allowsMutations || cancelling)
-                .help(store.allowsMutations ? (job.isQueued ? "取消作业。如果已经启动，将停止其进程。" : "停止作业并归还它的卡") : store.mutationUnavailableReason)
-                .frame(width: 64)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            if expanded {
+                JobDetails(task: job.task, scope: scope, note: offlineNote)
+            }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
     }
 
-    private func cancel() {
+    @ViewBuilder private var control: some View {
+        if let action = job.control {
+            let label = action == .cancelWaiting ? "取消" : "停止"
+            Button(label) { confirm(action) }
+                .buttonStyle(SecondaryActionButtonStyle())
+                .disabled(!store.allowsMutations || store.cancellingJobIDs.contains(job.id))
+                .help(store.allowsMutations ? (job.isQueued ? "只取消尚未启动的作业" : "停止作业并归还它的卡") : store.mutationUnavailableReason)
+                .accessibilityIdentifier("job-control-\(job.task)")
+        } else {
+            Text("—")
+                .font(Typography.annotation)
+                .foregroundStyle(DesignTokens.mutedInk)
+        }
+    }
+
+    private func confirm(_ action: JobRecord.Control) {
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = job.isQueued ? "取消作业「\(job.task)」？" : "停止作业「\(job.task)」？"
-        let scope = "\(job.projectID) · \(job.serverLabel(in: store.snapshot))"
-        let warning = job.isQueued ? "服务器可能已启动这个作业。如果已启动，取消会停止它的进程。" : "停止后将归还这个作业的卡。"
-        alert.informativeText = "\(scope)\n\n\(warning)\n服务器会向作业进程组发送 SIGTERM，10 秒后强制结束仍在运行的进程。"
+        alert.messageText = "\(action.label)「\(job.task)」？"
+        let warning = action == .cancelWaiting
+            ? "仅取消这个排队作业。如果它已经开始，会继续运行。"
+            : "只停止这个作业。10 秒后仍未退出会被强制停止，确认停止后才归还卡。"
+        alert.informativeText = "\(scope)\n\n\(warning)"
         alert.addButton(withTitle: "返回").keyEquivalent = "\r"
-        alert.addButton(withTitle: job.isQueued ? "取消作业" : "停止作业").hasDestructiveAction = true
+        alert.addButton(withTitle: action.label).hasDestructiveAction = true
         guard alert.runModal() == .alertSecondButtonReturn else { return }
-        store.cancelJob(job) { _, _ in }
+        store.controlJob(job, action: action) { _, _ in }
     }
 }
 
@@ -604,14 +639,40 @@ private struct ProgressBattery: View {
     }
 }
 
+struct JobDetails: View {
+    let task: String
+    let scope: String
+    let note: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(task).font(Typography.rowPrimary)
+            Text(scope)
+            if let note { Text(note) }
+        }
+        .font(Typography.annotation)
+        .foregroundStyle(DesignTokens.ink)
+        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(DesignTokens.ink.opacity(DesignTokens.Alpha.hairline))
+    }
+}
+
 extension JobRecord {
-    func serverLabel(in snapshot: BrokerSnapshot) -> String {
+    func scopeLabel(in snapshot: BrokerSnapshot) -> String {
+        "\(projectID) · \(serverLabel(in: snapshot)) · \(gpuCountLabel)"
+    }
+
+    private func serverLabel(in snapshot: BrokerSnapshot) -> String {
         if let serverID {
-            return snapshot.endpoint(id: serverID)?.connectionAddress ?? serverID
+            return snapshot.endpoint(id: serverID)?.connectionAddress ?? "未知服务器"
         }
         let assignment = hasEnded ? "未分配" : "待分配"
         guard let serverGroupID else { return assignment }
-        let name = snapshot.serverGroup(id: serverGroupID)?.displayName ?? serverGroupID
+        let name = snapshot.serverGroup(id: serverGroupID)?.displayName ?? "原组已移除"
         return "\(name) · \(assignment)"
     }
 }

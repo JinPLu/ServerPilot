@@ -13,6 +13,7 @@ from serverpilot import API_CAPABILITIES, mcp_server
 from serverpilot.api import RateLimiter, RequestBodyLimitMiddleware
 from serverpilot.cli import app as cli_app
 from serverpilot.config import EndpointConfig, InventoryConfig, ProjectConfig
+from serverpilot.host_identity import HostKey, HostTrust
 from serverpilot.mcp_server import ROUTINE_MCP_TOOL_NAMES, mcp
 from serverpilot.models import AuditEvent, GPUDevice
 from serverpilot.schemas import RequestCreate
@@ -100,7 +101,7 @@ def test_api_gui_and_idempotency(build_app) -> None:
     }
     first = client.post("/api/v2/leases", json=payload, headers=headers)
     second = client.post("/api/v2/leases", json=payload, headers=headers)
-    assert first.status_code == second.status_code == 200
+    assert first.status_code == second.status_code == 200, second.text
     assert first.json()["lease"]["id"] == second.json()["lease"]["id"]
     assert second.json()["existing"] is True
     assert first.json()["lease"]["duration_seconds"] == 30 * 24 * 60 * 60
@@ -209,7 +210,7 @@ def test_operator_release_can_correct_another_agents_lease_but_generic_release_c
     forbidden = client.post(
         f"/api/v2/leases/{lease_id}/release",
         headers=headers,
-        json={},
+        json={"project": "project-a", "expected_epoch": 0},
     )
     assert forbidden.status_code == 403
     assert forbidden.json()["error"]["code"] == "lease_forbidden"
@@ -217,7 +218,7 @@ def test_operator_release_can_correct_another_agents_lease_but_generic_release_c
     unauthorized_operator_route = client.post(
         f"/api/v2/operator/leases/{lease_id}/release",
         headers=headers,
-        json={"reason": "desktop release"},
+        json={"reason": "desktop release", "expected_epoch": 0},
     )
     assert unauthorized_operator_route.status_code == 403
     assert unauthorized_operator_route.json()["error"]["code"] == "operator_client_required"
@@ -225,7 +226,7 @@ def test_operator_release_can_correct_another_agents_lease_but_generic_release_c
     released = client.post(
         f"/api/v2/operator/leases/{lease_id}/release",
         headers={**headers, "X-ServerPilot-Client": "desktop-app"},
-        json={"reason": "desktop release"},
+        json={"reason": "desktop release", "expected_epoch": 0},
     )
     assert released.status_code == 200
     assert released.json()["lease"]["state"] == "RELEASED"
@@ -449,7 +450,7 @@ def test_collector_observation_ingestion_is_not_a_public_actor_route(
 def test_endpoint_delete_rest_route_removes_idle_endpoint_and_rejects_active_leases(
     build_app
 ) -> None:
-    app = build_app("endpoint-delete")
+    app = build_app("endpoint-delete", collector=_RegistrationCollector(error=None))
     client = TestClient(app)
     actor = {"X-ServerPilot-Actor": "endpoint-admin"}
     created = client.post(
@@ -503,7 +504,7 @@ def test_endpoint_delete_rest_route_removes_idle_endpoint_and_rejects_active_lea
 def test_endpoint_rest_uses_explicit_create_and_update_without_delete(
     build_app
 ) -> None:
-    app = build_app("endpoint-lifecycle")
+    app = build_app("endpoint-lifecycle", collector=_RegistrationCollector(error=None))
     client = TestClient(app)
     actor = {"X-ServerPilot-Actor": "endpoint-admin"}
     endpoint = {
@@ -524,7 +525,9 @@ def test_endpoint_rest_uses_explicit_create_and_update_without_delete(
         json=endpoint,
         headers={**actor, "Idempotency-Key": "endpoint-create-new"},
     )
-    assert duplicate.status_code == 409
+    assert duplicate.status_code == 200
+    assert duplicate.json()["changed"] is False
+    assert duplicate.json()["endpoint"]["id"] == created.json()["endpoint"]["id"]
     identity_patch = client.patch(
         "/api/v2/endpoints/endpoint-lifecycle",
         json={"host": "127.0.0.2"},
@@ -572,7 +575,7 @@ def test_removed_maintenance_and_delete_routes(build_app) -> None:
     assert created.status_code == 404
 
 
-def test_project_creation_route_and_gui_are_not_exposed(build_app) -> None:
+def test_delegation_route_rejects_project_creation_and_exposes_no_browser_gui(build_app) -> None:
     app = build_app("no-project-admin")
     client = TestClient(app)
 
@@ -581,7 +584,7 @@ def test_project_creation_route_and_gui_are_not_exposed(build_app) -> None:
         json={"id": "storyboard", "display_name": "Storyboard"},
         headers={"X-ServerPilot-Actor": "project-admin", "Idempotency-Key": "unused"},
     )
-    assert response.status_code == 404
+    assert response.status_code == 422
     assert client.get("/ui/projects").status_code == 404
     assert client.get("/ui/identities").status_code == 404
 
@@ -590,7 +593,8 @@ def test_mcp_exposes_required_tools() -> None:
     tools = asyncio.run(mcp.list_tools())
     by_name = {tool.name: tool for tool in tools}
     assert set(by_name) == set(ROUTINE_MCP_TOOL_NAMES)
-    for retired in ("gpu_lease", "gpu_resize", "gpu_take_over", "gpu_server",
+    for retired in ("gpu_status", "gpu_apply", "gpu_queue", "gpu_release",
+                    "gpu_lease", "gpu_resize", "gpu_take_over", "gpu_server",
                     "gpu_add_server", "gpu_update_server", "gpu_grant_server_project",
                     "gpu_scheduler_upload", "gpu_renew_lease"):
         assert retired not in by_name
@@ -816,7 +820,7 @@ def _register(client: TestClient, server_id: str, **extra: object):  # noqa: ANN
     )
 
 
-def test_registering_a_host_reports_that_it_could_not_be_reached(build_app, inventory) -> None:
+def test_registering_a_host_reports_that_it_could_not_be_reached(build_app, inventory, tmp_path) -> None:
     # A registration used to answer "created" without ever having connected,
     # so a host whose SSH can never succeed -- an unknown host key, a withdrawn
     # port -- was reported as a new server and then sat as a red row nobody was
@@ -827,6 +831,9 @@ def test_registering_a_host_reports_that_it_could_not_be_reached(build_app, inve
         error="CollectionError: Host key verification failed."
     )
     app = build_app("register-unreachable", inventory_config=configured, collector=collector)
+    app.state.service.host_trust = HostTrust(
+        tmp_path / "known_hosts", scan=lambda host, port: HostKey("ssh-ed25519", "dGVzdA=="),
+    )
     client = TestClient(app)
 
     created = _register(client, "server-unreachable")
@@ -862,9 +869,7 @@ def test_registering_a_reachable_host_reports_the_gpus_it_found(build_app, inven
 
 
 def test_a_registered_host_can_join_a_group_without_the_desktop_app(build_app, inventory) -> None:
-    # The domain and REST have always carried server_group_id; an ungrouped
-    # host is one no grouped gpu_apply can select, so a registration that
-    # cannot name a group cannot produce a usable server.
+    # A grouped allocation must be able to select this new host.
     configured = inventory.model_copy(deep=True)
     configured.collector.enabled = False
     app = build_app(
@@ -930,8 +935,8 @@ def test_returning_a_task_in_the_app_ends_its_processes_before_the_cards_go(
     route = f"/api/v2/operator/leases/{lease_id}/release"
     headers = {"X-ServerPilot-Actor": "human", "X-ServerPilot-Client": "desktop-app",
                "Idempotency-Key": "operator-release-stops"}
-    reason = {"reason": "desktop release"}
-    invalid = client.post(route, headers=headers, json={"reason": " "})
+    reason = {"reason": "desktop release", "expected_epoch": 0}
+    invalid = client.post(route, headers=headers, json={"reason": " ", "expected_epoch": 0})
     assert invalid.status_code == 422 and invalid.json()["error"]["code"] == "release_reason_required"
     invalid = client.post(route, headers={**headers, "Idempotency-Key": "k" * 256}, json=reason)
     assert invalid.status_code == 422 and invalid.json()["error"]["code"] == "idempotency_key_required"
@@ -958,6 +963,71 @@ def test_returning_a_task_in_the_app_ends_its_processes_before_the_cards_go(
         select(AuditEvent).where(AuditEvent.action == "lease.processes_stopped")
     ).all())
     assert [event.resource_id for event in stopped_events] == [lease_id]
+
+
+def test_mcp_interactive_stop_signals_once_and_never_follows_a_reused_task_name(
+    build_app, monkeypatch,
+) -> None:
+    from tests.helpers import age_out_processes
+
+    class Collector:
+        control_dir = None
+
+        async def collect_selected(self, service, endpoints):  # type: ignore[no-untyped-def]
+            assert [endpoint.id for endpoint in endpoints] == ["endpoint-a"]
+            age_out_processes(service)
+            service.ingest_observation(observation(count=1))
+
+    app = build_app("mcp-stop", collector=Collector())
+    service = app.state.service
+    service.ingest_observation(observation(count=1))
+    signals = []
+
+    async def stop(endpoint, plan, *, run):  # type: ignore[no-untyped-def]
+        signals.extend((endpoint.id, process.pid) for process in plan.seen)
+        return [{"pid": process.pid, "result": "stopped"} for process in plan.seen]
+
+    monkeypatch.setattr("serverpilot.api.stop_processes", stop)
+
+    async def run() -> None:
+        base = "http://127.0.0.1:8787"
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base) as http:
+            monkeypatch.setattr(mcp_server, "_http_client", http)
+            monkeypatch.setattr(mcp_server, "_broker_url", lambda: base)
+
+            async def call(tool: str, **kwargs: object) -> dict:
+                _, answer = await mcp.call_tool(tool, {"project": "lab", **kwargs})
+                return answer
+
+            original = await call("allocate", task="train")
+            active = {"run": original["run"], "version": original["version"]}
+            card = original["servers"][0]["cards"][0]["gpu_id"]
+            assert (await call("status", run=original["run"]))["version"] == active["version"]
+            service.ingest_observation(observation(count=1, processes=[process_for_gpu(card, pid=3210)]))
+            refresh = {"tool": "status", "args": {"run": original["run"]}}
+            busy = await call("release", **active)
+            assert busy["error"]["code"] == "card_in_use"
+            assert busy["error"]["next"] == refresh
+            assert not (await call("task_control", action="cancel_waiting", **active))["ok"]
+            assert not (await call("task_control", action="stop_running", **active, attempt=1))["ok"]
+            stale = await call("task_control", action="stop_running", **active)
+            assert stale["error"]["code"] == "process_set_changed"
+            assert stale["error"]["next"] == refresh
+            assert not signals
+            assert (await call("status", run=original["run"]))["version"] == active["version"]
+            ended = await call("task_control", action="stop_running", **active)
+            assert ended["ended"] is True, ended
+            assert [p["pid"] for p in ended["stopped_processes"]] == [3210]
+
+            current = await call("allocate", task="train")
+            assert current["run"] != original["run"]
+            service.ingest_observation(observation(count=1, processes=[process_for_gpu(card, pid=6540)]))
+            replay = await call("task_control", action="stop_running", **active)
+            assert replay["run"] == original["run"]
+            assert (await call("status", task="train"))["run"] == current["run"]
+            assert signals == [("endpoint-a", 3210)]
+
+    asyncio.run(run())
 
 
 def test_a_process_the_collector_could_not_name_is_looked_for_by_its_cards(build_app, monkeypatch) -> None:
@@ -991,14 +1061,14 @@ def test_a_process_the_collector_could_not_name_is_looked_for_by_its_cards(build
 
     async def fake_stop(endpoint, plan, *, run):  # type: ignore[no-untyped-def]
         plans.append(plan)
-        return []
+        return [{"pid": 1, "result": "stopped", "executable": "train", "detail": None}]
 
     monkeypatch.setattr("serverpilot.api.stop_processes", fake_stop)
     released = TestClient(app).post(
         f"/api/v2/operator/leases/{lease_id}/release",
         headers={"X-ServerPilot-Actor": "human", "X-ServerPilot-Client": "desktop-app",
                  "Idempotency-Key": "operator-release-unseen"},
-        json={"reason": "desktop release"},
+        json={"reason": "desktop release", "expected_epoch": 0},
     )
 
     assert released.status_code == 200

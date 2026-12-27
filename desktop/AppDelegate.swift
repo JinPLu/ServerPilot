@@ -7,7 +7,17 @@ import Charts
 
 @MainActor
 final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    private let port = 8787
+    // Native UI tests run a private broker on an ephemeral loopback port.
+    // They must never install, start or fall back to the user's daemon.
+    private let testPort: Int? = {
+        guard let value = ProcessInfo.processInfo.environment["SERVERPILOT_UI_TEST_PORT"] else { return nil }
+        guard let number = Int(value), (49152...65535).contains(number) else {
+            fatalError("Invalid isolated broker port")
+        }
+        return number
+    }()
+    private var port: Int { testPort ?? 8787 }
+    private let testSuite = "local.serverpilot.testing.\(UUID().uuidString)"
     private let brokerStore = BrokerStore()
     private var window: NSWindow?
     private var statusItem: StatusItemController?
@@ -37,7 +47,7 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         // reads as no answer.  A registered default, so a person's own
         // setting still wins.
         UserDefaults.standard.register(defaults: ["NSInitialToolTipDelay": 400])
-        NSApp.setActivationPolicy(.regular)
+        NSApp.setActivationPolicy(testPort == nil ? .regular : .accessory)
         NSApp.appearance = NSAppearance(named: .aqua)
         // Hairlines and secondary text read the Increase Contrast flag when
         // they resolve, so a change only needs to force a redraw.
@@ -77,19 +87,25 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         // Closing leaves the App in the menu bar, and reopening shows this one.
         createdWindow.isReleasedWhenClosed = false
 
-        let view = NSHostingView(rootView: NativeBrokerRoot(store: brokerStore))
+        let defaults = testPort == nil ? UserDefaults.standard : UserDefaults(suiteName: testSuite)!
+        let view = NSHostingView(rootView: NativeBrokerRoot(store: brokerStore).defaultAppStorage(defaults))
         view.frame = contentRect
         view.autoresizingMask = [.width, .height]
         createdWindow.contentView = view
         window = createdWindow
-        createdWindow.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        present(createdWindow)
         ensureDaemon()
         statusItem = StatusItemController(store: brokerStore) { [weak self] in self?.showMainWindow() }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if testPort != nil {
+            UserDefaults.standard.removePersistentDomain(forName: testSuite)
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -109,10 +125,20 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     }
 
     private func showMainWindow() {
-        NSApp.setActivationPolicy(.regular)
+        NSApp.setActivationPolicy(testPort == nil ? .regular : .accessory)
         brokerStore.windowVisible = true
-        window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        if let window { present(window) }
+    }
+
+    private func present(_ window: NSWindow) {
+        if testPort != nil {
+            window.orderBack(nil)
+            window.makeMain()
+            window.makeKey()
+        } else {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
     }
 
     @objc private func openSettings() {
@@ -260,6 +286,9 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             guard info.capabilities.contains("endpoint_conflict_cleanup"),
                   info.capabilities.contains("endpoint_delete"),
                   info.capabilities.contains("operator_lease_release"),
+                  info.capabilities.contains("project_delegation"),
+                  info.capabilities.contains("versioned_runs"),
+                  info.capabilities.contains("server_directory"),
                   info.capabilities.contains("telemetry_recent_averages") else {
                 completion(.unavailable)
                 return
@@ -269,6 +298,11 @@ final class DesktopAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     }
 
     private func ensureDaemon() {
+        if testPort != nil {
+            isStarting = true
+            connectOrStartServer()
+            return
+        }
         guard let root = projectRoot else {
             showFatalError(DesktopError.projectRootMissing.localizedDescription)
             return

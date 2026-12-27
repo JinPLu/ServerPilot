@@ -1,8 +1,7 @@
 import Foundation
 
-/// The outcome of something a person asked for. It stands until they dismiss
-/// it: a refresh arriving a second later says nothing about whether their
-/// action worked, and used to wipe the only record that it had not.
+/// Refreshing alone cannot resolve the outcome of an action. A successful
+/// action may be dismissed when the person leaves its page.
 public struct Feedback: Equatable, Sendable, Identifiable {
     public enum Kind: Equatable, Sendable {
         case success

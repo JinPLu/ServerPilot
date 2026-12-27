@@ -343,30 +343,6 @@ enum DesignTokens {
     }
 }
 
-struct CopyTextButton: View {
-    let text: String
-    var label = "复制"
-    @State private var copied = false
-
-    var body: some View {
-        Button {
-            NSPasteboard.general.clearContents()
-            copied = NSPasteboard.general.setString(text, forType: .string)
-        } label: {
-            Image(systemName: copied ? "checkmark" : "doc.on.doc")
-        }
-        .buttonStyle(.borderless)
-        .help(copied ? "已复制" : label)
-        .accessibilityLabel(label)
-        .accessibilityValue(copied ? "已复制" : "")
-        .task(id: copied) {
-            guard copied else { return }
-            try? await Task.sleep(for: .seconds(1.5))
-            copied = false
-        }
-    }
-}
-
 struct AmbientBackground: View {
     var body: some View {
         DesignTokens.page

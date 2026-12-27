@@ -23,7 +23,8 @@ from pydantic import ValidationError
 from sqlalchemy import Integer, Select, and_, case, cast, delete, func, or_, select, text
 from sqlalchemy.orm import Session
 
-from serverpilot import SCHEMA_VERSION, __version__, retention
+from serverpilot import SCHEMA_VERSION, __version__, directory, retention
+from serverpilot.agent_identity import project_slug
 from serverpilot.config import (
     RESERVED_SYSTEM_ID,
     CollectorSettings,
@@ -32,7 +33,16 @@ from serverpilot.config import (
     stale_after_seconds,
 )
 from serverpilot.database import Database, search_key
+from serverpilot.delegation import Ledger, acknowledge, denied, policy_state
 from serverpilot.freshness import Freshness, freshness_of
+from serverpilot.host_identity import (
+    HostKey,
+    HostKeyError,
+    HostTrust,
+    normalize_host,
+    parse_ssh,
+    split_address,
+)
 from serverpilot.job_planner import Estimate, QueuedJob
 from serverpilot.job_planner import Server as PlannedServer
 from serverpilot.job_planner import estimate as estimate_jobs
@@ -61,6 +71,7 @@ from serverpilot.models import (
     OperatorReturn,
     ProcessObservation,
     Project,
+    ProjectDelegation,
     ProviderState,
     ResourceAllocation,
     Revision,
@@ -76,9 +87,12 @@ from serverpilot.schemas import (
     CollectorSettingsUpdate,
     EndpointCreate,
     EndpointObservation,
+    EndpointTrust,
     EndpointUpdate,
+    JobRef,
     JobSpec,
     NodeObservation,
+    ProjectUpdate,
     RequestCreate,
     ResourceConstraints,
     ServerGroupCreate,
@@ -258,6 +272,7 @@ class BrokerService:
         self._short_window = ShortWindow(SHORT_AVERAGE_WINDOW_SECONDS)
         self._provider_operation_locks: dict[str, asyncio.Lock] = {}
         self._connection_locks: dict[str, asyncio.Lock] = {}
+        self.host_trust = HostTrust()
 
     # ---- initialization, identity and transaction primitives -----------------
 
@@ -295,17 +310,9 @@ class BrokerService:
             if revision is None:
                 session.add(Revision(id=1, value=0, updated_at=now))
             saved_interval = self._saved_collector_interval(session)
-            # inventory.yaml is a bootstrap seed: it fills the endpoint table
-            # once, while that table is empty, and `serverpilot import-servers`
-            # writes one for that first fill. It is never re-applied over rows
-            # that already exist. It used to be, on every start where any
-            # endpoint lacked an owner project -- which is every endpoint the
-            # app creates -- so a file left over from the first install kept
-            # overwriting workspace paths and group membership a user had
-            # changed in the app, and deletion tombstones existed to stop it
-            # resurrecting servers the user had removed.
-            has_inventory = (session.scalar(select(func.count()).select_from(Endpoint)) or 0) > 0
-            if not has_inventory:
+            # An empty server list after a removal is still a deliberate
+            # inventory. Never resurrect deleted groups or undo their renames.
+            if revision is None and session.scalar(select(Endpoint.id).limit(1)) is None:
                 self._seed_from_inventory(session, now)
             self._ensure_system_identity(session, now)
             self._normalize_legacy_workload_conflicts(
@@ -428,30 +435,22 @@ class BrokerService:
 
     def _upsert_server_groups(self, session: Session, now: datetime) -> None:
         for configured in self.inventory.server_groups:
-            group = session.get(ServerGroup, configured.id)
-            if group is None:
-                session.add(
-                    ServerGroup(
-                        id=configured.id,
-                        display_name=configured.display_name,
-                        workspace_path=configured.workspace_path,
-                        environment_notes=configured.environment_notes,
-                        description=configured.description,
-                        created_at=now,
-                        updated_at=now,
-                    )
-                )
+            if session.get(ServerGroup, configured.id) is not None:
                 continue
-            if group.workspace_path != configured.workspace_path:
-                self._reject_group_workspace_change_if_keepalive(
-                    session, group.id, fields=["workspace_path"]
+            name = directory.single_line(configured.display_name)
+            self._require_free_group_name(session, name)
+            session.add(
+                ServerGroup(
+                    id=configured.id,
+                    display_name=name,
+                    workspace_path=configured.workspace_path,
+                    environment_notes=configured.environment_notes,
+                    description=configured.description,
+                    created_at=now,
+                    updated_at=now,
                 )
-            group.display_name = configured.display_name
-            group.workspace_path = configured.workspace_path
-            group.environment_notes = configured.environment_notes
-            group.description = configured.description
-            group.updated_at = now
-        session.flush()
+            )
+            session.flush()
 
     def _reject_group_workspace_change_if_keepalive(
         self,
@@ -644,6 +643,158 @@ class BrokerService:
         return actor, project
 
     @staticmethod
+    def _check_version(entry: directory.DirectoryEntry | None, expected: str | None) -> None:
+        if expected is None:
+            return
+        if entry is None or directory.version(entry) != expected:
+            scope = {}
+            if isinstance(entry, ServerGroup):
+                scope["group"] = entry.display_name
+            elif isinstance(entry, Endpoint):
+                scope["server"] = entry.id
+            raise BrokerError(
+                "state_changed", "this entry changed; read its current details before editing",
+                status_code=409,
+                details={"scope": scope, "version": directory.version(entry) if entry else None},
+            )
+
+    @classmethod
+    def _check_target_versions(cls, session: Session, request: RequestCreate | JobSpec) -> None:
+        if request.group_version is None and request.server_version is None:
+            return
+        if isinstance(request, RequestCreate):
+            groups = request.constraints.server_group_ids
+            servers = request.constraints.endpoint_ids
+            group_id = groups[0] if len(groups) == 1 else None
+            server_id = servers[0] if len(servers) == 1 else None
+        else:
+            group_id, server_id = request.server_group_id, request.server_id
+        if request.group_version is not None:
+            cls._check_version(session.get(ServerGroup, group_id) if group_id else None, request.group_version)
+        if request.server_version is not None:
+            cls._check_version(session.get(Endpoint, server_id) if server_id else None, request.server_version)
+
+    @staticmethod
+    def _update_guide(
+        entry: directory.DirectoryEntry, patch: directory.GuidePatch | None, actor: ActorContext, now: datetime,
+    ) -> bool:
+        return directory.merge_guide(entry, patch, actor.session_project or actor.id, now)
+
+    @staticmethod
+    def _require_free_group_name(session: Session, name: str, *, except_id: str | None = None) -> None:
+        # SQLite NOCASE only folds ASCII. This check runs under BEGIN IMMEDIATE.
+        for key, current in session.execute(select(ServerGroup.id, ServerGroup.display_name)):
+            if key != except_id and current.casefold() == name.casefold():
+                raise BrokerError(
+                    "server_group_name_exists", "a group already uses this name", status_code=409,
+                    details={"name": current},
+                )
+
+    @classmethod
+    def _resolve_group_name(cls, session: Session, name: str, expected_version: str | None = None) -> ServerGroup:
+        try:
+            name = directory.single_line(name)
+        except ValueError as exc:
+            raise BrokerError("invalid_group_name", "provide one group name", status_code=422) from exc
+        group = session.scalar(select(ServerGroup).where(ServerGroup.display_name == name))
+        if group is None:
+            raise BrokerError(
+                "server_group_not_found", "no group has that name", status_code=404,
+                details={"groups": list(session.scalars(select(ServerGroup.display_name).order_by(ServerGroup.display_name)))},
+            )
+        cls._check_version(group, expected_version)
+        return group
+
+    @staticmethod
+    def _resolve_server(session: Session, server: str) -> Endpoint:
+        key = server.strip()
+        user = None
+        command = key.split(maxsplit=1)[:1] == ["ssh"] and len(key) > 3
+        if command or ":" in key:
+            try:
+                if command:
+                    host, port, user = parse_ssh(key)
+                else:
+                    host, port = split_address(key)
+            except ValueError as exc:
+                raise BrokerError("invalid_server", str(exc), status_code=422) from exc
+            matches = []
+            for endpoint in session.scalars(select(Endpoint).where(Endpoint.port == port)):
+                try:
+                    if normalize_host(endpoint.host) == host:
+                        matches.append(endpoint)
+                except ValueError:
+                    continue
+        else:
+            matches = list(session.scalars(select(Endpoint).where(or_(Endpoint.id == key, Endpoint.ssh_alias == key))))
+        if not matches:
+            raise BrokerError("endpoint_not_found", "no registered server matches that address or name", status_code=404)
+        if len(matches) != 1:
+            raise BrokerError(
+                "ambiguous_server", "more than one server matches; specify host:port", status_code=409,
+                details={"servers": [item.id for item in matches]},
+            )
+        endpoint = matches[0]
+        if user is not None and endpoint.ssh_user != user:
+            raise BrokerError(
+                "ssh_user_mismatch", "this address is registered under another SSH account", status_code=409,
+                details={"server": endpoint.id, "user": endpoint.ssh_user},
+            )
+        return endpoint
+
+    def directory(
+        self, actor: ActorContext, *, group: str | None = None, server: str | None = None,
+        expected_version: str | None = None,
+    ) -> dict[str, Any]:
+        """Resolve names strictly. Include agent facts only for the requested scope."""
+        self._require_role(actor, {"viewer", "allocator", "operator", "admin"})
+        if (server is not None and group is not None) or (
+            server is None and group is None and expected_version is not None
+        ):
+            raise BrokerError("invalid_scope", "specify exactly one group or server for a detail query", status_code=422)
+
+        def operation(session: Session) -> dict[str, Any]:
+            # Resolve the selected entry, parent name and membership against
+            # one revision, including when a second window is moving a server.
+            session.execute(text("BEGIN"))
+            result: dict[str, Any]
+            if server is not None:
+                endpoint = self._resolve_server(session, server)
+                self._check_version(endpoint, expected_version)
+                parent = session.get(ServerGroup, endpoint.server_group_id) if endpoint.server_group_id else None
+                result = {"endpoint": {
+                    **self._endpoint_dict(endpoint, server_groups={parent.id: parent} if parent else {}),
+                    **directory.guide_detail(endpoint),
+                }}
+                if parent:
+                    result["server_group"] = {**self._server_group_dict(parent), **directory.guide_detail(parent)}
+                return result
+            query = select(Endpoint).order_by(Endpoint.id)
+            if group is not None:
+                parent = self._resolve_group_name(session, group, expected_version)
+                result = {"server_group": {**self._server_group_dict(parent), **directory.guide_detail(parent)}}
+                query = query.where(Endpoint.server_group_id == parent.id)
+            else:
+                result = {"server_groups": [
+                    {"id": item.id, "display_name": item.display_name, "workspace_path": item.workspace_path,
+                     "version": directory.version(item)}
+                    for item in self._server_groups_by_id(session).values()
+                ]}
+            result["endpoints"] = []
+            for item in session.scalars(query):
+                member = {
+                    "id": item.id, "host": item.host, "port": item.port, "ssh_user": item.ssh_user,
+                    "ssh_alias": item.ssh_alias, "server_group_id": item.server_group_id,
+                    "version": directory.version(item),
+                }
+                if group is not None:
+                    member["has_guide"] = bool(json_load(item.guide_json).get("topics"))
+                result["endpoints"].append(member)
+            return result
+
+        return self._read(operation)
+
+    @staticmethod
     def _server_groups_by_id(session: Session) -> dict[str, ServerGroup]:
         return {
             group.id: group
@@ -656,7 +807,7 @@ class BrokerService:
             "id": group.id,
             "display_name": group.display_name,
             "workspace_path": group.workspace_path,
-            "environment_notes": group.environment_notes,
+            "version": directory.version(group),
             "description": group.description,
             "created_at": _iso(group.created_at),
             "updated_at": _iso(group.updated_at),
@@ -835,6 +986,7 @@ class BrokerService:
                 except ValidationError as exc:
                     unreadable.append((endpoint.id, str(exc)))
                     continue
+                config._record_version = directory.version(endpoint)
                 values.append(config)
             for endpoint_id, detail in unreadable:
                 logger.warning(
@@ -846,7 +998,7 @@ class BrokerService:
 
         return self._read(operation)
 
-    def collector_endpoint(self, endpoint_id: str) -> EndpointConfig:
+    def collector_endpoint(self, endpoint_id: str, *, expected_version: str | None = None) -> EndpointConfig:
         """Return one sealed endpoint configuration for targeted verification.
 
         A stop verification must remain possible after an endpoint is paused,
@@ -859,7 +1011,8 @@ class BrokerService:
                 raise BrokerError(
                     "endpoint_not_collectable", "endpoint does not exist", status_code=404
                 )
-            return EndpointConfig(
+            self._check_version(endpoint, expected_version)
+            config = EndpointConfig(
                 id=endpoint.id,
                 host=endpoint.host,
                 port=endpoint.port,
@@ -879,6 +1032,8 @@ class BrokerService:
                 expected_gpu_total_vram_mib=endpoint.expected_gpu_total_vram_mib,
                 project_ids=[],
             )
+            config._record_version = directory.version(endpoint)
+            return config
 
         return self._read(operation)
 
@@ -918,6 +1073,7 @@ class BrokerService:
             return {
                 "observed": freshness.observed,
                 "observed_at": _iso(freshness.observed_at),
+                "fresh": freshness.fresh,
                 "gpu_count": gpu_count,
                 "resource_kind": endpoint.resource_kind,
                 "error": freshness.error_detail,
@@ -963,7 +1119,7 @@ class BrokerService:
         revision = session.get(Revision, 1)
         return revision.value if revision is not None else 0
 
-    def local_actor(self, actor_id: str) -> ActorContext:
+    def local_actor(self, actor_id: str, *, register: bool = True) -> ActorContext:
         """Resolve a cooperative loopback label, never an administrator.
 
         The label is intentionally not a credential.  It records ownership so
@@ -988,7 +1144,7 @@ class BrokerService:
 
         def resolve(session: Session) -> ActorContext | None:
             stored_actor = session.get(Actor, normalized)
-            if stored_actor is None:
+            if stored_actor is None and register:
                 return None
             project_ids = frozenset(session.scalars(select(Project.id)).all())
             return ActorContext(id=normalized, role="allocator", project_ids=project_ids)
@@ -1782,6 +1938,7 @@ class BrokerService:
                     previous = self._idempotent(session, actor=actor, action="request.create", key=idempotency_key)
                     if previous is not None:
                         return previous, "", False
+                self._check_target_versions(session, request_data)
                 now = utcnow()
                 project = self._ensure_claim_project(session, request_data.project_id, now)
                 if not project.enabled:
@@ -1819,6 +1976,7 @@ class BrokerService:
                     if existing.state in {"failed", "released", "expired"}:
                         raise BrokerError("allocation_attempt_ended", "this request has ended; use a new idempotency key", status_code=409)
                     return None, existing.id, False
+                self._check_project_request(session, request_data, now)
                 gpu_usage, lease_usage = self._project_usage(session)
                 blocked = self._project_can_allocate(session, project, constraints, gpu_usage, lease_usage)
                 if blocked:
@@ -1963,6 +2121,7 @@ class BrokerService:
         )
         return {
             "id": endpoint.id,
+            "version": directory.version(endpoint),
             "host": endpoint.host,
             "port": endpoint.port,
             "ssh_user": endpoint.ssh_user,
@@ -1970,6 +2129,7 @@ class BrokerService:
             "workspace_path": effective,
             "workspace_path_override": endpoint.workspace_path,
             "server_group_id": endpoint.server_group_id,
+            "server_group_name": group.display_name if group else None,
             "observation_profile": endpoint.observation_profile,
             "keepalive_adapter_id": endpoint.keepalive_adapter_id,
             "keepalive_policy": endpoint.keepalive_policy,
@@ -3247,7 +3407,8 @@ class BrokerService:
         )
 
     def set_keepalive_targets(
-        self, actor: ActorContext, endpoint_id: str, targets: KeepaliveTargets
+        self, actor: ActorContext, endpoint_id: str, targets: KeepaliveTargets,
+        *, expected_version: str | None = None,
     ) -> bool:
         """Store what this server's held cards are driven to; True when running workers hold other targets.
 
@@ -3263,6 +3424,7 @@ class BrokerService:
             if endpoint is None:
                 raise BrokerError("endpoint_not_found", "endpoint does not exist", status_code=404)
             self._require_endpoint_manager(actor, endpoint)
+            self._check_version(endpoint, expected_version)
             before = self._endpoint_keepalive_targets(endpoint)
             if before == targets:
                 return False
@@ -3371,6 +3533,7 @@ class BrokerService:
             result = {
                 "event_id": event_id,
                 "snapshot_revision": revision,
+                "version": directory.version(endpoint),
                 "changed": changed,
                 "keepalive": self._endpoint_keepalive_summary(session, endpoint, now),
             }
@@ -5782,12 +5945,12 @@ class BrokerService:
                 "ignore_reason": "stale_observation",
                 "current_observed_at": _iso(current_observed_at),
             }
+        # Hardware observations must never invalidate a pending edit to a
+        # server's configuration, even on its first successful collection.
         if observation.gpu_probe_status == "cpu_only":
             endpoint.resource_kind = "cpu_only"
-            endpoint.updated_at = now
         elif observation.gpus:
             endpoint.resource_kind = "gpu"
-            endpoint.updated_at = now
         host_cpu_total_ticks = observation.host.cpu_total_ticks
         host_cpu_idle_ticks = observation.host.cpu_idle_ticks
         host_cpu_usage_usec = observation.host.cpu_usage_usec
@@ -6138,6 +6301,7 @@ class BrokerService:
         *,
         provider: str = "raw-ssh",
         implementation_version: str | None = None,
+        expected_version: str | None = None,
     ) -> dict[str, Any]:
         """Persist one all-or-nothing read-only endpoint observation.
 
@@ -6154,6 +6318,8 @@ class BrokerService:
         def operation(session: Session) -> dict[str, Any]:
             now = utcnow()
             endpoint = session.get(Endpoint, observation.endpoint_id)
+            if expected_version is not None and (endpoint is None or directory.version(endpoint) != expected_version):
+                return {"error": "state_changed", "ignored": True, "ignore_reason": "endpoint_changed"}
             if endpoint is None:
                 raise BrokerError(
                     "endpoint_not_found", "collector reported an unknown endpoint", status_code=404
@@ -6396,6 +6562,7 @@ class BrokerService:
         error_code: str = "local_error",
         *,
         provider: str = "raw-ssh",
+        expected_version: str | None = None,
     ) -> None:
         """Record one failed attempt, with a code from the closed vocabulary.
 
@@ -6406,6 +6573,8 @@ class BrokerService:
         def operation(session: Session) -> None:
             now = utcnow()
             endpoint = session.get(Endpoint, endpoint_id)
+            if expected_version is not None and (endpoint is None or directory.version(endpoint) != expected_version):
+                return
             if endpoint is None:
                 raise BrokerError(
                     "endpoint_not_found", "collector reported an unknown endpoint", status_code=404
@@ -6511,20 +6680,27 @@ class BrokerService:
     ) -> dict[str, Any] | None:
         """Answer a repeated apply with its lease; refuse one that disagrees."""
 
-        if actor.session_id is None:
-            return None
-        lease = session.scalar(select(Lease).where(
-            Lease.project_id == request_data.project_id,
-            Lease.task_ref == request_data.task_ref,
-            Lease.released_at.is_(None),
-            Lease.owner_session_id.is_not(None),
-        ))
+        if self._active_job(session, request_data.project_id, request_data.task_ref):
+            raise BrokerError("task_is_job", "this task is queued; inspect its run with status", status_code=409)
+        lease = self._find_task_lease(session, request_data.project_id, request_data.task_ref)
         if lease is None:
             return None
+        self._refuse_queue_held(actor, lease)
         self._require_available_lease(lease)
         count = self._lease_card_count(session, lease)
         mine = self._can_manage_lease(actor, lease)
         if mine and count == request_data.constraints.gpu_count:
+            previous = self._lease_constraints(lease)
+            for field in ("server_group_ids", "endpoint_ids", "min_available_cpu_cores", "min_available_memory_mib"):
+                requested = getattr(request_data.constraints, field)
+                if requested and requested != getattr(previous, field):
+                    raise BrokerError(
+                        "task_already_held", "this task has a different original target; inspect its run",
+                        status_code=409, details={"lease_id": lease.id, "gpu_count": count, "held_by_you": True},
+                    )
+            now = utcnow()
+            lease.last_heartbeat_at = now
+            self._keep_idle_cards(session, lease, actor, now)
             return {"lease": self._lease_dict(session, lease), "existing": True,
                     "snapshot_revision": self._revision(session)}
         raise BrokerError(
@@ -6541,7 +6717,7 @@ class BrokerService:
             Lease.kind == "workload",
             Lease.task_ref == task,
             Lease.released_at.is_(None),
-            or_(Lease.project_id == project_id, Lease.owner_session_id.is_(None)),
+            Lease.project_id == project_id,
         ).order_by(Lease.issued_at.desc()))
 
     def task_holding(
@@ -6556,7 +6732,7 @@ class BrokerService:
             ):
                 raise BrokerError(
                     "task_is_job",
-                    "this task is a queued job: gpu_status(task) shows it, gpu_release(task) cancels it",
+                    "this task is queued; inspect its run with status",
                     status_code=409,
                 )
             if lease is None:
@@ -6570,21 +6746,6 @@ class BrokerService:
 
         return self._read(operation)
 
-    def task_held_elsewhere(self, project_id: str, task: str) -> dict[str, Any] | None:
-        """Another project's live task of this name, which take_over cannot reach."""
-
-        def operation(session: Session) -> dict[str, Any] | None:
-            lease = session.scalar(select(Lease).where(
-                Lease.kind == "workload",
-                Lease.task_ref == task,
-                Lease.released_at.is_(None),
-                Lease.project_id != project_id,
-                Lease.owner_session_id.is_not(None),
-            ).order_by(Lease.issued_at.desc()))
-            return None if lease is None else {"lease_id": lease.id, "project": lease.project_id}
-
-        return self._read(operation)
-
     def idle_card_ids(self, lease_id: str) -> list[str]:
         """Cards of a lease that are running nothing, the ones a smaller count gives up."""
 
@@ -6595,7 +6756,7 @@ class BrokerService:
             )).all()
             return [
                 card.gpu_id for card in cards
-                if not self._current_processes(session, card.gpu_id, now)
+                if self._card_idleness(session, card, now) is True
             ]
 
         return self._read(operation)
@@ -6684,7 +6845,8 @@ class BrokerService:
         return self._write(operation)
 
     def resize_request_data(self, actor: ActorContext, lease_id: str, *, add_count: int,
-                            server_id: str | None, server_group_id: str | None) -> RequestCreate:
+                            server_id: str | None, server_group_id: str | None,
+                            server_version: str | None = None, group_version: str | None = None) -> RequestCreate:
         """What adding cards amounts to, as a claim the keepalive handoff can read."""
 
         def operation(session: Session) -> RequestCreate:
@@ -6692,9 +6854,9 @@ class BrokerService:
             constraints: dict[str, Any] = {"gpu_count": add_count, "same_host": True}
             if server_group_id is not None:
                 constraints["server_group_ids"] = [server_group_id]
-            elif server_id is not None:
+            if server_id is not None:
                 constraints["endpoint_ids"] = [server_id]
-            else:
+            elif server_group_id is None:
                 constraints["endpoint_ids"] = sorted({
                     session.get(GPUDevice, card.gpu_id).endpoint_id
                     for card in session.scalars(select(LeaseResource).where(
@@ -6704,11 +6866,47 @@ class BrokerService:
             request = RequestCreate(
                 project_id=lease.project_id, task_ref=lease.task_ref, purpose=lease.purpose,
                 duration_seconds=lease.duration_seconds, constraints=constraints,
+                server_version=server_version, group_version=group_version,
             )
             self._require_known_scope(session, request.constraints)
+            self._enforce_direct_group_selection(session, request.constraints, now=utcnow())
+            self._check_target_versions(session, request)
             return request
 
         return self._read(operation)
+
+    @staticmethod
+    def _check_lease_version(lease: Lease, project_id: str | None, expected_epoch: int | None) -> None:
+        if project_id is not None and project_id != lease.project_id:
+            raise BrokerError("lease_forbidden", "this run belongs to another project", status_code=403)
+        if expected_epoch is not None and expected_epoch != lease.resource_epoch:
+            raise BrokerError(
+                "epoch_conflict", "this run's cards changed; inspect it again", status_code=409,
+                details={"resource_epoch": lease.resource_epoch},
+            )
+
+    def _require_observed_cards(
+        self, session: Session, cards: list[LeaseResource], now: datetime, *, idle: bool,
+    ) -> None:
+        """Neither old measurements nor silence can prove a safe return."""
+
+        for card in cards:
+            gpu = session.get(GPUDevice, card.gpu_id)
+            freshness = self._endpoint_freshness(session, gpu.endpoint_id, now) if gpu else None
+            if (not gpu or not self._resources_have_fresh_telemetry(session, [card], now)
+                    or self._node_observation_error(session, gpu)
+                    or not freshness or not freshness.fresh or freshness.error_code):
+                raise BrokerError(
+                    "observation_required", "wait for a complete, fresh observation before returning cards",
+                    status_code=409, details={"gpu_id": card.gpu_id},
+                )
+        if idle:
+            busy = [self._gpu_uuid(session, card.gpu_id) for card in cards
+                    if self._current_processes(session, card.gpu_id, now)]
+            if busy:
+                raise BrokerError(
+                    "card_in_use", "a process still runs on these GPUs", status_code=409, details={"gpu_ids": busy},
+                )
 
     def resize_lease(
         self,
@@ -6718,6 +6916,7 @@ class BrokerService:
         add_request: RequestCreate | None,
         remove_gpu_ids: list[str],
         expected_epoch: int | None,
+        project_id: str | None = None,
     ) -> dict[str, Any]:
         """Change a lease's cards in one transaction: all of it, or none of it."""
 
@@ -6732,11 +6931,7 @@ class BrokerService:
                 raise BrokerError(
                     "resize_unsupported", "a scheduler allocation cannot change cards; apply for a new task", status_code=409,
                 )
-            if expected_epoch is not None and expected_epoch != lease.resource_epoch:
-                raise BrokerError(
-                    "epoch_conflict", "the lease's cards have changed", status_code=409,
-                    details={"resource_epoch": lease.resource_epoch},
-                )
+            self._check_lease_version(lease, project_id, expected_epoch)
             now = utcnow()
             active = session.scalars(select(LeaseResource).where(
                 LeaseResource.lease_id == lease.id, LeaseResource.active.is_(True)
@@ -6752,21 +6947,15 @@ class BrokerService:
                     details={"gpu_ids": unknown,
                              "held": sorted(self._gpu_uuid(session, card.gpu_id) for card in active)},
                 )
-            busy = [
-                gpu_id
-                for gpu_id in remove_gpu_ids
-                if self._current_processes(session, by_gpu[gpu_id].gpu_id, now)
-            ]
-            if busy:
-                raise BrokerError(
-                    "card_in_use", "a process still runs on this GPU", status_code=409, details={"gpu_ids": busy},
-                )
+            removed = [by_gpu[gpu_id] for gpu_id in remove_gpu_ids]
+            if len({card.gpu_id for card in removed}) != len(removed):
+                raise BrokerError("duplicate_gpu", "name each card only once", status_code=422)
+            self._require_observed_cards(session, removed, now, idle=True)
             if len(remove_gpu_ids) >= len(active) and add_request is None:
                 raise BrokerError("use_release", "to return every card, end the task", status_code=409)
             added: list[GPUDevice] = []
             revision = self._bump_revision(session, now)
             before = self._lease_dict(session, lease)
-            removed = [by_gpu[gpu_id] for gpu_id in remove_gpu_ids]
             if removed:
                 self._settle_cards(
                     lease, removed, reason="returned by holder", released_by=actor.id, now=now,
@@ -6804,7 +6993,10 @@ class BrokerService:
     def _add_cards(
         self, session: Session, lease: Lease, request_data: RequestCreate, now: datetime
     ) -> list[GPUDevice]:
+        self._check_target_versions(session, request_data)
+        self._enforce_direct_group_selection(session, request_data.constraints, now=now)
         constraints = request_data.constraints
+        self._check_project_request(session, request_data, now)
         project = session.get(Project, lease.project_id)
         gpu_usage, _lease_usage = self._project_usage(session)
         # The concurrency limit counts leases, and this adds none.
@@ -6879,44 +7071,67 @@ class BrokerService:
         project_id: str | None,
         keep_idle: bool = False,
         include_entry: bool = False,
+        heartbeat: bool = True,
+        resume: bool = False,
+        expected_epoch: int | None = None,
     ) -> dict[str, Any]:
-        """Answer a holder in a few hundred bytes. Asking is the heartbeat."""
+        """Read without advancing liveness or the audit cursor unless the holder checks in."""
 
-        self._require_role(actor, MUTATING_ROLES)
+        if heartbeat:
+            self._require_role(actor, MUTATING_ROLES)
+        if (task is None) == (lease_id is None):
+            raise BrokerError("run_required", "choose exactly one task or run", status_code=422)
 
         def operation(session: Session) -> dict[str, Any]:
-            if task is not None and lease_id is None:
-                job = self._task_job(session, project_id or "", task)
-                if job is not None:
-                    return {"task": task, "job": self._job_views(session, utcnow(), jobs=[job])[job.id]}
+            now = utcnow()
+            if not heartbeat:
+                job = (session.get(Job, lease_id) if lease_id is not None
+                       else self._task_job(session, project_id or "", task or ""))
+                if job is not None and job.project_id == project_id:
+                    return {"task": job.task_ref, "job": self._job_views(session, now, jobs=[job])[job.id]}
             lease = (
                 session.get(Lease, lease_id)
                 if lease_id is not None
-                else self._find_task_lease(session, project_id or "", task or "")
+                else session.scalar(select(Lease).where(
+                    Lease.project_id == project_id, Lease.task_ref == task, Lease.kind == "workload",
+                ).order_by(Lease.released_at.is_(None).desc(), Lease.issued_at.desc()))
             )
-            if lease is None and task is not None:
-                lease = session.scalar(select(Lease).where(
-                    Lease.project_id == project_id, Lease.task_ref == task,
-                ).order_by(Lease.issued_at.desc()))
-            if lease is None and task is not None:
-                # Every reply carries the lease id, so agents reach for it.
-                lease = session.get(Lease, task)
-            if lease is None:
-                raise BrokerError("lease_not_found", "no such lease", status_code=404)
-            lease = self._agent_lease(session, actor, lease.id)
-            now = utcnow()
-            changes = self._unseen_changes(session, lease)
+            if lease is None or lease.kind != "workload":
+                raise BrokerError("lease_not_found", "no such run", status_code=404)
+            self._refuse_queue_held(actor, lease)
+            if heartbeat and resume and lease.owner_session_id is None and lease.state in ACTIVE_LEASE_STATES:
+                self._check_lease_version(lease, project_id, expected_epoch)
+                if not actor.session_id or actor.session_project != lease.project_id:
+                    raise BrokerError("lease_forbidden", "resume in this run's project", status_code=403)
+                lease.owner_session_id = actor.session_id
+                lease.actor_id = actor.id
+                for allocation in self._allocations(session, lease.id):
+                    allocation.actor_id = actor.id
+                self._bump_revision(session, now)
+                self._audit(
+                    session, actor_id=actor.id, action="lease.taken_over", resource_type="lease",
+                    resource_id=lease.id, result="success", summary={"from_session": None, "reason": "resume"}, now=now,
+                )
+            if heartbeat:
+                lease = self._agent_lease(session, actor, lease.id)
+            self._check_lease_version(lease, project_id, expected_epoch)
+            changes = self._unseen_changes(session, lease, consume=heartbeat)
+            scope = self._lease_constraints(lease)
+            group = session.get(ServerGroup, scope.server_group_ids[0]) if scope.server_group_ids else None
+            base = {
+                "lease_id": lease.id, "state": lease.state, "task": lease.task_ref,
+                "resource_epoch": lease.resource_epoch, "changes": changes,
+                "return_pending": lease.pending_return is not None,
+                "group": group.display_name if group else None,
+                "server_id": scope.endpoint_ids[0] if scope.endpoint_ids else None,
+                "servers": sorted({item.endpoint_id for item in self._allocations(session, lease.id)}),
+            }
             if lease.state in TERMINAL_LEASE_STATES:
-                return {
-                    "lease_id": lease.id, "state": lease.state, "task": lease.task_ref,
-                    "resource_epoch": lease.resource_epoch, "changes": changes,
-                    "ended": {"reason": lease.release_reason, "at": _iso(lease.released_at)},
-                }
-            lease.last_heartbeat_at = now
-            kept = self._keep_idle_cards(session, lease, actor, now) if keep_idle else None
-            cards = session.scalars(select(LeaseResource).where(
-                LeaseResource.lease_id == lease.id, LeaseResource.active.is_(True)
-            )).all()
+                return {**base, "ended": {"reason": lease.release_reason, "at": _iso(lease.released_at)}}
+            if heartbeat:
+                lease.last_heartbeat_at = now
+            kept = self._keep_idle_cards(session, lease, actor, now) if heartbeat and keep_idle else None
+            cards = self._active_cards(session, lease)
             at_risk = []
             working_endpoints = self._working_endpoints(session, cards, now)
             keepalive_endpoints = self._keepalive_enforced_endpoints(session, cards)
@@ -6939,18 +7154,20 @@ class BrokerService:
                     ),
                 })
             result: dict[str, Any] = {
-                "lease_id": lease.id, "state": lease.state, "task": lease.task_ref,
-                "gpu_count": self._lease_card_count(session, lease),
-                "gpus": self._held_models(session, lease, cards),
-                "resource_epoch": lease.resource_epoch, "at_risk": at_risk, "changes": changes,
+                **base, "gpu_count": self._lease_card_count(session, lease),
+                "gpus": self._held_models(session, lease, cards), "at_risk": at_risk,
             }
             if kept is not None:
                 result["kept_idle"] = kept
             if include_entry:
                 result["lease"] = self._lease_dict(session, lease)
+                result["lease"]["process_keys"] = sorted(
+                    self._process_key(process)
+                    for card in cards for process in self._current_processes(session, card.gpu_id, now)
+                )
             return result
 
-        return self._write(operation)
+        return self._write(operation) if heartbeat else self._read(operation)
 
     def _held_models(
         self, session: Session, lease: Lease, cards: Iterable[LeaseResource]
@@ -6975,7 +7192,7 @@ class BrokerService:
         ]
 
     @staticmethod
-    def _unseen_changes(session: Session, lease: Lease) -> list[dict[str, Any]]:
+    def _unseen_changes(session: Session, lease: Lease, *, consume: bool) -> list[dict[str, Any]]:
         """What happened to this lease since its holder last asked."""
 
         events = session.scalars(select(AuditEvent).where(
@@ -6984,7 +7201,7 @@ class BrokerService:
             AuditEvent.action.in_(LEASE_CHANGE_ACTIONS),
             AuditEvent.id > (lease.agent_seen_audit_id or 0),
         ).order_by(AuditEvent.id)).all()
-        if events:
+        if consume and events:
             lease.agent_seen_audit_id = events[-1].id
         return [
             {"action": event.action.removeprefix("lease."), "at": _iso(event.created_at),
@@ -7019,16 +7236,15 @@ class BrokerService:
                     continue
                 row = {
                     "lease_id": lease.id,
+                    "resource_epoch": lease.resource_epoch,
                     "task": lease.task_ref,
                     "project": lease.project_id,
                     "gpu_count": self._lease_card_count(session, lease),
                 }
-                if actor.session_id is not None and lease.owner_session_id == actor.session_id:
-                    mine.append(row)
-                elif lease.owner_session_id is not None and lease.project_id == project_id:
+                if lease.owner_session_id is not None and lease.project_id == project_id:
                     # The project's other sessions can act on these directly.
                     mine.append(row)
-                elif lease.owner_session_id is None:
+                elif lease.owner_session_id is None and lease.project_id == project_id:
                     recoverable.append(row)
                 else:
                     other_cards += row["gpu_count"]
@@ -7102,7 +7318,7 @@ class BrokerService:
         if cls._held_for_queue(lease) and not cls._is_queue_actor(actor):
             raise BrokerError(
                 "held_by_queue",
-                "these cards belong to a queued job; cancel the job (gpu_release(task)) to return them",
+                "these cards belong to a queued job; inspect the job and use task_control",
                 status_code=409,
             )
 
@@ -7155,10 +7371,17 @@ class BrokerService:
             return active
         if self._find_task_lease(session, project_id, task) is not None:
             return None
-        return session.scalar(select(Job).where(
+        last = session.scalar(select(Job).where(
             Job.project_id == project_id, Job.task_ref == task,
             Job.ended_at >= utcnow() - timedelta(seconds=JOB_RECENT_SECONDS),
-        ).order_by(Job.sequence.desc()))
+        ).order_by(Job.ended_at.desc(), Job.sequence.desc()))
+        if last is not None and session.scalar(select(Lease.id).where(
+            Lease.kind == "workload", Lease.project_id == project_id, Lease.task_ref == task,
+            Lease.issued_at >= last.ended_at,
+            or_(Lease.owner_session_id.is_(None), ~Lease.owner_session_id.like(f"{JOB_LEASE_OWNER_PREFIX}%")),
+        ).limit(1)) is not None:
+            return None
+        return last
 
     @staticmethod
     def _job_server_ids(session: Session, group_id: str | None, pinned: str | None) -> tuple[str, ...]:
@@ -7168,7 +7391,10 @@ class BrokerService:
 
         endpoints = session.scalars(select(Endpoint)).all()
         if pinned is not None:
-            chosen = [item for item in endpoints if item.id == pinned]
+            chosen = [
+                item for item in endpoints
+                if item.id == pinned and (group_id is None or item.server_group_id == group_id)
+            ]
         elif group_id is not None:
             chosen = [item for item in endpoints if item.server_group_id == group_id]
         else:
@@ -7205,6 +7431,15 @@ class BrokerService:
         totals = self._server_card_totals(session)
         largest = max((totals[server] for server in servers), default=0)
         if spec.gpu_count > largest:
+            unknown = session.scalar(select(func.count()).select_from(Endpoint).where(
+                Endpoint.id.in_(servers), Endpoint.resource_kind == "unknown",
+            ))
+            if unknown:
+                raise BrokerError(
+                    "no_capacity", "capacity is unknown until collection succeeds", status_code=409,
+                    details={"task": spec.task, "gpu_count": spec.gpu_count, "retry_after_seconds": 30,
+                             "reason": "unknown_capacity", "excluded": {"unknown_capacity": unknown}},
+                )
             raise BrokerError(
                 "gpu_count_too_large",
                 f"no server in reach has {spec.gpu_count} GPUs; the most is {largest}",
@@ -7243,6 +7478,8 @@ class BrokerService:
         project_id: str,
         jobs: list[JobSpec],
         replace: bool = False,
+        authorized_once: bool = False,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         """Put commands in the queue, in the order given, or update queued ones in place."""
 
@@ -7257,6 +7494,16 @@ class BrokerService:
 
         def operation(session: Session) -> dict[str, Any]:
             now = utcnow()
+            fingerprint = hashlib.sha256(json_dump({
+                "project": project_id, "replace": replace, "authorized_once": authorized_once,
+                "jobs": [spec.model_dump() for spec in jobs],
+            }).encode()).hexdigest()
+            if idempotency_key is not None:
+                prior = self._idempotent(session, actor=actor, action="jobs.submit", key=idempotency_key)
+                if prior is not None:
+                    if prior["fingerprint"] != fingerprint:
+                        raise BrokerError("idempotency_conflict", "the batch request changed", status_code=409)
+                    return prior["result"]
             self._ensure_claim_project(session, project_id, now)
             preexisting = session.scalars(select(Job).where(
                 Job.project_id == project_id, Job.ended_at.is_(None),
@@ -7266,8 +7513,13 @@ class BrokerService:
             replacing: dict[str, Job] = {}
             taken: list[str] = []
             existing_details: list[dict[str, Any]] = []
-            for name in names:
+            for spec in jobs:
+                name = spec.task
                 active_job = preexisting_by_task.get(name)
+                if replace:
+                    self._guard_job(active_job, job_id=spec.job_id, attempt=spec.attempt, version=spec.version)
+                elif any(value is not None for value in (spec.job_id, spec.attempt, spec.version)):
+                    raise BrokerError("job_changed", "submit cannot replace a job", status_code=409)
                 if active_job is not None:
                     if replace and active_job.state == "queued":
                         replacing[name] = active_job
@@ -7292,15 +7544,16 @@ class BrokerService:
                 )
 
             for spec in jobs:
+                self._check_target_versions(session, spec)
+                self._check_project_queue(session, project_id, spec, now, authorized_once)
                 self._check_job_scope(session, spec, now)
 
-            # Reject cross-call duplicate commands targeting the same scope while an
-            # earlier job is still queued or running. Stopping jobs are excluded so a
-            # caller can stop a live run and immediately queue its replacement.
+            # Until remote confirmation, either side of a pending edit may run.
+            # A pending stop may likewise fail when the observed state changes.
             replacing_ids = {job.id for job in replacing.values()}
             existing_by_sig: dict[tuple[str, str, str | None, str | None], Job] = {}
             for existing_job in preexisting:
-                if existing_job.id in replacing_ids or existing_job.state == "stopping":
+                if existing_job.id in replacing_ids:
                     continue
                 sig = self._job_command_signature(
                     existing_job.command,
@@ -7309,6 +7562,13 @@ class BrokerService:
                     existing_job.pinned_endpoint_id,
                 )
                 existing_by_sig.setdefault(sig, existing_job)
+                if existing_job.pending_edit_json:
+                    fields = json_load(existing_job.pending_edit_json)["fields"]
+                    if "command" in fields:
+                        pending_sig = self._job_command_signature(
+                            fields["command"], fields["cwd"], fields["server_group_id"], fields["pinned_endpoint_id"],
+                        )
+                        existing_by_sig.setdefault(pending_sig, existing_job)
             duplicate_commands: list[dict[str, Any]] = []
             for spec in jobs:
                 sig = self._job_command_signature(
@@ -7335,6 +7595,7 @@ class BrokerService:
             replaced_names: list[str] = []
             created_count = 0
             by_name: dict[str, Job] = {}
+            edits: dict[str, dict[str, Any]] = {}
             for spec in jobs:
                 target = replacing.get(spec.task)
                 # A job waits only for jobs handed over before it, here or in
@@ -7365,22 +7626,15 @@ class BrokerService:
                             )
                     after_ids.append(other.id)
                 if target is not None:
-                    target.actor_id = actor.id
-                    target.command = spec.command
-                    target.cwd = spec.cwd
-                    target.gpu_min = spec.gpu_count
-                    target.gpu_max = spec.max_gpus or spec.gpu_count
-                    target.server_group_id = spec.server_group_id
-                    target.pinned_endpoint_id = spec.server_id
-                    target.duration_seconds = spec.duration_seconds
-                    target.after_json = json_dump(after_ids)
-                    # Keep attempts monotonic so remote run directories (<id>-<attempt>)
-                    # never collide with a prior failed attempt's exit file.
-                    target.retries = target.attempts + spec.retries
-                    target.exit_code = None
-                    target.end_reason = None
-                    target.reported_progress = None
-                    target.reported_progress_text = None
+                    edits[target.id] = {
+                        "actor_id": actor.id, "command": spec.command, "cwd": spec.cwd,
+                        "gpu_min": spec.gpu_count, "gpu_max": spec.max_gpus or spec.gpu_count,
+                        "server_group_id": spec.server_group_id, "pinned_endpoint_id": spec.server_id,
+                        "duration_seconds": spec.duration_seconds, "after_json": json_dump(after_ids),
+                        "retries": target.attempts + spec.retries, "authorized_once": authorized_once,
+                        "exit_code": None, "end_reason": None, "reported_progress": None,
+                        "reported_progress_text": None, "log_path": None,
+                    }
                     job = target
                     replaced_names.append(spec.task)
                 else:
@@ -7392,12 +7646,14 @@ class BrokerService:
                         gpu_max=spec.max_gpus or spec.gpu_count, server_group_id=spec.server_group_id,
                         pinned_endpoint_id=spec.server_id, duration_seconds=spec.duration_seconds,
                         after_json=json_dump(after_ids), retries=spec.retries, attempts=0,
-                        state="queued", submitted_at=now,
+                        state="queued", submitted_at=now, authorized_once=authorized_once,
                     )
                     session.add(job)
                     created_count += 1
                 touched.append(job)
                 by_name[spec.task] = job
+            if edits:
+                self._stage_edits(session, touched, "replace", edits)
             session.flush()
             # Placed at once, so their cards are kept for them from now on.
             self._assign_jobs(session, now, rebalance=False)
@@ -7420,9 +7676,14 @@ class BrokerService:
                 "jobs": [views[job.id] for job in touched],
             }
             if replaced_names:
-                result["replaced"] = replaced_names
+                result["pending_replacements" if touched[0].pending_edit_json else "replaced"] = replaced_names
             if other_queued:
                 result["existing_queued"] = other_queued[:20]
+            if idempotency_key is not None:
+                self._remember_idempotency(
+                    session, actor=actor, action="jobs.submit", key=idempotency_key,
+                    response={"result": result, "fingerprint": fingerprint}, now=now,
+                )
             return result
 
         return self._write(operation)
@@ -7489,7 +7750,10 @@ class BrokerService:
                     counter[gpu.endpoint_id] += 1
         return idle, busy
 
-    def _queue_needs(self, session: Session, *, order: list[Job] | None = None) -> dict[str, dict[str, int]]:
+    def _queue_needs(
+        self, session: Session, *, order: list[Job] | None = None, ledger: Ledger | None = None,
+        peaks: Counter[tuple[str, str]] | None = None,
+    ) -> dict[str, dict[str, int]]:
         """Per server with queued work: the cards its queue wants, holds idle, and has running.
 
         A queue starts its jobs strictly in order, so it wants cards for the
@@ -7501,23 +7765,47 @@ class BrokerService:
 
         totals = self._server_card_totals(session)
         idle, busy = self._queue_cards(session)
+        if ledger is None and session.scalar(select(ProjectDelegation.project_id).limit(1)):
+            ledger = self._project_ledger(session, utcnow())
+        if peaks is None:
+            peaks = Counter()
         waiting: Counter[str] = Counter()
         blocked: set[str] = set()
         if order is None:
             order = self._queue_order(session)
+        # Do not reserve the same remaining budget on every candidate host
+        # before the first sync. A host unable to start even the minimum
+        # leaves the decision open to the next one in line.
+        planned: Counter[str] = Counter()
+        local: Counter[tuple[str, str]] = Counter()
+        ready = self._queue_free(session, ledger.now) + busy if ledger and ledger.policies and order else Counter()
         for job in order:
             server = self._job_server(job)
             if server is None or server in blocked:
                 continue
+            key = job.project_id, server
+            additional = job.gpu_max
+            if ledger is not None and job.project_id in ledger.policies:
+                budget = ledger.available(
+                    job.project_id, server, totals[server], planned_elsewhere=planned[job.project_id] - local[key],
+                )
+                if ledger.blocked(job, server) or budget < job.gpu_min:
+                    continue
+                additional = min(additional, max(0, budget - ledger.running[key] - peaks[key]))
             unfinished = [other for other in self._job_predecessors(session, job) if other.state != "succeeded"]
             if unfinished:
                 returned = sum(
                     other.gpu_count or other.gpu_min for other in unfinished if self._job_server(other) == server
                 )
-                waiting[server] += max(job.gpu_max - returned, 0)
+                additional = min(additional, max(job.gpu_max - returned, 0))
                 blocked.add(server)
-            else:
-                waiting[server] += job.gpu_max
+            peaks[key] += additional
+            waiting[server] += additional
+            if ledger and job.project_id in ledger.policies and ready[server] >= job.gpu_min:
+                offer = min(ready[server], peaks[key] + ledger.running[key])
+                extra = max(0, offer - ledger.charged[key])
+                planned[job.project_id] += extra - local[key]
+                local[key] = extra
         needs: dict[str, dict[str, int]] = {}
         for server in set(idle) | set(busy) | set(waiting):
             room = max(totals[server] - busy[server], 0)
@@ -7645,20 +7933,32 @@ class BrokerService:
     def _job_record(self, job: Job, planned: Estimate | None = None) -> dict[str, Any]:
         """Fields shared by the queue and results, with no dependency or scheduling queries."""
 
+        pending = self._job_action(job)
+        delivery = (
+            "ended" if job.ended_at is not None else "running" if job.started_at is not None else
+            "local" if job.delivered_hash is None else "sending" if job.delivered_hash == "sending" else "received"
+        )
         return {
             "job_id": job.id, "task": job.task_ref, "project_id": job.project_id,
+            "version": str(job.queue_revision), "pending_action": pending, "control_result": job.control_result,
+            "delivery": delivery,
+            "offline_ready": bool(job.offline_ready and not pending and delivery in {"received", "running"}),
             "actor_id": job.actor_id, "batch_id": job.batch_id, "state": job.state,
             "command": job.command, "cwd": job.cwd,
             "gpu_min": job.gpu_min, "gpu_max": job.gpu_max,
             "gpu_count": job.gpu_count or (planned.gpu_count if planned else job.gpu_min),
             "duration_seconds": job.duration_seconds,
             "server_group_id": job.server_group_id,
-            "server_id": self._job_server(job) or job.pinned_endpoint_id,
+            "server_id": job.endpoint_id,
+            "pinned_server_id": job.pinned_endpoint_id,
+            "moving_to": job.moving_to,
             "submitted_at": _iso(job.submitted_at), "started_at": _iso(job.started_at),
             "ended_at": _iso(job.ended_at),
             "exit_code": job.exit_code, "end_reason": job.end_reason,
             "log_path": job.log_path, "lease_id": job.lease_id,
-            "attempt": job.attempts + (0 if job.ended_at is not None else 1),
+            "attempt": max(1, job.attempts + int(job.ended_at is None or (
+                job.started_at is None and job.state in {"cancelled", "skipped"}
+            ))),
             "retries": job.retries,
         }
 
@@ -7670,8 +7970,10 @@ class BrokerService:
         if order is None:
             order = self._queue_order(session)
         estimates = self._job_estimates(session, order, now)
+        ledger = self._project_ledger(session, now) if session.scalar(select(ProjectDelegation.project_id).limit(1)) else None
         positions = {job.id: index + 1 for index, job in enumerate(order)}
-        synced = {row.endpoint_id: row.synced_at for row in session.scalars(select(ServerQueue)).all()}
+        synced = {row.endpoint_id: row for row in session.scalars(select(ServerQueue)).all()}
+        names = dict(session.execute(select(ServerGroup.id, ServerGroup.display_name)).all())
         views: dict[str, dict[str, Any]] = {}
         for job in jobs:
             planned = estimates.get(job.id)
@@ -7688,10 +7990,15 @@ class BrokerService:
             predecessors = self._job_predecessors(session, job)
             view: dict[str, Any] = {
                 **self._job_record(job, planned),
+                "server_group_name": names.get(job.server_group_id),
                 "expected_start": _iso(expected_start),
                 "expected_end": _iso(expected_start + timedelta(seconds=duration))
                 if expected_start is not None and duration else None,
                 "progress": progress,
+                "progress_source": (
+                    None if progress is None else "exit" if job.ended_at is not None else
+                    "reported" if job.reported_progress is not None else "estimated"
+                ),
                 "reported_progress": job.reported_progress,
                 "progress_label": job.reported_progress_text,
                 "after": [other.task_ref for other in predecessors],
@@ -7702,20 +8009,45 @@ class BrokerService:
             if job.ended_at is None and (server := view["server_id"]) is not None:
                 # When this Mac last heard from that server's queue; the queue
                 # runs on whether or not it has heard since.
-                view["synced_at"] = _iso(synced.get(server))
+                status = synced.get(server)
+                view["synced_at"] = _iso(status.synced_at) if status else None
+                view["sync_error"] = status.sync_error if status else None
+            if job.state == "queued":
+                view["wait_reason"] = (
+                    "sync" if view.get("sync_error") or view["pending_action"] else
+                    "dependency" if view["waiting_for"] else "placement" if not job.endpoint_id else
+                    "sync" if view["delivery"] != "received" else "capacity"
+                )
             if job.state == "queued" and job.gpu_max > job.gpu_min:
                 view["max_gpus"] = job.gpu_max
             if job.id in positions:
                 view["position"] = positions[job.id]
+            if ledger and job.state == "queued" and job.project_id in ledger.policies:
+                target = self._job_server(job) or job.pinned_endpoint_id
+                reason = ledger.wait_reason(job, target)
+                if reason:
+                    view.update(
+                        blocked_by=reason, wait_reason=reason, expected_start=None, expected_end=None,
+                        offline_ready=False, gpu_count=job.gpu_min,
+                    )
+                elif target:
+                    view["gpu_count"] = ledger.available(job.project_id, target, view["gpu_count"])
+                if ledger.pending(job):
+                    view["project_change_pending"] = True
+                    view["offline_ready"] = False
             views[job.id] = view
         return views
 
     def _compact_queue_entry(self, view: dict[str, Any]) -> dict[str, Any]:
         keys = (
+            "job_id", "attempt", "version", "pinned_server_id", "pending_action",
+            "control_result", "delivery", "offline_ready", "wait_reason",
             "task", "state", "position", "server_id", "gpu_count", "max_gpus",
-            "duration_seconds", "expected_start", "progress", "progress_label",
+            "duration_seconds", "expected_start", "progress", "progress_label", "blocked_by", "project_change_pending",
         )
         row = {key: view[key] for key in keys if view.get(key) is not None}
+        if view.get("server_group_name"):
+            row["group"] = view["server_group_name"]
         if view.get("waiting_for"):
             row["waiting_for"] = view["waiting_for"]
         if view.get("command"):
@@ -7783,22 +8115,137 @@ class BrokerService:
                 matches.order_by(Job.ended_at.desc(), Job.sequence.desc())
                 .offset((number - 1) * page_size).limit(page_size)
             )
+            names = dict(session.execute(select(ServerGroup.id, ServerGroup.display_name)).all())
             return {
-                "jobs": [self._job_record(job) for job in rows],
+                "jobs": [{**self._job_record(job), "server_group_name": names.get(job.server_group_id)} for job in rows],
                 "counts": counts, "total": total, "page": number, "page_size": page_size,
             }
 
         return self._read(operation)
 
-    def cancel_job(
-        self, actor: ActorContext, *, project_id: str, task: str, job_id: str | None = None,
-    ) -> dict[str, Any]:
-        """Take a job out of the queue, or have its server stop it.
+    @staticmethod
+    def _job_action(job: Job) -> str | None:
+        if job.state == "stopping":
+            return "stop_running" if job.started_at else "cancel_waiting"
+        return json_load(job.pending_edit_json)["action"] if job.pending_edit_json else None
 
-        A job never handed to a server is dropped at once. One a server's queue
-        may have is stopping until that queue says how it ended: dropped while
-        it waited, or stopped while it ran.
+    @staticmethod
+    def _guard_job(
+        job: Job | None, *, job_id: str | None, attempt: int | None, version: str | None,
+    ) -> Job:
+        if (job is None or job.id != job_id or job.ended_at is not None
+                or job.attempts + 1 != attempt or str(job.queue_revision) != version
+                or job.pending_edit_json or job.moving_to is not None):
+            raise BrokerError(
+                "job_changed", "read the current job and confirm the action again", status_code=409,
+            )
+        return job
+
+    def _stage_edits(
+        self, session: Session, jobs: list[Job], action: str, edits: dict[str, dict[str, Any]],
+    ) -> None:
+        """Keep the true command until every server has confirmed the edit is safe.
+
+        A disconnected server can already be running a job still shown as
+        queued. Freeze the selected pending records under each runner's lock,
+        then commit the whole edit or discard it. Releasing a freeze uses the
+        normal, retryable order update.
         """
+
+        if session.scalar(select(Job.id).where(
+            Job.project_id == jobs[0].project_id, Job.pending_edit_json.is_not(None),
+        )) is not None:
+            raise BrokerError("job_changed", "a prior edit is awaiting remote confirmation", status_code=409)
+        for job in jobs:
+            job.control_result = None
+            job.offline_ready = False
+            fields = edits[job.id]
+            recipient = session.get(Endpoint, fields["pinned_endpoint_id"]) if fields.get("pinned_endpoint_id") else None
+            job.pending_edit_json = json_dump({
+                "action": action, "attempt": job.attempts + 1, "fields": fields,
+                "recipient_version": directory.version(recipient) if recipient else None,
+                "ack": job.delivered_hash is None,
+            })
+        self._finish_edits(session, jobs[0].project_id)
+
+    @staticmethod
+    def _finish_edits(session: Session, project_id: str, *, abort: bool = False) -> bool:
+        pending = [(job, json_load(job.pending_edit_json)) for job in session.scalars(select(Job).where(
+            Job.project_id == project_id, Job.pending_edit_json.is_not(None),
+        ))]
+        if not pending:
+            return False
+        abort = abort or any(
+            job.state != "queued" or job.attempts + 1 != edit["attempt"] for job, edit in pending
+        )
+        if not abort and not all(edit["ack"] for _, edit in pending):
+            return False
+        for _, edit in pending:
+            if edit.get("recipient_version"):
+                recipient = session.get(Endpoint, edit["fields"]["pinned_endpoint_id"])
+                if recipient is None or directory.version(recipient) != edit["recipient_version"]:
+                    abort = True
+                    break
+        if not abort and pending[0][1]["action"] == "reorder":
+            # Release unique positive positions before swapping them.
+            for job, _ in pending:
+                job.sequence = -job.sequence
+            session.flush()
+        for job, edit in pending:
+            # Readers during a pending edit still saw the previous command.
+            # Invalidate their observations only when the edit is resolved.
+            job.queue_revision += 1
+            job.pending_edit_json = None
+            if abort:
+                job.control_result = "job_changed"
+            else:
+                for field, value in edit["fields"].items():
+                    setattr(job, field, value)
+                if job.delivered_hash is not None:
+                    job.delivered_hash = "sending"
+        session.flush()
+        return True
+
+    def reorder_jobs(self, actor: ActorContext, *, project_id: str, jobs: list[JobRef]) -> dict[str, Any]:
+        """Permute only the selected waiting slots. Never invert a dependency."""
+
+        self._require_role(actor, MUTATING_ROLES)
+        if not (actor.is_admin or project_id in actor.project_ids or project_id == actor.session_project):
+            raise BrokerError("job_forbidden", "these jobs belong to another project", status_code=403)
+        if len(jobs) < 2 or len({ref.job_id for ref in jobs}) != len(jobs):
+            raise BrokerError("duplicate_task", "select at least two distinct queued jobs", status_code=422)
+
+        def operation(session: Session) -> dict[str, Any]:
+            now = utcnow()
+            waiting = {job.id: job for job in session.scalars(select(Job).where(
+                Job.project_id == project_id, Job.state == "queued",
+            ))}
+            selected = [self._guard_job(waiting.get(ref.job_id), **ref.model_dump()) for ref in jobs]
+            slots = sorted(job.sequence for job in selected)
+            positions = {job.id: pos for job, pos in zip(selected, slots, strict=True)}
+            for job in waiting.values():
+                for before in json_load(job.after_json):
+                    if (before in waiting and positions.get(before, waiting[before].sequence)
+                            >= positions.get(job.id, job.sequence)):
+                        raise BrokerError("unknown_dependency", "a job cannot precede its dependency", status_code=422)
+            self._stage_edits(session, selected, "reorder", {
+                job_id: {"sequence": pos} for job_id, pos in positions.items()
+            })
+            self._audit(
+                session, actor_id=actor.id, action="jobs.reordered", resource_type="project", resource_id=project_id,
+                result="success", summary={"jobs": list(positions)}, now=now,
+            )
+            self._bump_revision(session, now)
+            views = self._job_views(session, now, jobs=selected)
+            return {"jobs": [views[job.id] for job in selected]}
+
+        return self._write(operation)
+
+    def cancel_job(
+        self, actor: ActorContext, *, project_id: str, task: str, job_id: str,
+        attempt: int, version: str, action: Literal["cancel_waiting", "stop_running"],
+    ) -> dict[str, Any]:
+        """Request exactly the observed operation on exactly one attempt."""
 
         self._require_role(actor, MUTATING_ROLES)
 
@@ -7806,24 +8253,26 @@ class BrokerService:
             now = utcnow()
             if not (actor.is_admin or project_id in actor.project_ids or project_id == actor.session_project):
                 raise BrokerError("job_forbidden", "this job belongs to another project", status_code=403)
-            job = self._active_job(session, project_id, task)
-            if job_id is not None and (job is None or job.id != job_id):
-                raise BrokerError("job_changed", "the selected job is no longer active", status_code=409)
-            if job is None:
-                raise BrokerError("job_not_found", "no queued or running job by that name", status_code=404)
-            if job.state == "stopping":
+            job = self._guard_job(
+                self._active_job(session, project_id, task), job_id=job_id, attempt=attempt, version=version,
+            )
+            if job.state == "stopping" and self._job_action(job) == action:
                 return self._job_views(session, now, jobs=[job])[job.id]
+            if (job.state, action) not in {("queued", "cancel_waiting"), ("running", "stop_running")}:
+                raise BrokerError(
+                    "job_changed", "the job is no longer in the selected state", status_code=409,
+                    details={"state": job.state, "action": action, "attempt": attempt},
+                )
+            job.control_result = None
             if job.state == "queued" and job.delivered_hash is None:
-                # Never handed to a server, so no server can start it.
                 job.state = "cancelled"
                 job.ended_at = now
                 job.end_reason = "cancelled before it started"
-            elif job.state in {"queued", "starting", "running"}:
+            else:
                 job.state = "stopping"
-                job.moving_to = None
             self._audit(
-                session, actor_id=actor.id, action="job.cancelled", resource_type="job",
-                resource_id=job.id, result="success", summary={"state": job.state}, now=now,
+                session, actor_id=actor.id, action=f"job.{action}", resource_type="job",
+                resource_id=job.id, result="success", summary={"state": job.state, "attempt": attempt}, now=now,
             )
             self._bump_revision(session, now)
             return self._job_views(session, now, jobs=[job])[job.id]
@@ -7858,7 +8307,8 @@ class BrokerService:
                 server = job.endpoint_id
                 if server is not None and session.get(Endpoint, server) is None:
                     self._take_cards_back(session, job, "cancelled", now, now, to_queue=False)
-                    job.state = "cancelled" if job.state == "stopping" else "lost" if job.started_at else "failed"
+                    # A missing endpoint cannot confirm a pending cancellation.
+                    job.state = "lost" if job.started_at or job.delivered_hash is not None else "failed"
                     job.end_reason = "its server no longer exists"
                 elif job.moving_to and session.get(Endpoint, job.moving_to) is None:
                     job.moving_to = ""
@@ -7877,6 +8327,8 @@ class BrokerService:
                     continue
                 job.ended_at = now
                 job.moving_to = None
+                if job.pending_edit_json:
+                    self._finish_edits(session, job.project_id, abort=True)
                 settled += 1
                 self._audit(
                     session, actor_id=job.actor_id, action=f"job.{job.state}", resource_type="job",
@@ -7944,6 +8396,8 @@ class BrokerService:
                 load[server] += job.gpu_count or job.gpu_min
         changed = False
         for job in order:
+            if job.pending_edit_json:
+                continue
             if job.endpoint_id is not None and job.moving_to is None and not self._fits_server(
                 session, job, job.endpoint_id, totals,
             ):
@@ -7994,7 +8448,7 @@ class BrokerService:
                 continue
             job = next((
                 job for job in stuck
-                if job.moving_to is None and job.endpoint_id not in (None, server)
+                if not job.pending_edit_json and job.moving_to is None and job.endpoint_id not in (None, server)
                 and not json_load(job.after_json) and job.id not in depended_on
                 and job.gpu_min <= free[server]
                 and server in self._job_server_ids(session, job.server_group_id, job.pinned_endpoint_id)
@@ -8087,6 +8541,7 @@ class BrokerService:
         def operation(session: Session) -> dict[str, Any]:
             endpoint = session.get(Endpoint, server_id)
             state = session.get(ServerQueue, server_id)
+            ledger = self._project_ledger(session, utcnow())
             totals = self._server_card_totals(session)
             queue_order = self._queue_order(session)
             positions = {job.id: index + 1 for index, job in enumerate(queue_order)}
@@ -8094,14 +8549,18 @@ class BrokerService:
             hashes: dict[str, str] = {}
             order: dict[str, int] = {}
             remove: list[str] = []
-            stop: list[str] = []
+            controls: list[dict[str, Any]] = []
+            freeze: dict[str, int] = {}
             skip: dict[str, str] = {}
             adopt: list[dict[str, Any]] = []
             for job in session.scalars(select(Job).where(
                 Job.ended_at.is_(None), Job.endpoint_id == server_id,
             ).order_by(Job.sequence)).all():
                 if job.state == "stopping":
-                    stop.append(job.id)
+                    controls.append({"job": job.id, "action": self._job_action(job), "attempt": job.attempts + 1})
+                elif job.pending_edit_json:
+                    if job.delivered_hash is not None:
+                        freeze[job.id] = job.attempts + 1
                 elif job.state == "queued" and job.moving_to is not None:
                     remove.append(job.id)
                 elif job.state == "queued":
@@ -8114,6 +8573,10 @@ class BrokerService:
                         continue
                     if broken or not self._fits_server(session, job, server_id, totals):
                         # Settled, or placed again, on the next pass.
+                        continue
+                    if ledger.blocked(job, server_id):
+                        # Keep the local task. A previously delivered copy is
+                        # paused by this server's limits until a new decision.
                         continue
                     spec = self._queue_spec(session, job, endpoint, positions.get(job.id, 0))
                     order[job.id] = spec["order"]
@@ -8140,7 +8603,10 @@ class BrokerService:
                         ],
                         "started": started.timestamp() if started else None,
                     })
-            need = self._queue_needs(session, order=queue_order).get(server_id, {"want": 0, "idle": 0, "busy": 0})
+            peaks: Counter[tuple[str, str]] = Counter()
+            need = self._queue_needs(session, order=queue_order, ledger=ledger, peaks=peaks).get(
+                server_id, {"want": 0, "idle": 0, "busy": 0},
+            )
             cards: list[dict[str, Any]] = []
             for lease in session.scalars(select(Lease).where(
                 Lease.state.in_(ACTIVE_LEASE_STATES), Lease.kind == "workload",
@@ -8161,12 +8627,17 @@ class BrokerService:
             dropped = {card["uuid"] for card in idle_cards[:surplus]}
             payload = {
                 "ack": state.journal_seq if state is not None else 0,
-                "put": put, "order": order, "remove": remove, "stop": stop, "skip": skip, "adopt": adopt,
+                "put": put, "order": order, "remove": remove, "controls": controls, "freeze": freeze,
+                "skip": skip, "adopt": adopt,
                 "cards": [
                     {"uuid": card["uuid"], "ordinal": card["ordinal"]}
                     for card in sorted(cards, key=lambda card: card["ordinal"]) if card["uuid"] not in dropped
                 ],
             }
+            if state is None:
+                state = ServerQueue(endpoint_id=server_id, journal_seq=0)
+                session.add(state)
+            ledger.reserve(state, payload, peaks)
             return {"payload": payload, "hashes": hashes}
 
         return self._write(operation)
@@ -8198,10 +8669,36 @@ class BrokerService:
                 changed = self._replay_queue_event(session, server_id, event, now) or changed
                 state.journal_seq = seq
             on_server = set(reply.get("pending") or []) | set(reply.get("running") or [])
+            ready = set(reply.get("offline_ready") or [])
+            for job in session.scalars(select(Job).where(Job.endpoint_id == server_id, Job.ended_at.is_(None))):
+                if job.offline_ready != (job.id in ready):
+                    job.offline_ready = job.id in ready
+                    changed = True
             for job_id, digest in sent["hashes"].items():
                 job = session.get(Job, job_id)
-                if job is not None and job.ended_at is None and job_id in on_server:
+                if (job is not None and job.ended_at is None and job_id in on_server
+                        and job.endpoint_id == server_id and job.delivered_hash != digest):
                     job.delivered_hash = digest
+                    changed = True
+            frozen = set(reply.get("frozen") or [])
+            missing = set(reply.get("unknown") or [])
+            refused = set(reply.get("changed") or [])
+            edits: dict[str, bool] = {}
+            for job_id, attempt in sent["payload"].get("freeze", {}).items():
+                job = session.get(Job, job_id)
+                if job is None or not job.pending_edit_json or job.endpoint_id != server_id:
+                    continue
+                if job_id in refused or job.attempts + 1 != attempt:
+                    edits[job.project_id] = True
+                elif job_id in frozen or job_id in missing:
+                    edit = json_load(job.pending_edit_json)
+                    edit["ack"] = True
+                    job.pending_edit_json = json_dump(edit)
+                    if job_id in missing:
+                        job.delivered_hash = None
+                    edits.setdefault(job.project_id, False)
+            for project_id, abort in edits.items():
+                changed = self._finish_edits(session, project_id, abort=abort) or changed
             for record in sent["payload"]["adopt"]:
                 job = session.get(Job, record["job"])
                 if job is not None and job.ended_at is None and record["job"] in on_server:
@@ -8216,9 +8713,24 @@ class BrokerService:
                 if job is not None and job.moving_to is not None:
                     job.moving_to = None
                     changed = True
-            for job_id in reply.get("unknown") or []:
-                job = session.get(Job, job_id)
-                if job is not None and job.state == "stopping" and job.lease_id is None and job.ended_at is None:
+            unverified = set(reply.get("unverified") or [])
+            for control in sent["payload"].get("controls", []):
+                job = session.get(Job, control["job"])
+                if job is None or job.endpoint_id != server_id:
+                    continue
+                if job.id in refused:
+                    job.control_result = "job_changed"
+                    if job.state == "stopping" and job.attempts + 1 == control["attempt"]:
+                        job.state = "running" if job.started_at is not None else "queued"
+                    changed = True
+                elif job.state == "stopping" and control["action"] == "stop_running":
+                    result = "stop_unverified" if job.id in unverified or job.id in missing else None
+                    if job.control_result != result:
+                        job.control_result = result
+                        changed = True
+                elif (job.id in missing and control["action"] == "cancel_waiting"
+                        and job.state == "stopping" and job.attempts + 1 == control["attempt"]
+                        and job.lease_id is None and job.started_at is None):
                     self._end_attempt(session, job, state="cancelled", code=None, at=now,
                                       reason="cancelled before it started", retry=False, now=now)
                     changed = True
@@ -8231,8 +8743,10 @@ class BrokerService:
                 if (job.reported_progress, job.reported_progress_text) != (value, label):
                     job.reported_progress, job.reported_progress_text = value, label
                     changed = True
+            changed = acknowledge(state, sent["payload"], reply) or changed
             changed = self._keep_queue_cards(session, server_id, set(reply.get("cards") or []), now) or changed
             state.synced_at = now
+            changed = changed or state.sync_error is not None
             state.sync_error = None
             if changed:
                 self._bump_revision(session, now)
@@ -8247,7 +8761,9 @@ class BrokerService:
             if state is None:
                 state = ServerQueue(endpoint_id=server_id, journal_seq=0)
                 session.add(state)
-            state.sync_error = error[:500]
+            if state.sync_error != error[:500]:
+                state.sync_error = error[:500]
+                self._bump_revision(session, utcnow())
 
         self._write(operation)
 
@@ -8259,12 +8775,18 @@ class BrokerService:
             # An attempt already accounted for, said again.
             return False
         at = self._remote_time(event.get("at"), now)
+        if job.pending_edit_json and event.get("kind") in {"started", "ended"}:
+            self._finish_edits(session, job.project_id, abort=True)
         if event.get("kind") == "started":
             if job.state not in {"queued", "stopping"} or job.lease_id is not None:
                 return False
             cards = [str(uuid) for uuid in event.get("cards") or []]
             self._hand_cards_to_job(session, job, server_id, cards, at, now)
-            job.state = "running" if job.state == "queued" else "stopping"
+            # The start crossed a cancellation, even if this update was sent
+            # before the cancellation was requested. Never promote it to a stop.
+            if job.state == "stopping":
+                job.control_result = "job_changed"
+            job.state = "running"
             job.pid = event.get("pid")
             job.boot_id = event.get("boot")
             job.start_ticks = event.get("ticks")
@@ -8281,6 +8803,8 @@ class BrokerService:
             return True
         if event.get("kind") == "ended":
             outcome = str(event.get("state") or "lost")
+            if job.state == "stopping":
+                job.control_result = None if outcome == "cancelled" else "job_changed"
             self._take_cards_back(session, job, outcome, at, now)
             code = event.get("code")
             self._end_attempt(
@@ -8694,6 +9218,7 @@ class BrokerService:
             )
             node_entry: dict[str, Any] = {
                 "server_id": endpoint["id"],
+                "version": endpoint.get("version"),
                 "status": effective_status,
             }
             if endpoint.get("host") and endpoint.get("port") and endpoint.get("ssh_user"):
@@ -8708,8 +9233,9 @@ class BrokerService:
             if group_id:
                 node_entry["server_group_id"] = group_id
                 group = groups_by_id.get(group_id)
-                if group and group.get("environment_notes"):
-                    node_entry["notes"] = group["environment_notes"]
+                if group:
+                    node_entry["group"] = group["display_name"]
+                    node_entry["group_version"] = group.get("version")
             node_entry.update(host_summary([endpoint], detail=True))
             cpu_nodes.append(node_entry)
 
@@ -8723,7 +9249,7 @@ class BrokerService:
                 "server_group_id": group["id"],
                 "name": group.get("display_name"),
                 "cwd": group.get("workspace_path"),
-                "notes": group.get("environment_notes"),
+                "version": group.get("version"),
                 **count(gpu_members),
                 "largest_block": group.get("largest_allocatable_block"),
             }
@@ -8753,6 +9279,7 @@ class BrokerService:
             if capacity:
                 delegated_entry: dict[str, Any] = {
                     "server_id": endpoint["id"],
+                    "version": endpoint.get("version"),
                     "total": 0,
                     "free": capacity.get("free_gpu_count", 0),
                     "unknown": 0,
@@ -8770,6 +9297,7 @@ class BrokerService:
                 counts = count([endpoint])
                 answer.append({
                     "server_id": endpoint["id"],
+                    "version": endpoint.get("version"),
                     **counts,
                     "largest_block": endpoint.get("largest_allocatable_block"),
                     **host_summary([endpoint]),
@@ -8788,7 +9316,7 @@ class BrokerService:
 
         groups = self.capacity_groups(actor)
         alternatives = [
-            {key: group[key] for key in ("server_group_id", "server_id", "free", "largest_block")
+            {key: group[key] for key in ("name", "server_id", "free", "largest_block")
              if group.get(key) is not None}
             for group in groups
             if (group.get("largest_block") or 0) > 0
@@ -8796,17 +9324,21 @@ class BrokerService:
         free = max((group.get("largest_block") or 0 for group in groups), default=0)
         eta = self._estimate_capacity_at(needed - free)
         excluded = details.get("excluded") or {}
+        relevant = set(excluded) - {"server_group", "endpoint_allowlist", "endpoint_denylist", "provider_managed"}
         reason = "project_policy" if details.get("project_policy") else (
             # Free cards a queued job will need: a claim that says how long it
             # runs may still use them until that job's turn.
             "reserved_for_queue" if excluded.get("reserved_for_queue")
-            else "insufficient_host_resources" if excluded and all(
+            else "unknown_capacity" if excluded.get("unknown_capacity")
+            else "insufficient_host_resources" if relevant and all(
                 key in {"available_cpu", "available_memory", "committed_cpu", "committed_memory", "host_telemetry"}
-                for key in excluded
+                for key in relevant
             )
-            else "stale_data" if excluded and all("stale" in key or "unknown" in key for key in excluded)
+            else "stale_data" if relevant and all("stale" in key or "unknown" in key for key in relevant)
             else "cards_busy"
         )
+        if reason in {"unknown_capacity", "stale_data", "insufficient_host_resources"}:
+            eta.update(eta=None, eta_basis=None, retry_after_seconds=30)
         return {
             "reason": reason,
             "needed": needed,
@@ -8878,6 +9410,178 @@ class BrokerService:
             }
 
         return self._read(operation)
+
+    # ---- per-project delegation ----------------------------------------------
+
+    def _project_ledger(self, session: Session, now: datetime) -> Ledger:
+        idle, busy = self._queue_cards(session)
+        return Ledger(session, now, self._project_usage(session)[0], idle + busy)
+
+    @staticmethod
+    def _delegation_project(name: str) -> str:
+        project = project_slug(name)
+        if not project or project in {SYSTEM_PROJECT_ID, QUEUE_PROJECT_ID}:
+            raise BrokerError("invalid_project", "choose a valid project name", status_code=422)
+        return project
+
+    @staticmethod
+    def _check_delegated_group(session: Session, group_id: str) -> None:
+        projects = [
+            row.project_id for row in session.scalars(select(ProjectDelegation))
+            if group_id in json_load(row.group_ids_json)
+        ]
+        if projects:
+            raise BrokerError(
+                "project_scope", "remove this group from its project delegations first",
+                status_code=409, details={"projects": projects},
+            )
+
+    @staticmethod
+    def _delegation_view(project: str, ledger: Ledger, groups: dict[str, ServerGroup]) -> dict[str, Any]:
+        row = ledger.policies.get(project)
+        queued = [
+            {
+                "job_id": job.id, "task": job.task_ref, "state": job.state,
+                "server_id": server, "pending": ledger.pending(job),
+                "blocked_by": ledger.wait_reason(job, server or job.pinned_endpoint_id),
+            }
+            for (owner, server), jobs in ledger.jobs.items() if owner == project
+            for job in jobs
+        ]
+        return {
+            "project": project, "revision": row.revision if row else 0,
+            "state": policy_state(row, ledger.now),
+            "groups": [groups[key].display_name for key in json_load(row.group_ids_json) if key in groups] if row else [],
+            "max_gpus": row.max_gpus if row else None,
+            "allow_queue": row.allow_queue if row else False,
+            "expires_at": _iso(row.expires_at) if row else None,
+            "used_gpus": ledger.used[project], "queued": queued,
+        }
+
+    def project_status(self, project: str | None = None) -> dict[str, Any]:
+        """A read never registers an unknown project or renews any leases."""
+        def operation(session: Session) -> dict[str, Any]:
+            ledger = self._project_ledger(session, utcnow())
+            groups = self._server_groups_by_id(session)
+            projects = [self._delegation_project(project)] if project is not None else session.scalars(
+                select(Project.id).where(Project.id.not_in([SYSTEM_PROJECT_ID, QUEUE_PROJECT_ID])).order_by(Project.id)
+            )
+            return {"projects": [self._delegation_view(name, ledger, groups) for name in projects]}
+
+        return self._read(operation)
+
+    def update_project(self, actor: ActorContext, change: ProjectUpdate) -> dict[str, Any]:
+        self._require_role(actor, MUTATING_ROLES)
+        project = self._delegation_project(change.project)
+
+        def operation(session: Session) -> dict[str, Any]:
+            now = utcnow()
+            groups = self._server_groups_by_id(session)
+            before = self._delegation_view(project, self._project_ledger(session, now), groups)
+            row = session.get(ProjectDelegation, project)
+            ids = [
+                self._resolve_group_name(session, name, change.group_versions.get(name)).id
+                for name in change.groups
+            ]
+            if len(set(ids)) != len(ids):
+                raise BrokerError("invalid_request", "select each group once", status_code=422)
+            deadline = ensure_utc(change.expires_at) if change.expires_at else None
+            if row and (
+                json_load(row.group_ids_json) == ids and row.max_gpus == change.max_gpus
+                and row.allow_queue == change.allow_queue and _as_utc(row.expires_at) == deadline
+            ):
+                return before
+            if before["revision"] != change.expected_revision:
+                raise BrokerError(
+                    "project_changed", "the project delegation changed; review it before editing",
+                    status_code=409, details={"current": before},
+                )
+            if deadline and deadline <= now:
+                raise BrokerError("project_expired", "choose a future expiry", status_code=422)
+            if row is None:
+                if change.action == "clear":
+                    return before
+                self._ensure_claim_project(session, project, now)
+                row = ProjectDelegation(project_id=project, revision=0)
+                session.add(row)
+            row.revision += 1
+            row.group_ids_json = json_dump(ids)
+            row.max_gpus = change.max_gpus
+            row.allow_queue = change.allow_queue
+            row.expires_at = deadline
+            # A previous one-off decision cannot outlive a new delegation.
+            for job in session.scalars(select(Job).where(
+                Job.project_id == project, Job.ended_at.is_(None),
+                or_(Job.authorized_once.is_(True), Job.pending_edit_json.is_not(None)),
+            )):
+                job.authorized_once = False
+                if job.pending_edit_json:
+                    pending = json_load(job.pending_edit_json)
+                    if pending["fields"].get("authorized_once"):
+                        pending["fields"]["authorized_once"] = False
+                        job.pending_edit_json = json_dump(pending)
+            session.flush()
+            after = self._delegation_view(project, self._project_ledger(session, now), groups)
+            self._audit(
+                session, actor_id=actor.id, action=f"project.{change.action}", resource_type="project",
+                resource_id=project, result="success", before=before, after=after, now=now,
+            )
+            self._bump_revision(session, now)
+            return after
+
+        return self._write(operation)
+
+    def _check_project_scope(
+        self, session: Session, project: str, now: datetime, *, queued: bool,
+        authorized_once: bool, groups: list[str], endpoints: list[str], count: int,
+    ) -> None:
+        policy = session.get(ProjectDelegation, project)
+        if policy is None:
+            return
+        selected = set(groups) | {
+            item.server_group_id if (item := session.get(Endpoint, key)) else None
+            for key in endpoints
+        }
+        code = denied(policy, now, groups=selected, queued=queued, authorized_once=authorized_once)
+        if code:
+            message = {
+                "project_expired": "the delegation expired; ask for instructions for this task",
+                "project_cleared": "the delegation was cleared; ask for instructions for this task",
+                "project_scope": "the selected resources are outside this project's allowed groups",
+                "project_queue_disabled": "the project does not allow unattended jobs",
+            }
+            raise BrokerError(code, message[code], status_code=409, details={"project": project})
+        if policy_state(policy, now) != "active":
+            return
+        if queued and authorized_once:
+            raise BrokerError("project_active", "omit authorized_once while delegated", status_code=409)
+        # Waiting jobs consume no quota. Their minimum must fit under the
+        # absolute ceiling; the server will cap any elastic maximum at launch.
+        if queued and count <= policy.max_gpus:
+            return
+        used = self._project_ledger(session, now).used[project]
+        if count + (0 if queued else used) > policy.max_gpus:
+            raise BrokerError(
+                "project_quota", "the requested GPUs exceed this project's shared limit", status_code=409,
+                details={"project": project, "max_gpus": policy.max_gpus, "used_gpus": used,
+                         "gpu_count": count, "available_gpus": max(0, policy.max_gpus - used)},
+            )
+
+    def _check_project_request(self, session: Session, request_data: RequestCreate, now: datetime) -> None:
+        constraints = request_data.constraints
+        self._check_project_scope(
+            session, request_data.project_id, now, queued=False, authorized_once=request_data.authorized_once,
+            groups=constraints.server_group_ids, endpoints=constraints.endpoint_ids, count=constraints.gpu_count,
+        )
+
+    def _check_project_queue(
+        self, session: Session, project_id: str, spec: JobSpec, now: datetime, authorized_once: bool,
+    ) -> None:
+        self._check_project_scope(
+            session, project_id, now, queued=True, authorized_once=authorized_once,
+            groups=[spec.server_group_id] if spec.server_group_id else [],
+            endpoints=[spec.server_id] if spec.server_id else [], count=spec.gpu_count,
+        )
 
     # ---- atomic scheduling -----------------------------------------------------
 
@@ -9156,6 +9860,70 @@ class BrokerService:
             values.append(gpu)
         return values, dict(excluded)
 
+    def preview_request(self, request_data: RequestCreate) -> dict[str, Any]:
+        """Try the same host, queue and placement rules, without claiming or contacting a provider."""
+
+        def operation(session: Session) -> dict[str, Any]:
+            now = utcnow()
+            constraints = request_data.constraints
+            self._require_known_scope(session, constraints)
+            self._check_target_versions(session, request_data)
+            self._enforce_direct_group_selection(session, constraints, now=now)
+            project = session.get(Project, request_data.project_id)
+            if project is not None:
+                if not project.enabled:
+                    raise BrokerError("project_disabled", "project is disabled", status_code=409)
+                self._check_project_request(session, request_data, now)
+                blocked = self._project_can_allocate(session, project, constraints, *self._project_usage(session))
+                if blocked:
+                    raise BrokerError(
+                        "no_capacity", blocked, status_code=409,
+                        details={"gpu_count": constraints.gpu_count, "project_policy": blocked},
+                    )
+            for reclaim in (False, True):
+                candidates, excluded = self._eligible_gpus(
+                    session, constraints=constraints, now=now, include_reclaimable_keepalive=reclaim,
+                )
+                candidates, held_back = self._leave_queue_its_cards(session, request_data, candidates)
+                if held_back:
+                    excluded["reserved_for_queue"] = held_back
+                chosen = self._select_resources_in_group_partitions(session, candidates, constraints)
+                if chosen:
+                    return {"available": True, "server_id": chosen[0].endpoint_id, "gpu_count": len(chosen),
+                            "reclaims_keepalive": reclaim}
+                if not excluded.get("keepalive"):
+                    break
+            self._refuse_beyond_any_server(session, constraints, lease=None)
+            if constraints.endpoint_ids or constraints.server_group_ids:
+                from serverpilot.plugins import get_plugin
+                providers = []
+                for endpoint in session.scalars(select(Endpoint).where(Endpoint.observation_profile != "linux")):
+                    if constraints.endpoint_ids and endpoint.id not in constraints.endpoint_ids:
+                        continue
+                    if constraints.server_group_ids and endpoint.server_group_id not in constraints.server_group_ids:
+                        continue
+                    plugin = get_plugin(endpoint.observation_profile)
+                    if plugin and "apply" in plugin.capabilities:
+                        providers.append((endpoint, plugin))
+                if len(providers) > 1:
+                    raise BrokerError("provider_selection_ambiguous", "choose one provider server", status_code=409)
+                if providers:
+                    endpoint, plugin = providers[0]
+                    maximum = plugin.limits["max_lease_seconds"]
+                    if request_data.duration_seconds == UNDECLARED_DURATION_SECONDS:
+                        raise BrokerError("duration_required", "cluster jobs need duration_seconds", status_code=422)
+                    if maximum is not None and request_data.duration_seconds > maximum:
+                        raise BrokerError("duration_exceeds_provider_limit", "duration exceeds the provider limit",
+                                          status_code=422, details={"max_lease_seconds": maximum})
+                    return {"available": None, "reason": "provider_decides", "server_id": endpoint.id,
+                            "gpu_count": constraints.gpu_count, "max_lease_seconds": maximum}
+            raise BrokerError(
+                "no_capacity", "no free GPUs match this request", status_code=409,
+                details={"gpu_count": constraints.gpu_count, "candidate_count": len(candidates), "excluded": excluded},
+            )
+
+        return self._read(operation)
+
     def plan_keepalive_reclaim(self, request_data: RequestCreate) -> dict[str, Any]:
         """Purely plan exact verified keepalive GPUs that could satisfy a claim.
 
@@ -9169,6 +9937,8 @@ class BrokerService:
 
         def operation(session: Session) -> dict[str, Any]:
             now = utcnow()
+            self._check_project_request(session, request_data, now)
+            self._check_target_versions(session, request_data)
             candidates, excluded = self._eligible_gpus(
                 session,
                 constraints=request_data.constraints,
@@ -9359,7 +10129,7 @@ class BrokerService:
         else:
             reach = list(endpoints)
         reach = [item for item in reach if item.id not in constraints.deny_endpoint_ids]
-        if any(item.observation_profile != "linux" or item.resource_kind == "unknown" for item in reach):
+        if any(item.observation_profile != "linux" for item in reach):
             return
         own = set() if lease is None else set(session.scalars(select(LeaseResource.gpu_id).where(
             LeaseResource.lease_id == lease.id, LeaseResource.active.is_(True)
@@ -9373,6 +10143,13 @@ class BrokerService:
         ), default=0)
         if constraints.gpu_count <= largest:
             return
+        unknown = sum(item.resource_kind == "unknown" for item in reach)
+        if unknown:
+            raise BrokerError(
+                "no_capacity", "waiting for the first complete GPU observation", status_code=409,
+                details={"gpu_count": constraints.gpu_count, "excluded": {"unknown_capacity": unknown},
+                         "reason": "unknown_capacity", "retry_after_seconds": 30},
+            )
         details: dict[str, Any] = {"gpu_count": constraints.gpu_count, "largest_server": largest}
         if lease is None:
             message = f"no server can give {constraints.gpu_count} GPUs; the most is {largest}"
@@ -9404,6 +10181,7 @@ class BrokerService:
         """
 
         constraints = request_data.constraints
+        self._check_project_request(session, request_data, now)
         gpu_usage, lease_usage = self._project_usage(session)
         policy_block = self._project_can_allocate(
             session, project, constraints, gpu_usage, lease_usage
@@ -9530,9 +10308,9 @@ class BrokerService:
         if missing_groups:
             raise BrokerError(
                 "server_group_not_found",
-                f"unknown server_group_ids: {missing_groups}",
+                "this group no longer exists",
                 status_code=404,
-                details={"server_group_ids": missing_groups},
+                details={"groups": list(session.scalars(select(ServerGroup.display_name).order_by(ServerGroup.display_name)))},
             )
 
     def _enforce_direct_group_selection(
@@ -9553,11 +10331,14 @@ class BrokerService:
                 if endpoint is not None and endpoint.server_group_id not in constraints.server_group_ids
             ]
             if outside:
+                names = list(session.scalars(select(ServerGroup.display_name).where(
+                    ServerGroup.id.in_(constraints.server_group_ids)
+                )))
                 raise BrokerError(
                     "server_not_in_group",
-                    f"{', '.join(outside)} is not in {', '.join(constraints.server_group_ids)}",
+                    f"{', '.join(outside)} is not in {', '.join(names)}",
                     status_code=409,
-                    details={"server_ids": outside, "server_group_ids": list(constraints.server_group_ids)},
+                    details={"server_ids": outside, "groups": names},
                 )
             return
         # A named server is a choice of machine, and of its group with it.
@@ -9568,7 +10349,7 @@ class BrokerService:
             return
         raise BrokerError(
             "group_selection_required",
-            "select a server_group_id before claiming GPUs",
+            "select a group by name before requesting GPUs",
             status_code=409,
             details=self._group_selection_details(session, groups, now),
         )
@@ -9617,7 +10398,8 @@ class BrokerService:
             members = [endpoint for endpoint in endpoints if endpoint.server_group_id == group.id]
             group_payloads.append(
                 {
-                    **self._server_group_dict(group),
+                    "name": group.display_name,
+                    "workspace_path": group.workspace_path,
                     "servers": [server_shape(endpoint) for endpoint in members],
                 }
             )
@@ -9644,7 +10426,8 @@ class BrokerService:
             if existing is not None:
                 return existing
         now = utcnow()
-        held = self._held_task(session, actor, request_data)
+        self._check_target_versions(session, request_data)
+        held = self._held_task(session, actor, request_data) if actor.session_id or persistent_lease else None
         if held is not None:
             return held
         project = self._ensure_claim_project(
@@ -9784,26 +10567,34 @@ class BrokerService:
 
     def prepare_operator_return(
         self, actor: ActorContext, lease_id: str, *, reason: str, idempotency_key: str,
+        project_id: str | None = None, expected_epoch: int | None = None,
+        expected_process_keys: list[str] | None = None,
     ) -> OperatorReturnPlan | dict[str, Any]:
-        """Give out a stop plan once, or return the committed response."""
+        """An explicit stop from the App, or from an agent in the run's own project."""
 
         def operation(session: Session) -> OperatorReturnPlan | dict[str, Any]:
             lease = self._release_target(
-                session, actor, lease_id, reason=reason, idempotency_key=idempotency_key, operator_override=True,
+                session, actor, lease_id, reason=reason, idempotency_key=idempotency_key,
+                operator_override=project_id is None,
             )
             if isinstance(lease, dict):
                 return lease
+            self._check_lease_version(lease, project_id, expected_epoch)
             now = utcnow()
             age = (now - (_as_utc(lease.issued_at) or now)).total_seconds()
             provider = self._plugin_allocation_payload(session, lease)
+            if not provider:
+                self._require_observed_cards(session, self._active_cards(session, lease), now, idle=False)
             plan = OperatorReturnPlan({}, [])
             seen = set()
+            observed_keys = set()
             for gpu in session.scalars(select(GPUDevice).join(LeaseResource).where(
                 LeaseResource.lease_id == lease.id, LeaseResource.active.is_(True),
             )):
                 processes = self._current_processes(session, gpu.id, now)
                 if not processes:
                     continue
+                observed_keys.update(self._process_key(process) for process in processes)
                 direct = not provider and gpu.node_id == "self"
                 if direct:
                     target = plan.targets.setdefault(gpu.endpoint_id, StopPlan(task_age_seconds=age))
@@ -9821,10 +10612,20 @@ class BrokerService:
                     elif process.username is None:
                         # A driver PID outside the login namespace cannot be signalled by number.
                         target.unseen.append((process.pid, process.executable))
+                    elif (_as_utc(process.process_started_at) or now) + timedelta(seconds=1) < _as_utc(lease.issued_at):
+                        raise BrokerError(
+                            "process_stop_unconfirmed", "a process predates this run; no signal sent", status_code=409,
+                            details={"server_id": gpu.endpoint_id, "pid": process.pid},
+                        )
                     else:
                         target.seen.append(StopTarget(
                             process.pid, process.boot_id, _as_utc(process.process_started_at), process.executable,
                         ))
+            if expected_process_keys is not None and observed_keys != set(expected_process_keys):
+                raise BrokerError(
+                    "process_set_changed", "the processes changed; review this run again. No signal sent",
+                    status_code=409,
+                )
             if plan.targets:
                 lease.pending_return = OperatorReturn(actor_id=actor.id, key=idempotency_key, reason=reason.strip()[:500])
                 self._bump_revision(session, now)
@@ -9839,7 +10640,8 @@ class BrokerService:
             # A scheduler owns stopping and releasing the entire allocation, outside the write lock.
             return self.release_lease(
                 actor, lease_id, reason=reason, idempotency_key=idempotency_key,
-                operator_override=True, stopped_processes=prepared.skipped,
+                operator_override=project_id is None, project_id=project_id, expected_epoch=expected_epoch,
+                stopped_processes=prepared.skipped,
             )
         return prepared
 
@@ -9883,12 +10685,29 @@ class BrokerService:
         idempotency_key: str | None,
         operator_override: bool = False,
         stopped_processes: list[dict[str, Any]] | None = None,
+        project_id: str | None = None,
+        expected_epoch: int | None = None,
+        require_idle: bool = False,
     ) -> dict[str, Any]:
         def target(session: Session) -> Lease | dict[str, Any]:
-            return self._release_target(
+            lease = self._release_target(
                 session, actor, lease_id, reason=reason, idempotency_key=idempotency_key,
                 operator_override=operator_override,
             )
+            if isinstance(lease, dict):
+                return lease
+            self._check_lease_version(lease, project_id, expected_epoch)
+            if require_idle:
+                now = utcnow()
+                self._require_observed_cards(session, self._active_cards(session, lease), now, idle=True)
+                for allocation in self._allocations(session, lease.id):
+                    if (allocation.provider_id != "builtin" and allocation.state != "released"
+                            and not self._allocation_idle(allocation, now)):
+                        raise BrokerError(
+                            "allocation_not_confirmed_idle", "the provider has not confirmed this allocation idle",
+                            status_code=409,
+                        )
+            return lease
 
         def plugin_allocation(session: Session) -> dict[str, str] | None:
             lease = target(session)
@@ -10869,6 +11688,102 @@ class BrokerService:
                 )
         return plugin_releases
 
+    def endpoint_for_verification(
+        self, actor: ActorContext, endpoint_id: str, *, trust: EndpointTrust | None = None,
+    ) -> dict[str, Any]:
+        def operation(session: Session) -> dict[str, Any]:
+            endpoint = session.get(Endpoint, endpoint_id)
+            if endpoint is None:
+                raise BrokerError("endpoint_not_found", "endpoint does not exist", status_code=404)
+            self._require_endpoint_manager(actor, endpoint)
+            data = self._project_endpoint(session, endpoint)
+            if trust is not None:
+                if (endpoint.observation_profile != "linux" or trust.host != normalize_host(endpoint.host)
+                        or endpoint.port != trust.port):
+                    raise BrokerError("host_key_changed", "verify the current SSH address again", status_code=409)
+                try:
+                    self.host_trust.check(data, trust.confirmation, trust.fingerprint)
+                except HostKeyError as exc:
+                    raise BrokerError(exc.code, str(exc), status_code=409) from exc
+            return data
+
+        return self._read(operation)
+
+    def pending_host_key(self, actor: ActorContext, endpoint_id: str) -> dict[str, Any]:
+        endpoint = self.endpoint_for_verification(actor, endpoint_id)
+        challenge = None
+        if (endpoint["observation_profile"] == "linux"
+                and self.endpoint_reachability(endpoint_id)["error_code"] == "host_key_rejected"):
+            challenge = self.host_trust.pending(endpoint)
+        return {"version": endpoint["version"], "host_key": challenge}
+
+    def endpoint_report(
+        self, actor: ActorContext, previous: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Only report schedulability when a current collection supports it."""
+        endpoint_id = previous["id"]
+        endpoint = self.endpoint_for_verification(actor, endpoint_id)
+        if endpoint["created_at"] != previous["created_at"] or endpoint["version"] != previous["version"]:
+            raise BrokerError(
+                "state_changed", "the server changed during verification; check its current details",
+                status_code=409,
+            )
+        observation = self.endpoint_reachability(endpoint_id)
+        verified = observation["fresh"] and not observation["error_code"]
+        available = None
+        if verified:
+            data = self.snapshot(actor, endpoint_id=endpoint_id, job_scope="none")["data"]
+            available = data["endpoints"][0].get("largest_allocatable_block")
+        return {
+            "endpoint": endpoint, "registered": True,
+            "observation": {**observation, "verified": verified, "available_gpu_count": available},
+        }
+
+    def trust_endpoint(
+        self, actor: ActorContext, endpoint_id: str, trust: EndpointTrust, key: HostKey,
+    ) -> dict[str, Any]:
+        """Bind the human decision to the fresh scan and current endpoint incarnation."""
+        def operation(session: Session) -> dict[str, Any]:
+            endpoint = session.get(Endpoint, endpoint_id)
+            if endpoint is None:
+                raise BrokerError("endpoint_not_found", "endpoint does not exist", status_code=404)
+            self._require_endpoint_manager(actor, endpoint)
+            payload = self._project_endpoint(session, endpoint)
+            if (endpoint.observation_profile != "linux" or normalize_host(endpoint.host) != trust.host
+                    or endpoint.port != trust.port or key.fingerprint != trust.fingerprint):
+                raise BrokerError("host_key_changed", "verify the current SSH fingerprint again", status_code=409)
+            try:
+                changed = self.host_trust.accept(payload, trust.confirmation, key)
+            except HostKeyError as exc:
+                raise BrokerError(exc.code, str(exc), status_code=409) from exc
+            except OSError as exc:
+                raise BrokerError("host_key_write_failed", "could not update known_hosts", status_code=409) from exc
+            if changed:
+                now = utcnow()
+                self._bump_revision(session, now)
+                self._audit(
+                    session, actor_id=actor.id, action="endpoint.trusted", resource_type="endpoint",
+                    resource_id=endpoint_id, result="success", now=now,
+                    summary={"host": trust.host, "port": trust.port, "fingerprint": key.fingerprint},
+                )
+            return {"changed": changed, "endpoint": payload}
+
+        return self._write(operation)
+
+    @staticmethod
+    def _reject_assigned_job(session: Session, endpoint_id: str) -> None:
+        """Moving or deleting a server cannot redirect an accepted command."""
+        assigned = session.scalar(select(Job.id).where(
+            Job.ended_at.is_(None),
+            or_(Job.endpoint_id == endpoint_id, Job.pinned_endpoint_id == endpoint_id,
+                Job.moving_to == endpoint_id),
+        ).limit(1))
+        if assigned is not None:
+            raise BrokerError(
+                "endpoint_has_active_jobs", "this server has unfinished queue work; resolve it first",
+                status_code=409, details={"job_id": assigned},
+            )
+
     def create_endpoint(
         self, actor: ActorContext, endpoint_data: EndpointCreate, *, idempotency_key: str
     ) -> dict[str, Any]:
@@ -10888,20 +11803,6 @@ class BrokerService:
                     "the ServerPilot internal project cannot own an endpoint",
                     status_code=422,
                 )
-            if session.get(Endpoint, endpoint_data.id) is not None:
-                raise BrokerError("endpoint_exists", "endpoint id already exists", status_code=409)
-            same_address = session.scalar(
-                select(Endpoint).where(
-                    Endpoint.host == endpoint_data.host,
-                    Endpoint.port == endpoint_data.port,
-                )
-            )
-            if same_address is not None:
-                raise BrokerError(
-                    "endpoint_address_exists",
-                    "an immutable endpoint already owns this host:port",
-                    status_code=409,
-                )
             group = None
             if endpoint_data.server_group_id is not None:
                 group = session.get(ServerGroup, endpoint_data.server_group_id)
@@ -10911,12 +11812,54 @@ class BrokerService:
                         "server group does not exist",
                         status_code=404,
                     )
+                self._check_version(group, endpoint_data.group_version)
             stored_override = endpoint_data.stored_workspace_override()
             self._require_effective_workspace(
                 override=stored_override,
                 group=group,
             )
             now = utcnow()
+            # An alias or an automatically generated slug is not a second
+            # machine. Compare the actual connection, including its port.
+            for prior in session.scalars(select(Endpoint).where(Endpoint.port == endpoint_data.port)):
+                try:
+                    host = normalize_host(prior.host)
+                except ValueError:
+                    continue
+                if host != endpoint_data.host:
+                    continue
+                payload = self._project_endpoint(session, prior)
+                fields = {"ssh_user", "server_group_id", "observation_profile"} | (
+                    endpoint_data.model_fields_set & {
+                        "ssh_alias", "expected_gpu_count", "expected_gpu_total_vram_mib",
+                        "owner_project_id", "keepalive_policy", "keepalive_adapter_id",
+                    }
+                )
+                differences = sorted(
+                    field for field in fields if getattr(prior, field) != getattr(endpoint_data, field)
+                )
+                if prior.workspace_path != stored_override:
+                    differences.append("workspace_path_override")
+                if endpoint_data.guide:
+                    current = directory.guide_detail(prior)["guide"]
+                    if any(current.get(k) != v for k, v in endpoint_data.guide.items()):
+                        differences.append("guide")
+                if differences:
+                    raise BrokerError(
+                        "endpoint_address_exists", "the registered SSH address has different settings",
+                        status_code=409, details={"endpoint": payload, "fields": differences},
+                    )
+                result = {
+                    "event_id": None, "snapshot_revision": self._revision(session),
+                    "endpoint": payload, "changed": False,
+                }
+                self._remember_idempotency(
+                    session, actor=actor, action="endpoint.create", key=idempotency_key,
+                    response=result, now=now,
+                )
+                return result
+            if session.get(Endpoint, endpoint_data.id) is not None:
+                raise BrokerError("endpoint_exists", "endpoint id already exists", status_code=409)
             revision = self._bump_revision(session, now)
             endpoint = Endpoint(
                 id=endpoint_data.id,
@@ -10937,6 +11880,7 @@ class BrokerService:
                 created_at=now,
                 updated_at=now,
             )
+            self._update_guide(endpoint, endpoint_data.guide, actor, now)
             session.add(endpoint)
             session.flush()
             session.execute(
@@ -10993,8 +11937,9 @@ class BrokerService:
             if endpoint is None:
                 raise BrokerError("endpoint_not_found", "endpoint does not exist", status_code=404)
             self._require_endpoint_manager(actor, endpoint)
+            self._check_version(endpoint, endpoint_data.expected_version)
             before = self._project_endpoint(session, endpoint)
-            fields = endpoint_data.model_fields_set
+            fields = endpoint_data.model_fields_set - {"guide", "expected_version", "group_version"}
             values = endpoint_data.model_dump()
             if values.get("owner_project_id") == SYSTEM_PROJECT_ID:
                 raise BrokerError(
@@ -11016,6 +11961,8 @@ class BrokerService:
                     "server group does not exist",
                     status_code=404,
                 )
+            if next_group is not None:
+                self._check_version(next_group, endpoint_data.group_version)
             next_override = (
                 endpoint_data.stored_workspace_override()
                 if endpoint_data.workspace_override_specified()
@@ -11041,6 +11988,14 @@ class BrokerService:
             )
             if effective_before != effective_after:
                 changed_protected_fields = sorted({*changed_protected_fields, "workspace_path"})
+            if changed_protected_fields or next_group_id != endpoint.server_group_id:
+                self._reject_assigned_job(session, endpoint_id)
+                if "workload" in self._endpoint_active_lease_kinds(session, endpoint_id):
+                    raise BrokerError(
+                        "endpoint_has_active_leases",
+                        "return active tasks before moving or changing a server connection",
+                        status_code=409,
+                    )
             if (
                 changed_protected_fields
                 and self._active_keepalive_for_endpoint(session, endpoint.id) is not None
@@ -11061,7 +12016,8 @@ class BrokerService:
                     "disable idle keepalive before removing its sealed endpoint adapter",
                     status_code=409,
                 )
-            changed = False
+            now = utcnow()
+            changed = self._update_guide(endpoint, endpoint_data.guide, actor, now)
             for field in fields:
                 if field in {"workspace_path", "workspace_path_override"}:
                     continue
@@ -11078,8 +12034,18 @@ class BrokerService:
             ):
                 endpoint.workspace_path = next_override
                 changed = True
-            now = utcnow()
             if changed:
+                if {"ssh_user", "observation_profile"}.intersection(changed_protected_fields):
+                    # The old login may see a different device namespace.
+                    # Keep its history, but no live capacity or connection verdict.
+                    endpoint.resource_kind = "unknown"
+                    session.execute(delete(ProviderState).where(ProviderState.endpoint_id == endpoint_id))
+                    for state in session.scalars(select(NodeObservationState).where(
+                        NodeObservationState.endpoint_id == endpoint_id,
+                    )):
+                        state.last_success_at = None
+                        state.error_code = "state_changed"
+                        state.message = "waiting for a fresh observation from the updated connection"
                 endpoint.updated_at = now
                 revision = self._bump_revision(session, now)
                 session.flush()
@@ -11119,7 +12085,8 @@ class BrokerService:
         return self._write(operation)
 
     def delete_endpoint(
-        self, actor: ActorContext, endpoint_id: str, *, idempotency_key: str
+        self, actor: ActorContext, endpoint_id: str, *, idempotency_key: str,
+        expected_version: str | None = None,
     ) -> dict[str, Any]:
         """Hard-delete one endpoint from the local control plane.
 
@@ -11140,6 +12107,8 @@ class BrokerService:
             if endpoint is None:
                 raise BrokerError("endpoint_not_found", "endpoint does not exist", status_code=404)
             self._require_endpoint_manager(actor, endpoint)
+            self._check_version(endpoint, expected_version)
+            self._reject_assigned_job(session, endpoint_id)
             now = utcnow()
             unresolved = session.scalar(select(ResourceAllocation.id).where(
                 ResourceAllocation.endpoint_id == endpoint.id,
@@ -11234,21 +12203,23 @@ class BrokerService:
             )
             if existing is not None:
                 return existing
-            if session.get(ServerGroup, group_data.id) is not None:
+            group_id = group_data.id or f"group-{secrets.token_hex(12)}"
+            if session.get(ServerGroup, group_id) is not None:
                 raise BrokerError(
                     "server_group_exists", "server group id already exists", status_code=409
                 )
+            self._require_free_group_name(session, group_data.display_name)
             now = utcnow()
             revision = self._bump_revision(session, now)
             group = ServerGroup(
-                id=group_data.id,
+                id=group_id,
                 display_name=group_data.display_name,
                 workspace_path=group_data.workspace_path,
-                environment_notes=group_data.environment_notes,
                 description=group_data.description,
                 created_at=now,
                 updated_at=now,
             )
+            self._update_guide(group, group_data.guide, actor, now)
             session.add(group)
             session.flush()
             payload = self._server_group_dict(group)
@@ -11301,20 +12272,23 @@ class BrokerService:
                 raise BrokerError(
                     "server_group_not_found", "server group does not exist", status_code=404
                 )
+            self._check_version(group, group_data.expected_version)
+            if group_data.display_name is not None:
+                self._require_free_group_name(session, group_data.display_name, except_id=group_id)
             before = self._server_group_dict(group)
-            fields = group_data.model_fields_set
+            fields = group_data.model_fields_set - {"guide", "expected_version"}
             values = group_data.model_dump()
             if "workspace_path" in fields and values["workspace_path"] != group.workspace_path:
                 self._reject_group_workspace_change_if_keepalive(
                     session, group.id, fields=["workspace_path"]
                 )
-            changed = False
+            now = utcnow()
+            changed = self._update_guide(group, group_data.guide, actor, now)
             for field in fields:
                 value = values[field]
                 if getattr(group, field) != value:
                     setattr(group, field, value)
                     changed = True
-            now = utcnow()
             if changed:
                 group.updated_at = now
                 revision = self._bump_revision(session, now)
@@ -11355,7 +12329,7 @@ class BrokerService:
         return self._write(operation)
 
     def delete_server_group(
-        self, actor: ActorContext, group_id: str, *, idempotency_key: str
+        self, actor: ActorContext, group_id: str, *, idempotency_key: str, expected_version: str | None = None,
     ) -> dict[str, Any]:
         self._require_role(actor, MUTATING_ROLES)
 
@@ -11370,6 +12344,7 @@ class BrokerService:
                 raise BrokerError(
                     "server_group_not_found", "server group does not exist", status_code=404
                 )
+            self._check_version(group, expected_version)
             member_ids = list(
                 session.scalars(
                     select(Endpoint.id).where(Endpoint.server_group_id == group.id)
@@ -11382,6 +12357,7 @@ class BrokerService:
                     status_code=409,
                     details={"endpoint_ids": member_ids},
                 )
+            self._check_delegated_group(session, group.id)
             now = utcnow()
             before = self._server_group_dict(group)
             session.delete(group)

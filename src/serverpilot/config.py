@@ -9,7 +9,15 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from serverpilot.keepalive_protocol import (
     KEEPALIVE_MAX_TARGET_PCT,
@@ -287,6 +295,10 @@ class ServerGroupConfig(BaseModel):
 class EndpointConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    # Filled by the broker after loading a row. Inventory cannot supply it
+    # and a probe never sends it to a remote host or plugin.
+    _record_version: str | None = PrivateAttr(default=None)
+
     id: str = Field(pattern=r"^[a-z][a-z0-9-]{1,127}$")
     host: str = Field(min_length=1, max_length=253)
     port: int = Field(ge=1, le=65535)
@@ -376,7 +388,7 @@ class InventoryConfig(BaseModel):
     # On a server with keepalive enabled, a workload lease stops ServerPilot's
     # own hold and leaves an idle card at 0% load, risking cloud low-utilization
     # shutdown. Reclaim such idle cards unconditionally after this window;
-    # neither heartbeats nor repeating gpu_apply may postpone it.
+    # neither heartbeats nor repeating allocate may postpone it.
     keepalive_idle_reclaim_seconds: int = Field(default=600, ge=60, le=3600)
     # How long a GPU stays off limits to a fresh keepalive worker after the
     # workload lease that held it was released.  Releasing is the only "the

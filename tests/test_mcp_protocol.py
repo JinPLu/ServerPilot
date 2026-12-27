@@ -22,7 +22,7 @@ from serverpilot import __version__
 from serverpilot.config import InventoryConfig
 
 ROOT = Path(__file__).resolve().parents[1]
-ROUTINE_TOOLS = ("gpu_status", "gpu_apply", "gpu_queue", "gpu_release")
+ROUTINE_TOOLS = ("status", "allocate", "queue", "release", "task_control", "server", "group", "project")
 
 
 def _unused_loopback_port() -> int:
@@ -78,7 +78,7 @@ def isolated_broker(tmp_path: Path, build_app) -> tuple[str, Path]:
 class ProtocolProbe:
     initialize: InitializeResult
     tools: ListToolsResult
-    gpu_status: CallToolResult
+    status: CallToolResult
     stdout_errors: tuple[Exception, ...]
     isolated_home: Path
 
@@ -119,14 +119,14 @@ async def _probe_stdio(broker_url: str, isolated_home: Path) -> ProtocolProbe:
                 ) as session:
                     initialize = await session.initialize()
                     tools = await session.list_tools()
-                    gpu_status = await session.call_tool("gpu_status", {})
+                    status = await session.call_tool("status", {})
     except Exception as exc:
         stderr = errlog_path.read_text(encoding="utf-8") if errlog_path.is_file() else ""
         raise RuntimeError(f"MCP stdio probe failed: {exc}\nstderr:\n{stderr}") from exc
     return ProtocolProbe(
         initialize=initialize,
         tools=tools,
-        gpu_status=gpu_status,
+        status=status,
         stdout_errors=tuple(stdout_errors),
         isolated_home=isolated_home,
     )
@@ -141,26 +141,24 @@ def protocol_probe(isolated_broker: tuple[str, Path]) -> ProtocolProbe:
 def test_stdio_initialize_exposes_the_routine_surface(protocol_probe: ProtocolProbe) -> None:
     assert protocol_probe.initialize.serverInfo.name == "serverpilot"
     assert tuple(tool.name for tool in protocol_probe.tools.tools) == ROUTINE_TOOLS
-    assert protocol_probe.gpu_status.isError is False
+    assert protocol_probe.status.isError is False
     assert protocol_probe.stdout_errors == ()
     assert not list(protocol_probe.isolated_home.rglob("*.plist"))
     assert not list(protocol_probe.isolated_home.rglob("LaunchAgents"))
 
 
 def test_every_routine_tool_declares_its_effect(protocol_probe: ProtocolProbe) -> None:
-    # Without annotations a client cannot tell a read from a lease mutation and
-    # has to gate all three the same way.
     by_name = {tool.name: tool.annotations for tool in protocol_probe.tools.tools}
-
-    # Asking about your task is its heartbeat, so a status read may not claim
-    # to be read-only: some clients auto-approve on that hint alone. Nothing
-    # here is destructive, and a release that is repeated changes nothing.
-    assert by_name["gpu_status"].readOnlyHint is False
-    assert by_name["gpu_status"].idempotentHint is True
-    assert by_name["gpu_apply"].idempotentHint is False
-    assert by_name["gpu_release"].destructiveHint is False
-    for name in ROUTINE_TOOLS:
-        assert by_name[name] is not None, name
+    # Status must never act as a heartbeat. A command that can stop a process
+    # must not advertise itself as a read or an idle-card return.
+    assert {name for name, hints in by_name.items() if hints.readOnlyHint} == {"status"}
+    assert by_name["status"].idempotentHint is True
+    assert by_name["allocate"].idempotentHint is False
+    assert by_name["release"].destructiveHint is False
+    for name in ("task_control", "server", "group", "project"):
+        assert by_name[name].destructiveHint is True, name
+    for tool in protocol_probe.tools.tools:
+        assert tool.inputSchema["additionalProperties"] is False, tool.name
 
 
 def test_stdio_initialize_reports_serverpilot_version(protocol_probe: ProtocolProbe) -> None:
@@ -206,30 +204,35 @@ def test_stdio_rootless_client_supports_explicit_project_and_avoids_leakage(
                 read_timeout_seconds=timedelta(seconds=20),
             ) as session,
         ):
-                await session.initialize()
-                listed = {tool.name: tool for tool in (await session.list_tools()).tools}
-                for name in ROUTINE_TOOLS:
-                    assert "project" in listed[name].inputSchema["properties"], name
+            await session.initialize()
+            listed = {tool.name: tool for tool in (await session.list_tools()).tools}
+            for name in ROUTINE_TOOLS:
+                assert "project" in listed[name].inputSchema["properties"], name
 
-                missing = _tool_json(await session.call_tool("gpu_status", {}))
-                assert missing["ok"] is False
-                assert missing["error"]["code"] == "project_required"
-                assert missing["error"]["next"] == {
-                    "tool": "gpu_status",
-                    "args": {"project": "<this workspace or repository name>"},
-                }
+            missing = _tool_json(await session.call_tool("status", {}))
+            assert missing["ok"] is False
+            assert missing["error"]["code"] == "project_required"
+            assert "project" in missing["error"]["next"]["human"].lower()
 
-                first = _tool_json(await session.call_tool("gpu_status", {"project": "worldmodel"}))
-                assert first["ok"] is True
-                assert first["project"] == "worldmodel"
+            first = _tool_json(await session.call_tool("status", {"project": "worldmodel"}))
+            assert first["ok"] is True
+            assert first["project"] == "worldmodel"
 
-                second = _tool_json(await session.call_tool("gpu_status", {"project": "other-proj"}))
-                assert second["ok"] is True
-                assert second["project"] == "other-proj"
+            # Ignoring a retired selector silently broadens the request to any host.
+            # Reject it before it reaches the scheduler, even on an empty inventory.
+            mismatched = await session.call_tool(
+                "allocate", {"project": "worldmodel", "task": "unscoped", "server_group_id": "old"},
+            )
+            assert mismatched.isError
+            assert "server_group_id" in mismatched.content[0].text
 
-                # Calling again without project must not leak the previous project.
-                again_missing = _tool_json(await session.call_tool("gpu_status", {}))
-                assert again_missing["ok"] is False
-                assert again_missing["error"]["code"] == "project_required"
+            second = _tool_json(await session.call_tool("status", {"project": "other-proj"}))
+            assert second["ok"] is True
+            assert second["project"] == "other-proj"
+
+            # Calling again without project must not leak the previous project.
+            again_missing = _tool_json(await session.call_tool("status", {}))
+            assert again_missing["ok"] is False
+            assert again_missing["error"]["code"] == "project_required"
 
     asyncio.run(run())

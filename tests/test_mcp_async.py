@@ -7,10 +7,10 @@ import httpx
 import pytest
 
 from serverpilot import API_CAPABILITIES, __version__, daemon, mcp_server
+from serverpilot.agent_contract import AGENT_TOOLS
 from serverpilot.client import (
     CONTROL_PLANE_CLAIM_TIMEOUT_SECONDS,
     CONTROL_PLANE_READ_TIMEOUT_SECONDS,
-    BrokerClientError,
 )
 from serverpilot.daemon import DaemonError, ensure_broker_ready_for_mcp
 from serverpilot.mcp_server import mcp
@@ -114,24 +114,31 @@ def test_routine_tools_do_not_ensure_the_daemon_on_the_call_path(
         lambda: (_ for _ in ()).throw(AssertionError("ensure must not run per tool call")),
     )
 
+    posts = []
+
     class Fake:
         def snapshot(self, **_kwargs: object) -> dict[str, object]:
             return {"data": {"summary": {"total_gpus": 0}, "gpus": [], "endpoints": []}}
 
         def get(self, path: str, **_kwargs: object) -> dict[str, object]:
+            if path == "/api/v2/projects":
+                return {"projects": [{"project": "tests", "state": "none", "revision": 0}]}
+            if path == "/api/v2/leases/status":
+                return {"lease_id": "lease-a", "resource_epoch": 0, "ended": {"reason": "workload_completed"}}
             return {"groups": []} if path == "/api/v2/capacity" else {"mine": [], "recoverable": [], "other_cards": 0}
 
         def post(self, path: str, *_args: object, **_kwargs: object) -> dict[str, object]:
+            posts.append(path)
             if path == "/api/v2/sessions":
                 return {}
-            if path == "/api/v2/leases/heartbeat":
-                return {"lease_id": "lease-a", "ended": {"reason": "workload_completed"}}
-            raise BrokerClientError("already settled", code="lease_already_released")
+            raise AssertionError(f"unexpected mutation {path}")
 
     monkeypatch.setattr(mcp_server, "_session_client", lambda actor: Fake())
 
-    assert tools.gpu_status()["groups"] == []
-    assert tools.gpu_release(task="training") == {"ok": True, "lease_id": "lease-a", "ended": True}
+    assert tools.status()["groups"] == []
+    assert tools.status(run="lease-a")["ended"] == {"reason": "workload_completed"}
+    assert posts == []
+    assert tools.release(run="lease-a")["ended"] is True
 
 
 def test_in_flight_tool_calls_overlap_on_the_event_loop(
@@ -147,6 +154,8 @@ def test_in_flight_tool_calls_overlap_on_the_event_loop(
 
         async def get(self, path: str, **_kwargs: object) -> dict[str, object]:
             nonlocal started
+            if path == "/api/v2/projects":
+                return {"projects": [{"project": "tests", "state": "none", "revision": 0}]}
             if path != "/api/v2/capacity":
                 return {"mine": [], "recoverable": [], "other_cards": 0}
             started += 1
@@ -158,28 +167,28 @@ def test_in_flight_tool_calls_overlap_on_the_event_loop(
     monkeypatch.setattr(mcp_server, "_session_client", lambda actor: Slow())
 
     async def run() -> None:
-        first = asyncio.create_task(mcp.call_tool("gpu_status", {}))
-        second = asyncio.create_task(mcp.call_tool("gpu_status", {}))
+        first = asyncio.create_task(mcp.call_tool("status", {}))
+        second = asyncio.create_task(mcp.call_tool("status", {}))
         await asyncio.wait_for(overlapped.wait(), timeout=2)
         assert started == 2
         gate.set()
-        await first
-        await second
+        for result in await asyncio.gather(first, second):
+            assert result[1]["ok"] is True
 
     asyncio.run(run())
 
 
 def test_tool_parameter_names_match_the_contract() -> None:
     listed = {tool.name: tool for tool in asyncio.run(mcp.list_tools())}
-    assert set(listed) == {"gpu_status", "gpu_apply", "gpu_queue", "gpu_release"}
-    assert set(listed["gpu_status"].inputSchema["properties"]) == {"task", "server_id", "telemetry", "project"}
-    assert set(listed["gpu_apply"].inputSchema["properties"]) == {
-        "task", "gpu_count", "server_group_id", "server_id", "duration_seconds",
+    assert set(listed) == {tool.name for tool in AGENT_TOOLS}
+    for tool in AGENT_TOOLS:
+        if "..." not in tool.parameters:
+            assert set(listed[tool.name].inputSchema["properties"]) == set(tool.parameter_names)
+    assert set(listed["allocate"].inputSchema["properties"]) == {
+        "task", "gpu_count", "group", "server", "duration_seconds",
         "min_available_cpu_cores", "min_available_memory_mib",
-        "change", "take_over", "project",
+        "action", "run", "version", "authorized_once", "project",
     }
-    assert set(listed["gpu_release"].inputSchema["properties"]) == {"task", "lease_id", "gpu_ids", "outcome", "project"}
-    assert set(listed["gpu_queue"].inputSchema["properties"]) == {"jobs", "replace", "project"}
 
 
 def test_async_broker_claim_waits_out_the_server_budget() -> None:
@@ -217,3 +226,13 @@ def test_object_parameters_publish_nested_schemas() -> None:
     assert "gpu_scheduler_submit_once" not in names
     assert "resource_evaluate_plan" not in names
     assert "resource_claim" not in names
+    schema = next(tool.inputSchema for tool in tools if tool.name == "queue")
+    items = schema["properties"]["jobs"]["items"]["anyOf"]
+    variants = {item["$ref"].split("/")[-1] for item in items}
+    assert variants == {"QueuedJob", "JobReference"}
+    reference = schema["$defs"]["JobReference"]
+    assert set(reference["required"]) == {"run", "attempt", "version"}
+    assert reference["additionalProperties"] is False
+    fields = set(schema["$defs"]["QueuedJob"]["properties"])
+    assert {"command", "group", "server", "run", "attempt", "version"} <= fields
+    assert not {"job_id", "server_id", "server_group_id"} & fields

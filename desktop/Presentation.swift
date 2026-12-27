@@ -359,6 +359,7 @@ struct ServerStatus {
 
     let word: String
     let tone: Tone
+    private(set) var confirmedCPUOnly = false
 
     init(endpoint: EndpointRecord, gpus: [GPURecord], group: ServerGroupRecord?, isSnapshotFresh: Bool) {
         guard isSnapshotFresh else {
@@ -380,8 +381,11 @@ struct ServerStatus {
             return
         }
         guard !gpus.isEmpty else {
-            word = "CPU 节点"
-            tone = .quiet
+            // A host probe may succeed without confirming the GPU inventory.
+            confirmedCPUOnly = endpoint.resourceKind == "cpu_only" && endpoint.observationProfile == "linux"
+                && endpoint.nodes.isEmpty && endpoint.monitorErrorCode == nil && endpoint.monitorError == nil
+            word = confirmedCPUOnly ? "CPU 节点" : "GPU 待确认"
+            tone = confirmedCPUOnly ? .quiet : .attention
             return
         }
         // The state that needs a person most, in the one vocabulary agents read too.

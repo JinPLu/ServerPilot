@@ -30,27 +30,34 @@ from serverpilot.adapters import (
 from serverpilot.collector import SSHCollector
 from serverpilot.config import SSH_BUDGETS, Settings, load_inventory, project_root_override
 from serverpilot.database import Database
+from serverpilot.host_identity import HostKeyError
 from serverpilot.keepalive_protocol import KEEPALIVE_WORKER_MARKER
 from serverpilot.mcp_entry import mcp_entry_status
 from serverpilot.process_stop import sealed_runner, stop_processes
 from serverpilot.provider_contract import ProviderConnectionUpdate
 from serverpilot.runtime_identity import package_build_id
 from serverpilot.schemas import (
+    AllocationNeeds,
     ApplyBody,
     CollectorSettingsUpdate,
     ControlPlaneSnapshot,
     EndpointCreate,
     EndpointKeepaliveRequest,
+    EndpointTrust,
     EndpointUpdate,
     HeartbeatBody,
     JobCancelBody,
+    JobReorderBody,
     JobsBody,
+    OperatorReturnBody,
+    ProjectUpdate,
     ReleaseBody,
     RequestCreate,
     ResizeBody,
     ServerGroupCreate,
     ServerGroupUpdate,
     SessionOpen,
+    StopBody,
 )
 from serverpilot.service import (
     SYSTEM_ACTOR_ID,
@@ -882,6 +889,8 @@ def create_app(
         if not isinstance(excluded, dict):
             return exc
         details = dict(exc.details or {})
+        if (details.get("excluded") or {}).get("unknown_capacity"):
+            excluded = {**excluded, "unknown_capacity": details["excluded"]["unknown_capacity"]}
         details["excluded"] = excluded
         if isinstance(plan.get("candidate_count"), int):
             details["candidate_count"] = plan["candidate_count"]
@@ -1188,7 +1197,9 @@ def create_app(
         less often.
         """
 
-        tasks: dict[str, asyncio.Task[None]] = {}
+        # A login change or a removed and re-added ID retires the old probe
+        # even when both rows have the same name.
+        tasks: dict[tuple[str, str | None], asyncio.Task[None]] = {}
         try:
             while True:
                 try:
@@ -1196,16 +1207,16 @@ def create_app(
                 except Exception:
                     logger.exception("could not list endpoints to collect")
                     endpoints = []
-                current = {endpoint.id for endpoint in endpoints}
-                for endpoint in endpoints:
-                    task = tasks.get(endpoint.id)
+                current = {(endpoint.id, endpoint._record_version): endpoint for endpoint in endpoints}
+                for key in tasks.keys() - current.keys():
+                    tasks.pop(key).cancel()
+                for key, endpoint in current.items():
+                    task = tasks.get(key)
                     if task is None or task.done():
-                        tasks[endpoint.id] = asyncio.create_task(
+                        tasks[key] = asyncio.create_task(
                             observe_endpoint_forever(endpoint),
                             name=f"serverpilot-observe-{endpoint.id}",
                         )
-                for endpoint_id in [key for key in tasks if key not in current]:
-                    tasks.pop(endpoint_id).cancel()
                 if time.monotonic() >= collector_state["next_prune_at"]:
                     try:
                         await service.in_domain(service.prune_expired)
@@ -1355,13 +1366,20 @@ def create_app(
                 "error": {
                     "code": "validation_error",
                     "message": "the request is incomplete or malformed",
-                    "details": jsonable_encoder(exc.errors()),
+                    # A pasted credential must not be echoed into an agent's
+                    # transcript or a UI notification when a guide is refused.
+                    "details": {"issues": jsonable_encoder([
+                        {key: issue[key] for key in ("loc", "type", "msg") if key in issue}
+                        for issue in exc.errors()
+                    ])},
                 },
             },
         )
 
     def api_actor(request: Request) -> ActorContext:
-        actor = service.local_actor(request.headers.get("x-serverpilot-actor", "agent"))
+        actor = service.local_actor(
+            request.headers.get("x-serverpilot-actor", "agent"), register=request.method != "GET",
+        )
         limiter.check(actor.id)
         client_version = request.headers.get("x-serverpilot-mcp-version")
         if client_version is not None and client_version != __version__:
@@ -1490,6 +1508,7 @@ def create_app(
         "completed": "workload_completed",
         "failed": "workload_failed",
         "abandoned": "workload_abandoned",
+        "cancelled": "workload_cancelled",
     }
 
     def explained_no_capacity(actor: ActorContext, exc: BrokerError, needed: int) -> BrokerError:
@@ -1503,6 +1522,14 @@ def create_app(
             client_version=body.client_version, project_id=body.project,
         )
 
+    @app.get("/api/v2/projects")
+    def project_status(actor: ApiActor, project: str | None = None) -> dict[str, Any]:
+        return service.project_status(project)
+
+    @app.post("/api/v2/projects")
+    def update_project(body: ProjectUpdate, actor: ApiActor) -> dict[str, Any]:
+        return service.update_project(actor, body)
+
     @app.get("/api/v2/utilization-trends")
     def utilization_trends(actor: ApiActor) -> dict[str, Any]:
         return service.utilization_trends(actor)
@@ -1515,32 +1542,46 @@ def create_app(
     def capacity(actor: ApiActor) -> dict[str, Any]:
         return service.capacity_overview(actor)
 
-    async def change_cards(
-        actor: ActorContext,
-        lease_id: str,
-        *,
-        add_count: int = 0,
-        server_id: str | None = None,
-        server_group_id: str | None = None,
-        remove_gpu_ids: list[str] | None = None,
-        expected_epoch: int | None = None,
+    @app.get("/api/v2/directory")
+    def directory(
+        actor: ApiActor,
+        group: str | None = None,
+        server: str | None = None,
+        expected_version: str | None = None,
     ) -> dict[str, Any]:
-        removals = remove_gpu_ids or []
-        if not add_count:
+        return service.directory(actor, group=group, server=server, expected_version=expected_version)
+
+    async def change_cards(
+        actor: ActorContext, lease_id: str, *, add_count: int, server_id: str | None = None,
+        server_group_id: str | None = None, server_version: str | None = None,
+        group_version: str | None = None, expected_epoch: int | None = None, project: str | None = None,
+    ) -> dict[str, Any]:
+        if add_count <= 0:
+            if server_id or server_group_id:
+                raise BrokerError(
+                    "resize_target_unused", "a server can only be selected when adding cards", status_code=422,
+                )
+            idle = await service.in_domain(service.idle_card_ids, lease_id)
+            if len(idle) < -add_count:
+                raise BrokerError(
+                    "card_in_use", "not enough confirmed idle cards to return", status_code=409,
+                    details={"idle_cards": len(idle), "to_return": -add_count},
+                )
             return await service.in_domain(
                 service.resize_lease, actor, lease_id, add_request=None,
-                remove_gpu_ids=removals, expected_epoch=expected_epoch,
+                remove_gpu_ids=idle[:-add_count], expected_epoch=expected_epoch, project_id=project,
             )
         request_data = await service.in_domain(
             service.resize_request_data, actor, lease_id, add_count=add_count,
             server_id=server_id, server_group_id=server_group_id,
+            server_version=server_version, group_version=group_version,
         )
         endpoint_ids = claim_candidate_endpoint_ids(
             request_data, await service.in_domain(service.collector_endpoints)
         )
         resize = functools.partial(
             service.in_domain, service.resize_lease, actor, lease_id, add_request=request_data,
-            remove_gpu_ids=removals, expected_epoch=expected_epoch,
+            remove_gpu_ids=[], expected_epoch=expected_epoch, project_id=project,
         )
         # The same handoff a claim uses: a keeper must not start on a card in
         # the gap between stopping its neighbour and writing the new owner.
@@ -1560,89 +1601,48 @@ def create_app(
                     exc = _refine_no_capacity(exc, reclaim_plan)
                 raise explained_no_capacity(actor, exc, add_count) from None
 
-    async def redeclare_task(actor: ActorContext, body: ApplyBody, holding: dict[str, Any]) -> dict[str, Any]:
-        """Apply for a task that already has cards: the answer depends on the count."""
+    def allocation_request(body: AllocationNeeds) -> RequestCreate:
+        constraints: dict[str, Any] = {"gpu_count": body.gpu_count, "same_host": True}
+        if body.server_group_id is not None:
+            constraints["server_group_ids"] = [body.server_group_id]
+        if body.server_id is not None:
+            constraints["endpoint_ids"] = [body.server_id]
+        if body.min_available_cpu_cores is not None:
+            constraints["min_available_cpu_cores"] = body.min_available_cpu_cores
+        if body.min_available_memory_mib is not None:
+            constraints["min_available_memory_mib"] = body.min_available_memory_mib
+        task = body.task if isinstance(body, ApplyBody) else "preview"
+        return RequestCreate(
+            project_id=body.project, task_ref=task, purpose=task,
+            duration_seconds=body.duration_seconds or UNDECLARED_DURATION_SECONDS,
+            constraints=constraints, group_version=body.group_version, server_version=body.server_version,
+            authorized_once=isinstance(body, ApplyBody) and body.authorized_once,
+        )
 
-        lease_id = holding["lease_id"]
-        if not holding["mine"]:
-            if not body.take_over:
-                raise BrokerError(
-                    "task_already_held", "this task already holds cards", status_code=409,
-                    details={"gpu_count": holding["gpu_count"], "held_by_you": False},
-                )
-            await service.in_domain(
-                service.take_over_lease, actor, lease_id=lease_id, task=None,
-                project_id=body.project, reason="session took over the task",
-            )
-        wanted = body.gpu_count - holding["gpu_count"]
-        if wanted == 0:
-            # Asking again for what it holds says the holder still wants it,
-            # idle cards included.
-            view = await service.in_domain(
-                service.lease_view, actor, lease_id=lease_id, task=None,
-                project_id=body.project, keep_idle=True, include_entry=True,
-            )
-            return {"lease": view["lease"], "existing": True}
-        if not body.change:
-            raise BrokerError(
-                "task_already_held", "this task already holds a different number of cards", status_code=409,
-                details={"gpu_count": holding["gpu_count"], "held_by_you": True},
-            )
-        if wanted > 0:
-            return await change_cards(
-                actor, lease_id, add_count=wanted,
-                server_id=body.server_id, server_group_id=body.server_group_id,
-            )
-        idle = await service.in_domain(service.idle_card_ids, lease_id)
-        if len(idle) < -wanted:
-            raise BrokerError(
-                "card_in_use", "not enough idle cards to return", status_code=409,
-                details={"idle_cards": len(idle), "to_return": -wanted},
-            )
-        return await change_cards(actor, lease_id, remove_gpu_ids=idle[:-wanted])
+    @app.get("/api/v2/leases/preview")
+    def preview_lease(body: Annotated[AllocationNeeds, Query()], actor: ApiActor) -> dict[str, Any]:
+        try:
+            return service.preview_request(allocation_request(body))
+        except BrokerError as exc:
+            if exc.code != "no_capacity":
+                raise
+            raise explained_no_capacity(actor, exc, body.gpu_count) from None
 
     @app.post("/api/v2/leases")
     async def apply_lease(body: ApplyBody, actor: ApiActor) -> dict[str, Any]:
-        """Declare what a task needs. The same call starts, repeats and changes it."""
+        """Acquire or repeat a matching declaration. Only this action can create a run."""
 
-        holding = await service.in_domain(service.task_holding, actor, body.project, body.task)
-        if holding is not None:
-            claimed = await redeclare_task(actor, body, holding)
-        else:
-            if body.take_over:
-                # Taking over means continuing work that already holds cards.
-                # Claiming fresh cards instead would hand the caller new cards
-                # while the task it meant keeps its own.
-                elsewhere = await service.in_domain(
-                    service.task_held_elsewhere, body.project, body.task
-                )
-                if elsewhere is not None:
-                    raise BrokerError(
-                        "takeover_project_mismatch", "this task belongs to another project and cannot be taken over",
-                        status_code=409, details=elsewhere,
-                    )
-            constraints: dict[str, Any] = {"gpu_count": body.gpu_count, "same_host": True}
-            if body.server_group_id is not None:
-                constraints["server_group_ids"] = [body.server_group_id]
-            if body.server_id is not None:
-                constraints["endpoint_ids"] = [body.server_id]
-            if body.min_available_cpu_cores is not None:
-                constraints["min_available_cpu_cores"] = body.min_available_cpu_cores
-            if body.min_available_memory_mib is not None:
-                constraints["min_available_memory_mib"] = body.min_available_memory_mib
-            request_data = RequestCreate(
-                project_id=body.project, task_ref=body.task, purpose=body.task,
-                duration_seconds=body.duration_seconds or UNDECLARED_DURATION_SECONDS,
-                constraints=constraints,
+        try:
+            claimed = await claim_request_now(
+                actor, allocation_request(body), idempotency_key=None, persistent_lease=True,
             )
-            try:
-                claimed = await claim_request_now(
-                    actor, request_data, idempotency_key=None, persistent_lease=True
-                )
-            except BrokerError as exc:
-                if exc.code != "no_capacity":
-                    raise
-                raise explained_no_capacity(actor, exc, body.gpu_count) from None
+        except BrokerError as exc:
+            if exc.code != "no_capacity":
+                raise
+            raise explained_no_capacity(actor, exc, body.gpu_count) from None
+        return await with_reclaim_limits(claimed)
+
+    async def with_reclaim_limits(claimed: dict[str, Any]) -> dict[str, Any]:
         # Only a quiet lease needs this, and a holder cannot pace itself
         # against a limit nobody told it. Keepalive servers also carry a strict
         # idle-reclaim cap that heartbeats cannot extend.
@@ -1652,6 +1652,7 @@ def create_app(
         }
         lease_data = claimed.get("lease")
         if isinstance(lease_data, dict) and isinstance(lease_data.get("id"), str):
+            response["resource_epoch"] = lease_data["resource_epoch"]
             strict_idle = await service.in_domain(
                 service.lease_keepalive_idle_reclaim_seconds, lease_data["id"]
             )
@@ -1660,10 +1661,19 @@ def create_app(
         return response
 
     @app.post("/api/v2/jobs")
-    def submit_jobs(body: JobsBody, actor: ApiActor) -> dict[str, Any]:
+    def submit_jobs(
+        body: JobsBody,
+        actor: ApiActor,
+        idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+    ) -> dict[str, Any]:
         return service.submit_jobs(
-            actor, project_id=body.project, jobs=body.jobs, replace=body.replace
+            actor, project_id=body.project, jobs=body.jobs, replace=body.replace,
+            authorized_once=body.authorized_once, idempotency_key=idempotency_key,
         )
+
+    @app.post("/api/v2/jobs/reorder")
+    def reorder_jobs(body: JobReorderBody, actor: ApiActor) -> dict[str, Any]:
+        return service.reorder_jobs(actor, project_id=body.project, jobs=body.jobs)
 
     @app.get("/api/v2/jobs")
     def list_jobs(actor: ApiActor, project: str | None = None) -> dict[str, Any]:
@@ -1681,14 +1691,27 @@ def create_app(
 
     @app.post("/api/v2/jobs/cancel")
     def cancel_job(body: JobCancelBody, actor: ApiActor) -> dict[str, Any]:
-        return {"job": service.cancel_job(actor, project_id=body.project, task=body.task, job_id=body.job_id)}
+        return {"job": service.cancel_job(
+            actor, project_id=body.project, task=body.task, action=body.action,
+            job_id=body.job_id, attempt=body.attempt, version=body.version,
+        )}
 
-    @app.post("/api/v2/leases/heartbeat")
-    def heartbeat(body: HeartbeatBody, actor: ApiActor) -> dict[str, Any]:
+    @app.get("/api/v2/leases/status")
+    def run_status(actor: ApiActor, project: str, task: str | None = None, run: str | None = None) -> dict[str, Any]:
         return service.lease_view(
-            actor, lease_id=body.lease_id, task=body.task, project_id=body.project,
-            keep_idle=body.keep_idle, include_entry=body.include_entry,
+            actor, lease_id=run, task=task, project_id=project, include_entry=True, heartbeat=False,
         )
+
+    @app.post("/api/v2/leases/{lease_id}/heartbeat")
+    @app.post("/api/v2/leases/{lease_id}/resume")
+    async def check_in(request: Request, lease_id: str, body: HeartbeatBody, actor: ApiActor) -> dict[str, Any]:
+        view = await service.in_domain(
+            service.lease_view, actor, lease_id=lease_id, task=None, project_id=body.project,
+            include_entry=True, heartbeat=True, resume=request.url.path.endswith("/resume"),
+        )
+        if "ended" in view:
+            raise BrokerError("lease_ended", "this run has ended", status_code=409, details=view["ended"])
+        return await with_reclaim_limits({**view, "existing": True})
 
     @app.get("/api/v2/leases/mine")
     def my_leases(actor: ApiActor, project: str | None = None) -> dict[str, Any]:
@@ -1696,36 +1719,73 @@ def create_app(
 
     @app.post("/api/v2/leases/{lease_id}/resize")
     async def resize_lease(lease_id: str, body: ResizeBody, actor: ApiActor) -> dict[str, Any]:
-        return await change_cards(
-            actor, lease_id, add_count=body.add_count, server_id=body.server_id,
-            server_group_id=body.server_group_id, remove_gpu_ids=body.remove_gpu_ids,
-            expected_epoch=body.expected_epoch,
+        view = await service.in_domain(
+            service.lease_view, actor, lease_id=lease_id, task=None, project_id=body.project,
+            heartbeat=False, expected_epoch=body.expected_epoch,
         )
+        if "ended" in view or "job" in view:
+            raise BrokerError("lease_ended", "no live interactive run to resize", status_code=409)
+        resized = await change_cards(
+            actor, lease_id, add_count=body.gpu_count - view["gpu_count"], project=body.project,
+            expected_epoch=body.expected_epoch, server_id=body.server_id, server_group_id=body.server_group_id,
+            group_version=body.group_version, server_version=body.server_version,
+        )
+        return await with_reclaim_limits({**resized, "existing": True})
 
     @app.post("/api/v2/leases/{lease_id}/release")
-    def release_v2(lease_id: str, body: ReleaseBody, actor: ApiActor) -> dict[str, Any]:
-        return service.release_lease(
-            actor, lease_id, reason=RELEASE_REASONS[body.outcome], idempotency_key=None
+    async def release_v2(lease_id: str, body: ReleaseBody, actor: ApiActor) -> dict[str, Any]:
+        async with operator_returns.setdefault((lease_id,), asyncio.Lock()):
+            return await service.in_domain(release_idle, lease_id, body, actor)
+
+    def release_idle(lease_id: str, body: ReleaseBody, actor: ActorContext) -> dict[str, Any]:
+        if body.gpu_ids:
+            try:
+                resized = service.resize_lease(
+                    actor, lease_id, add_request=None, remove_gpu_ids=body.gpu_ids,
+                    project_id=body.project, expected_epoch=body.expected_epoch,
+                )
+                return {**resized, "ended": False}
+            except BrokerError as exc:
+                if exc.code != "use_release":
+                    raise
+        released = service.release_lease(
+            actor, lease_id, reason=RELEASE_REASONS[body.outcome], require_idle=True,
+            project_id=body.project, expected_epoch=body.expected_epoch,
+            idempotency_key=f"release:{lease_id}:{body.project}:{body.expected_epoch}",
         )
+        return {**released, "ended": True}
 
     # Stop plans can run for seconds before the release is recorded. Serialize
     # retries of the same key or lease without delaying unrelated returns.
     operator_returns: WeakValueDictionary[tuple[str, ...], asyncio.Lock] = WeakValueDictionary()
 
+    @app.post("/api/v2/leases/{lease_id}/stop")
+    async def stop_run(lease_id: str, body: StopBody, actor: ApiActor) -> dict[str, Any]:
+        """Stop this observed interactive run only. A normal release never sends a signal."""
+
+        key = f"stop:{lease_id}:{body.project}:{body.expected_epoch}"
+        async with operator_returns.setdefault((lease_id,), asyncio.Lock()):
+            result = await return_task(
+                actor, lease_id, reason="workload_cancelled", key=key,
+                project_id=body.project, expected_epoch=body.expected_epoch,
+                expected_process_keys=body.expected_process_keys,
+            )
+            if result.get("stopped_processes"):
+                result["stopped_processes"] = agent_outcomes(result["stopped_processes"])
+            return {**result, "ended": True}
+
+    def agent_outcomes(outcomes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        # Stop explanations are localized for the native confirmation dialog.
+        return [{key: value for key, value in item.items() if key != "detail"} for item in outcomes]
+
     @app.post("/api/v2/operator/leases/{lease_id}/release")
     async def operator_release_lease(
         request: Request,
         lease_id: str,
-        body: dict[str, str],
+        body: OperatorReturnBody,
         idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
     ) -> dict[str, Any]:
-        """A person returning a task in the App, which ends it.
-
-        The processes last seen on its cards are stopped first (process_stop
-        says which ones and how), then the ledger lets the cards go whether or
-        not every process could be stopped: a person asked for the cards back,
-        and the answer names each process and what happened to it.
-        """
+        """An operator confirms the run and the card set shown in the App."""
 
         if request.headers.get("x-serverpilot-client") != "desktop-app":
             raise BrokerError(
@@ -1741,12 +1801,20 @@ def create_app(
             operator_returns.setdefault((actor.id, key), asyncio.Lock()),
             operator_returns.setdefault((lease_id,), asyncio.Lock()),
         ):
-            return await return_task(actor, lease_id, reason=body.get("reason", ""), key=key)
+            return await return_task(
+                actor, lease_id, reason=body.reason, key=key, expected_epoch=body.expected_epoch,
+                expected_process_keys=body.expected_process_keys,
+            )
 
-    async def return_task(actor: ActorContext, lease_id: str, *, reason: str, key: str) -> dict[str, Any]:
+    async def return_task(
+        actor: ActorContext, lease_id: str, *, reason: str, key: str, expected_epoch: int, project_id: str | None = None,
+        expected_process_keys: list[str] | None = None,
+    ) -> dict[str, Any]:
         try:
             plan = await service.in_domain(
                 service.prepare_operator_return, actor, lease_id, reason=reason, idempotency_key=key,
+                project_id=project_id, expected_epoch=expected_epoch,
+                expected_process_keys=expected_process_keys,
             )
             if isinstance(plan, dict):
                 return plan
@@ -1758,6 +1826,16 @@ def create_app(
                 endpoints.append(endpoint)
                 outcomes = await stop_processes(endpoint, target, run=run)
                 stopped.extend({**item, "server_id": server_id} for item in outcomes)
+                covered = {item["pid"] for item in outcomes}
+                if (not outcomes or any(item.pid not in covered for item in target.seen)
+                        or any(item["result"] not in {"stopped", "killed", "already_gone"} for item in stopped)):
+                    raise BrokerError(
+                        "process_stop_unconfirmed", "stop unconfirmed; cards remain held until verified idle",
+                        status_code=409, details={
+                            "stopped_processes": agent_outcomes(stopped) if project_id is not None else stopped,
+                            "return_pending": True,
+                        },
+                    )
             released = await service.in_domain(service.finish_operator_return, lease_id, stopped)
         except BaseException:
             # The domain executor serializes this behind any interrupted prepare
@@ -1797,6 +1875,35 @@ def create_app(
             idempotency_key=mutation_key,
         )
 
+    async def verify_registered_endpoint(actor: ActorContext, result: dict[str, Any]) -> dict[str, Any]:
+        """Observe only this address. A failed first check never undoes registration."""
+        previous = result["endpoint"]
+        endpoint = await service.in_domain(
+            service.collector_endpoint, previous["id"], expected_version=previous["version"],
+        )
+        await shared_collector.collect_selected(service, [endpoint])
+        report = await service.in_domain(service.endpoint_report, actor, previous)
+        result = {**result, **report}
+        if (report["observation"]["error_code"] == "host_key_rejected"
+                and endpoint.observation_profile == "linux"):
+            prior = await service.in_domain(service.host_trust.pending, report["endpoint"])
+            try:
+                key = await asyncio.to_thread(service.host_trust.scan, endpoint.host, endpoint.port)
+                result["host_key"] = await service.in_domain(
+                    service.host_trust.offer, report["endpoint"], key,
+                )
+            except HostKeyError as exc:
+                result["host_key_error"] = {"code": exc.code, "message": str(exc)}
+            except (OSError, ValueError):
+                result["host_key_error"] = {
+                    "code": "host_key_unavailable", "message": "could not inspect this SSH address",
+                }
+            if prior and "host_key_error" in result:
+                await service.in_domain(
+                    service.host_trust.withdraw, report["endpoint"], prior["confirmation"],
+                )
+        return result
+
     @app.post("/api/v2/endpoints")
     async def create_endpoint(
         endpoint_data: EndpointCreate,
@@ -1823,10 +1930,38 @@ def create_app(
             endpoint_data,
             idempotency_key=_idempotency_key(idempotency_key),
         )
-        endpoint = await service.in_domain(service.collector_endpoint, endpoint_data.id)
-        await shared_collector.collect_selected(service, [endpoint])
-        observation = await service.in_domain(service.endpoint_reachability, endpoint_data.id)
-        return {**created, "observation": observation}
+        return await verify_registered_endpoint(actor, created)
+
+    @app.get("/api/v2/endpoints/{endpoint_id}/host-key")
+    async def pending_host_key(endpoint_id: str, actor: ApiActor) -> JSONResponse:
+        """Review an existing registration challenge. Only explicit trust can change known_hosts."""
+        result = await service.in_domain(service.pending_host_key, actor, endpoint_id)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/v2/endpoints/{endpoint_id}/verify")
+    async def verify_endpoint(endpoint_id: str, actor: ApiActor) -> dict[str, Any]:
+        endpoint = await service.in_domain(service.endpoint_for_verification, actor, endpoint_id)
+        return await verify_registered_endpoint(actor, {"endpoint": endpoint, "changed": False})
+
+    @app.post("/api/v2/endpoints/{endpoint_id}/trust")
+    async def trust_endpoint(
+        endpoint_id: str, trust: EndpointTrust, actor: ApiActor,
+        idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+    ) -> dict[str, Any]:
+        _idempotency_key(idempotency_key)
+        endpoint = await service.in_domain(service.endpoint_for_verification, actor, endpoint_id, trust=trust)
+        try:
+            key = await asyncio.to_thread(service.host_trust.scan, trust.host, trust.port)
+        except HostKeyError as exc:
+            await service.in_domain(service.host_trust.withdraw, endpoint, trust.confirmation)
+            raise BrokerError(exc.code, str(exc), status_code=409) from exc
+        try:
+            trusted = await service.in_domain(service.trust_endpoint, actor, endpoint_id, trust, key)
+        except BrokerError as exc:
+            if exc.code in {"host_key_changed", "host_key_conflict"}:
+                await service.in_domain(service.host_trust.withdraw, endpoint, trust.confirmation)
+            raise
+        return await verify_registered_endpoint(actor, trusted)
 
     @app.post("/api/v2/server-groups")
     def create_server_group(
@@ -1858,11 +1993,13 @@ def create_app(
     def delete_server_group(
         group_id: str,
         actor: ApiActor,
+        expected_version: str | None = None,
         idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
     ) -> dict[str, Any]:
         return service.delete_server_group(
             actor,
             group_id,
+            expected_version=expected_version,
             idempotency_key=_idempotency_key(idempotency_key),
         )
 
@@ -1894,13 +2031,17 @@ def create_app(
     def delete_endpoint(
         endpoint_id: str,
         actor: ApiActor,
+        expected_version: str | None = None,
         idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
     ) -> dict[str, Any]:
         return service.delete_endpoint(
             actor,
             endpoint_id,
+            expected_version=expected_version,
             idempotency_key=_idempotency_key(idempotency_key),
         )
+
+    keepalive_edits: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     @app.post("/api/v2/endpoints/{endpoint_id}/keepalive")
     async def set_endpoint_keepalive(
@@ -1909,17 +2050,18 @@ def create_app(
         actor: ApiActor,
         idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
     ) -> dict[str, Any]:
-        """Set endpoint desired policy, then reconcile independent GPU keepers.
-
-        ``enabled`` is deliberately the only caller input.  It maps to the
-        endpoint desired policy and never permits a client to name a worker,
-        a GPU UUID, a PID, or arbitrary remote parameters.
-        """
-
+        """Validate one version for the entire target and policy change, even across a restart."""
         mutation_key = _idempotency_key(idempotency_key)
+        async with keepalive_edits.setdefault(endpoint_id, asyncio.Lock()):
+            return await edit_keepalive(actor, endpoint_id, state, mutation_key)
+
+    async def edit_keepalive(
+        actor: ActorContext, endpoint_id: str, state: EndpointKeepaliveRequest, mutation_key: str,
+    ) -> dict[str, Any]:
         policy = "idle_keepalive" if state.enabled else "disabled"
         restart = await service.in_domain(
-            service.set_keepalive_targets, actor, endpoint_id, state.targets
+            service.set_keepalive_targets, actor, endpoint_id, state.targets,
+            expected_version=state.expected_version,
         )
         if restart and state.enabled:
             # A running worker keeps the targets it started with. Stop them
@@ -1960,12 +2102,13 @@ def create_app(
             )
         event_id = configured.get("event_id")
         revision = reconciled.get("snapshot_revision")
-        return _public_keepalive_result(
+        result = _public_keepalive_result(
             endpoint_id,
             keepalive,
             event_id=event_id if isinstance(event_id, int) else None,
             snapshot_revision=revision if isinstance(revision, int) else None,
         )
+        return {**result, "version": configured["version"]}
 
     return app
 

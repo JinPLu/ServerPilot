@@ -124,7 +124,6 @@ struct ResourcesDashboard: View {
     @Namespace private var filterSelection
     @AppStorage("serverTableHiddenColumns") private var hiddenColumnsRaw = EndpointColumn.temperature.rawValue
     @AppStorage("serverTableGrouped") private var groupsTable = true
-    let manageGroups: () -> Void
     let openEndpoint: (EndpointRecord) -> Void
 
     private var endpoints: [EndpointRecord] { store.snapshot.operationalEndpoints }
@@ -293,14 +292,8 @@ struct ResourcesDashboard: View {
                 }
                 .pickerStyle(.radioGroup)
                 .labelsHidden()
-                Divider().padding(.vertical, 6)
-                Button("管理服务器组…") {
-                    showsViewPanel = false
-                    manageGroups()
-                }
-                .buttonStyle(.link)
-                .accessibilityIdentifier("manage-server-groups")
                 if store.supportsEndpointDelete {
+                    Divider().padding(.vertical, 6)
                     Button("批量移除服务器…") {
                         showsViewPanel = false
                         toggleRemovalSelection()
@@ -337,13 +330,9 @@ struct ResourcesDashboard: View {
             ContentUnavailableView("无法读取服务器列表", systemImage: "wifi.exclamationmark")
         } else if endpoints.isEmpty {
             ContentUnavailableView("暂无服务器", systemImage: "server.rack",
-                                   description: Text("点击右上角的「添加服务器」开始监控。"))
+                                   description: Text("把 SSH 指令和组名交给 Agent 登记，服务器会出现在这里。"))
         } else if table.scopeCount == 0 {
-            ContentUnavailableView {
-                Label("这个组还没有服务器", systemImage: "rectangle.3.group")
-            } actions: {
-                Button("管理服务器组", action: manageGroups)
-            }
+            ContentUnavailableView("这个组还没有服务器", systemImage: "rectangle.3.group")
         } else {
             ContentUnavailableView {
                 Label(filter == .available && store.freshness != .fresh ? "暂时无法确认空闲资源" : "没有匹配的服务器",
@@ -417,8 +406,6 @@ struct ResourcesDashboard: View {
                 EndpointGroupSectionHeader(
                     title: section.group?.displayName ?? "未分组的服务器",
                     summary: endpointGroupCapacitySummary(section.endpoints, group: section.group, store: store),
-                    actionTitle: section.group == nil ? "管理服务器组" : nil,
-                    action: section.group == nil ? manageGroups : nil,
                     connections: section.endpoints.filter { $0.connection.supported },
                     setConnection: { store.setConnection($0, enabled: $1) }
                 )
@@ -758,9 +745,6 @@ private struct EndpointTableDivider: View {
 private struct EndpointGroupSectionHeader: View {
     let title: String
     let summary: String
-    var actionTitle: String? = nil
-    var action: (() -> Void)? = nil
-
     let connections: [EndpointRecord]
     let setConnection: (EndpointRecord, Bool) -> Void
 
@@ -789,14 +773,6 @@ private struct EndpointGroupSectionHeader: View {
                 .fixedSize()
                 .accessibilityLabel("\(endpoint.connectionAddress) 连接管理")
             }
-            if let actionTitle, let action {
-                Button(actionTitle, action: action)
-                    .buttonStyle(.borderless)
-                    .font(Typography.annotation)
-                    .foregroundStyle(DesignTokens.interaction)
-                    .fixedSize()
-                    .accessibilityLabel(actionTitle)
-            }
         }
         .padding(.horizontal, EndpointTableLayout.cardPadding)
         .padding(.vertical, 10)
@@ -805,9 +781,9 @@ private struct EndpointGroupSectionHeader: View {
         .modifier(EndpointGroupSectionHeaderAccessibility(
             title: title,
             summary: summary,
-            combined: action == nil && connections.isEmpty
+            combined: connections.isEmpty
         ))
-        .accessibilityIdentifier(action == nil ? "server-group-header" : "ungrouped-server-header")
+        .accessibilityIdentifier("server-group-header")
     }
 }
 
@@ -1086,7 +1062,7 @@ private struct EndpointTableRow: View {
         .accessibilityAddTraits(removalMark == true ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction { activate() }
         .accessibilityIdentifier(row.node.map { "scheduler-node-\($0.name)" } ?? "endpoint-row-\(row.endpoint.id)")
-        .accessibilityLabel(row.node == nil ? "服务器 \(row.endpoint.sshCommand)" : "节点 \(row.address)")
+        .accessibilityLabel(row.node == nil ? "服务器 \(row.endpoint.connectionAddress)" : "节点 \(row.address)")
         .accessibilityValue(accessibilityValue)
     }
 
@@ -1226,7 +1202,7 @@ private struct EndpointTableRow: View {
     }
 
     private var tooltip: String {
-        var lines = [row.endpoint.sshCommand, status.word, gpuModelDetail]
+        var lines = [row.endpoint.loginAddress, status.word, gpuModelDetail]
         if let group = row.group { lines.append("服务器组 \(group.displayName)") }
         if let node = row.node {
             if row.nodeObserved { lines.append("\(node.name) · 已分配 \(node.allocatedGPUs)/\(node.totalGPUs) GPU") }

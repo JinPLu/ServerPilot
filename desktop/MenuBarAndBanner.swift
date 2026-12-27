@@ -22,7 +22,7 @@ extension Feedback {
     }
 }
 
-/// The one place the outcome of an action appears, until it is dismissed.
+/// Page-level feedback. Sheets may present their own errors inline.
 struct FeedbackBanner: View {
     @ObservedObject var store: BrokerStore
 
@@ -196,7 +196,9 @@ final class StatusItemController: NSObject {
         } else if let button = item.button {
             store.reload()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-            NSApp.activate(ignoringOtherApps: true)
+            if ProcessInfo.processInfo.environment["SERVERPILOT_UI_TEST_PORT"] == nil {
+                NSApp.activate(ignoringOtherApps: true)
+            }
         }
     }
 }

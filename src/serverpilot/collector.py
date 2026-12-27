@@ -952,7 +952,9 @@ class SSHCollector:
 
         try:
             observation = await self.observe_endpoint(endpoint)
-            return await service.in_domain(service.ingest_observation, observation)
+            return await service.in_domain(
+                service.ingest_observation, observation, expected_version=endpoint._record_version,
+            )
         except Exception as exc:
             code = classify_failure(exc)
             # The bounded class and message only; never SSH output or secrets.
@@ -961,6 +963,7 @@ class SSHCollector:
                 endpoint.id,
                 f"{type(exc).__name__}: {exc}",
                 code,
+                expected_version=endpoint._record_version,
             )
             logger.warning(
                 "collection failed: %s", code, extra={"endpoint_id": endpoint.id}
