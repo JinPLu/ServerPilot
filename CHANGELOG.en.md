@@ -1,94 +1,102 @@
 # Changelog
 
-[中文](CHANGELOG.md)
+[中文](CHANGELOG.md) · [Upgrade checklist (Chinese)](docs/UPGRADE_CHECKLIST_zh.md) · [GitHub Releases](https://github.com/JinPLu/ServerPilot/releases)
 
-This changelog records user-visible changes; implementation details belong in Git history.
+[6.2](#623---2026-12-27) · [6.1](#614---2026-12-12) · [6.0](#600---2026-11-29) · [5.x](#571---2026-11-29) · [4.x](#420---2026-11-02) · [3.x](#310---2026-10-30) · [2.x](#240---2026-08-31) · [1.x](#191---2026-08-27)
 
 ## 6.2.3 - 2026-12-27
 
-**Upgrade**  This release removes the old MCP tool names. Update the backend and MCP together, run `serverpilot mcp policy --install` and reconnect clients. Use `status` to check existing runs before taking action. Do not resubmit running jobs.
+**Give your agent an SSH address and a group name to register a server.** The agent checks for duplicates, sets the working directory and verifies the connection. Review a new host’s address, port and fingerprint in chat or in the app. Both use the same confirmation until a recheck fails or the key changes.
 
-- Agents now handle server and group setup, including descriptions. The app lets you review groups, move servers, manage keepalive and confirm removal without filling out forms.
-- Settings shows usage and grants inline. Cluster details focus on tasks and resources. CPU-only hosts omit empty GPU charts.
-- Review pending SSH fingerprints directly in server details. Failed rechecks and key changes invalidate the old decision. Switching address formats cannot bypass a stale server or group check.
-- Opening job history, changing pages and retrying now load results even if the window's visibility hasn't updated yet.
-- Agents can register and verify servers by group name. The App and agents share one host key decision. Renaming a group preserves the target of existing tasks.
-- Set allowed groups, concurrent GPUs, queue permission and expiry per project. Sessions share a budget and can resume the same run.
-- Reading status no longer renews a lease. Returning idle cards, cancelling a wait and stopping a run are distinct actions. The new eight-tool MCP interface requires refreshing client tools and rules.
-- The App keeps its server table and task timeline. Review and revoke grants in Settings. Agents handle queue order and logs. Human notes and agent guides are stored separately.
+### In the app
+
+- **Servers**  Move a host between groups, manage keepalive or remove a registration without filling out forms. CPU-only hosts no longer show empty GPU charts.
+- **Tasks**  Track progress on the timeline, cancel a wait or stop a run. Fixed a bug that sometimes left history blank when opening it, changing pages or retrying.
+- **Settings**  Review each project’s groups, GPU usage and limit, queue access and expiry. Revoking a grant leaves running jobs alone. An offline server may still start jobs it has already accepted.
+
+### Working with an agent
+
+- Each group shows a one-line description in the app. Agents maintain separate guides for environments, data, networking and storage, with host-specific entries only for exceptions.
+- Agents can reorder the queue, investigate logs and resume a run in a new session. Sessions share the project’s GPU limit, and renaming a group preserves task assignments.
+- Checking status no longer renews a lease. Returning idle GPUs leaves running jobs alone. If a job starts before a cancellation takes effect, the agent needs separate approval to stop it.
+
+### Upgrading from an earlier version
+
+The old MCP tool names have been removed. Update the app, backend and MCP together, run `serverpilot mcp policy --install` and reconnect each client. Check that all eight tools appear, then use `status` to find existing runs before submitting work again.
+
+ServerPilot retains old environment notes without importing them into agent guides. Your agent can review the notes before the upgrade and save the facts that still apply to each group afterward.
 
 ## 6.2.2 - 2026-12-21
 
-- Tasks loads one page of results at a time. Opening the page, searching and refreshing no longer download a full day of job details. Failed requests can be retried in place.
-- If a manual return is interrupted, ServerPilot keeps the cards assigned until the server confirms they are idle. It never repeats the stop attempt. Both stop signals target the same process, and the app explains when identity cannot be verified.
-- Large queues and long commands sync without hitting the SSH argument limit. Interrupted transfers can be retried, and cancellations take effect before jobs in the same update can start.
+- Task history loads one page at a time. Opening, searching and refreshing no longer fetch a full day of results. Retry a failed request in place.
+- After an interrupted manual return, the GPUs stay assigned until the server confirms they are idle. ServerPilot skips repeat stop attempts and explains when it cannot verify process identity.
+- Large batches and long commands sync together, and interrupted transfers can be retried. Cancellations take effect before jobs in the same update can start.
 
 ## 6.2.1 - 2026-12-21
 
-- The Tasks page opens and refreshes faster when many jobs have finished. Browse results from the last 24 hours, 15 at a time. Filter by outcome or search by job or project name. Expand a row to see the exit code, command and log path.
-- ServerPilot opens on Servers. The separate Overview page is gone. Search, filters and totals cover the same servers, with clearer labels for offline hosts and on-demand clusters. Settings load on demand and can be retried in place.
-- The sidebar and menu bar now agree on task counts. The timeline shows all running jobs and previews up to five scheduled starts per server. The full queue remains below. Overdue jobs no longer show an estimated 100%.
-- Cancelling a job requires confirmation and targets its ID, so a stale window cannot stop a newer job with the same name. The app checks returns before stopping processes. The queue withholds stop signals when it cannot verify process identity.
-- Single-host capacity now accounts for cards reserved for the queue. Pending cluster allocations are visible again. Large queues take less work to query and sync.
+- The app opens on Servers. Search, filters and totals cover the same hosts, with clearer labels for offline hosts, on-demand clusters and queue reservations. Retry a failed Settings request in place.
+- Filter the last 24 hours of completed jobs by outcome or search by project or job name. Tasks shows 15 results per page. Expand a row to see the exit code, command and log path.
+- Sidebar and menu bar counts agree. The timeline shows all running jobs and up to five estimated starts per server, with the full queue below. Overdue jobs no longer show an estimated 100%.
+- Cancellation checks the job ID so a stale window cannot stop a newer job with the same name. A rejected return or an unverified process identity blocks stop signals.
+- Single-host capacity accounts for queue reservations. Pending cluster requests are visible again, and large queues are faster to query and sync.
 
 ## 6.2.0 - 2026-12-20
 
-**Upgrade notes:** Restart each MCP client and run `serverpilot mcp policy --install` after upgrading; the daemon applies the database migration automatically on startup. Servers need `python3` (3.6 or later); jobs the previous version started and that are still running are handed to the server's queue automatically.
+**Once a server receives its queue, jobs start in order even while the Mac sleeps or loses network access.** Tasks shows the last sync time. When the Mac reconnects, the app uses the start and end times recorded by the server.
 
-- **Servers start their own queued jobs, so the queue keeps going while the Mac sleeps or is off the network.** Each server with queued work runs a small loop that exists only while there is work, starts jobs in order and starts the next when one exits. The Mac syncs progress when it can reach the server, and job start and end times come from the server rather than from when the Mac reconnected. The Tasks page shows when the Mac last heard from a queue.
-- **Simpler queue rules.** No more gap filling by declared duration: each server starts its jobs strictly in order, and free cards a server's queued jobs wait for are not given to `gpu_apply`, even with `duration_seconds`, which now only estimates start times. Jobs are placed on a server when submitted; while the Mac is online, a server that runs out of work takes a job still waiting on another server it may run.
-- **No more keeping the Mac awake.** The queue no longer depends on the Mac, so `caffeinate` is gone.
-- **Agents see why a request failed.** REST and MCP errors now carry their English message instead of a generic "operation not completed"; the App still shows Chinese. `serverpilot doctor` prints in English.
+- Jobs get a host at submission. While the Mac is online, an idle host can take eligible jobs still waiting elsewhere.
+- GPUs reserved for the queue stay reserved. Declaring a short duration no longer lets `gpu_apply` take those cards. The queue uses `duration_seconds` only to estimate start times.
+- The queue no longer keeps the Mac awake. REST, MCP and `serverpilot doctor` explain errors in English. The app still shows them in Chinese.
+
+**Upgrade**  Servers need Python 3.6 or later. The daemon migrates the database on startup, and servers take over queue jobs already running under the previous version. Run `serverpilot mcp policy --install` and restart each MCP client.
 
 ## 6.1.4 - 2026-12-12
 
-**Upgrade notes:** Restart each MCP client and run `serverpilot mcp policy --install` after upgrading to refresh global rule files; the daemon applies the database migration automatically on startup.
+- `gpu_status()` lists direct CPU-only hosts with SSH details and working directories. These hosts need no GPU lease, and the app identifies them at registration.
+- Check available CPU cores, memory, shared memory and disk space on each host, along with GPU memory and interconnects. Use `gpu_apply` to set minimum CPU and memory requirements.
 
-- **List direct-connect CPU nodes in MCP, surface host compute/storage specs, and support CPU/memory headroom filtering.** `gpu_status()` now returns `cpu_nodes` for direct CPU-only hosts (with `ssh`, `cwd`, status, CPU/memory totals and availability, container scope, CPU architecture, `/dev/shm`, and workspace/`/tmp` disk availability — no GPU lease required, failing closed when stale). `groups` reports single-host maximum CPU/memory/disk/`/dev/shm` capacity, per-card VRAM, interconnect (`nvlink`/`pcie`), keepalive notice, and delegated `cpu_cores_per_gpu` / `memory_mib_per_gpu`. `gpu_status(server_id)`, `gpu_apply` (`servers[]`), and `gpu_status(task, telemetry=True)` expose host compute/storage facts and GPU `compute_capability` / driver metadata. `gpu_apply` accepts optional `min_available_cpu_cores` and `min_available_memory_mib` filters, and the macOS app now distinguishes direct CPU-only nodes on registration.
+**Upgrade**  Run `serverpilot mcp policy --install` and restart each MCP client. The daemon migrates the database on startup.
 
 ## 6.1.3 - 2026-12-11
 
-**Upgrade notes:** Restart each MCP client and run `serverpilot mcp policy --install` after upgrading to refresh global rule files.
+- Use `gpu_queue(..., replace=True)` to change a waiting job’s command, GPU count, duration or dependencies while keeping its place in line and downstream dependencies. Running jobs cannot be replaced.
+- If a project submits the same command for the same target twice, ServerPilot rejects the duplicate and points to the existing job.
+- `gpu_status()` shows command summaries and estimated durations. Use `gpu_status(task)` to inspect the full command, working directory, dependencies and retries, or `gpu_release` with `outcome="cancelled"` to cancel a job.
 
-- **In-place queued job replacement, cross-call duplicate-command protection, and existing-queue reminders.** `gpu_queue` now accepts `replace=True` to update matching `queued` jobs in place (preserving queue position and downstream `after` chains while refusing to silently kill `running` jobs). Submitting an active project's identical command and target scope under a new task name is refused with `duplicate_command` pointing to the existing job, and queueing new runs surfaces `existing_queued` when earlier queued jobs are still waiting.
-- **Visible job commands in `gpu_status` and `outcome="cancelled"` support in `gpu_release`.** `gpu_status()` now includes a single-line command summary, `cwd`, and `duration_seconds` for each entry in `jobs.active`, while `gpu_status(task)` returns the full `command`, `cwd`, `after`, and `retries`. `gpu_release` now accepts `outcome="cancelled"` (avoiding validation failures when cancelling jobs alongside re-queueing), and both `task_already_held` guidance and agent rules now direct agents to inspect, replace in place, or cancel stale queued jobs instead of stacking renamed duplicates.
+**Upgrade**  Run `serverpilot mcp policy --install` and restart each MCP client.
 
 ## 6.1.2 - 2026-12-07
 
-- **Accurate `reserved_for_queue` reporting on keepalive hosts and non-blocking replanning for unpinned queued jobs.** When `gpu_apply` cannot claim a keepalive host because its cards are reserved for queued jobs, it now reports `reserved_for_queue` (with guidance to pass `duration_seconds` to backfill) instead of a misleading `keepalive` exclusion. Explicitly requesting a host that only held an unpinned queued job by tie-breaker now succeeds when another equally free host absorbs the queued job without delay.
-- **Visible keepalive cooldown in the desktop App and immediate manual start.** Servers and GPUs in post-release keepalive cooldown now display their remaining cooldown instead of a silent green Idle dot, and explicitly enabling keepalive (or clicking "Start Now") bypasses the automatic 10-minute cooldown immediately.
-- **Settle in-flight queued jobs whose server was deleted.** Deleting an unreachable server or checking an in-flight job on a removed server now settles the job cleanly instead of retrying and spamming `daemon.log`.
+- When the queue reserves a host’s cards, `gpu_apply` reports `reserved_for_queue` and suggests declaring a duration for short runs. A request for a specific host can proceed if another host in the group can take its unpinned queued job without delay.
+- The server list and details show how long until keepalive resumes. Choose “立即占卡” (Start Now) to skip the 10-minute cooldown.
+- Removing an unreachable server closes its outstanding job records and stops repeated retries.
 
 ## 6.1.1 - 2026-12-04
 
-**Upgrade notes:** Run `serverpilot mcp policy --install` after upgrading to refresh global rule files. The database migrates automatically on daemon startup without interrupting running or queued jobs.
+- Flexible jobs show the requested range (such as 4–8 GPUs) while waiting and the actual count once running. Jobs awaiting placement show the group and an unassigned label unless pinned to a host.
+- Jobs submitted through `gpu_queue` can write progress such as `1893/2000` to `$SERVERPILOT_PROGRESS_FILE` for the app and `gpu_status(task)`. For jobs without a duration, the timeline shows reported progress or marks the duration as unknown.
+- Click today’s completed count to review results and elapsed times. The sidebar counts queued jobs and shows free and total GPUs per group to distinguish busy groups from offline ones.
 
-- **Honest queued card ranges and unassigned server display.** Queued jobs with `max_gpus > gpu_count` now expose `max_gpus` in MCP responses and display their full range (such as `4–8`) until they claim cards. When `expected_start` is unknown because earlier work declared no duration, speculative placeholder hosts are no longer shown as assigned servers; the UI displays the server group and unassigned state instead (explicitly pinned `server_id` hosts still appear).
-- **Accurate Gantt tails for open-ended jobs.** Running jobs without `duration_seconds` now terminate just past "now" with a short fading dashed tail and an undeclared-duration (or live progress) label instead of stretching across the entire 7-hour future horizon; the timeline subtitle notes how many unscheduled queued jobs wait below.
-- **Completed-today summary with quick jump and elapsed durations.** The Tasks header now shows today's completed count and batch ratio with a one-click jump to the completed list, ended rows include actual elapsed duration, and the sidebar Tasks badge counts both running and queued jobs.
-- **Noise-resistant progress reporting via `$SERVERPILOT_PROGRESS_FILE`.** Jobs launched by `gpu_queue` now receive `SERVERPILOT_PROGRESS_FILE`; writing a single `done/total` (e.g. `1893/2000`), percentage, or `0..1` line updates real-time progress in `gpu_status(task)` and the desktop progress bars without being drowned out by stdout logs.
-- **Clearer sidebar group capacity (`free/total`) and status dots.** Server groups in the sidebar now show `free/total` (e.g. `0/20` with a blue busy dot when full, green when cards are free, and red when offline) so full groups no longer look offline or empty.
+**Upgrade**  Run `serverpilot mcp policy --install`. The daemon migrates the database on startup and preserves running and queued jobs.
 
 ## 6.1.0 - 2026-12-04
 
-**Upgrade notes:** Restart each MCP client and run `serverpilot mcp policy --install` after upgrading to refresh global rule files.
+- `gpu_status`, `gpu_apply`, `gpu_queue` and `gpu_release` accept an explicit `project` when the client supplies no workspace root. Projects sharing an MCP process keep separate tasks and leases.
+- `serverpilot mcp install`, `config` and `policy` support Antigravity and Gemini CLI and preserve existing settings.
+- The app dropped manual GPU requests and reassignment. Keepalive, returns and cancellation remain available. The CLI removed `import-servers` and `gpu-broker`.
 
-- **Fixed `project_required` deadlocks and isolated multi-project MCP sessions.** All four MCP tools (`gpu_status`, `gpu_apply`, `gpu_queue`, `gpu_release`) now accept `project` and scope sessions per `(MCP process, project)` — unblocking clients without MCP roots or workspace cwd (such as Antigravity), preventing cross-workspace leakage on shared MCP processes, and returning actionable `error.next` hints.
-- **First-class Antigravity and Gemini CLI support.** `serverpilot mcp install`, `mcp config`, and `mcp policy` now configure Antigravity and Gemini CLI directly, safely merging into `~/.gemini/antigravity/mcp_config.json`, `~/.gemini/config/mcp_config.json`, and `~/.gemini/settings.json`, syncing deduplicated rules to `~/.gemini/GEMINI.md`, with updated README and MCP guides.
-- **Focused App and CLI surface cleanup.**
-  - Removed unused manual GPU claim and manual GPU reassignment UI from the App (keeping overview, server pool, single-server history charts, menu bar popover, task Gantt/release/cancel, keepalive, and Slurm/plugin views), and stripped bundled test fixtures from production `ServerPilot.app`.
-  - Removed redundant manual CLI subcommands and legacy `import-servers` / `gpu-broker` compatibility shims, and dropped the unused `prometheus-client` dependency and `UserNotifications` framework link.
+**Upgrade**  Run `serverpilot mcp policy --install` and restart each MCP client.
 
 ## 6.0.0 - 2026-11-29
 
-**Upgrade notes:** This release adds an unattended job queue (expanding MCP to four tools) and makes `server_id` pin a specific host inside a group. Restart each MCP client and run `serverpilot mcp policy --install` after upgrading; the database migrates automatically on daemon startup. ServerPilot runs commands submitted via `gpu_queue` and still touches no other user processes.
+- Submit batches to direct servers with `gpu_queue`, including dependencies, retries and flexible GPU counts. Jobs run under `bash -l`, log to `serverpilot-logs/` and return cards on exit.
+- The Tasks page shows progress and estimated start times by server, with controls to cancel a wait or stop a run. The daemon reconnects to unfinished jobs after a restart.
+- Setting `server_id` pins both interactive requests and queued jobs to that host. ServerPilot rejects a host outside the requested group.
+- Projects take turns using free cards. Short runs with a declared duration can fill gaps, and `gpu_apply` returns `reserved_for_queue` if the run would delay queued work.
+- The Mac stays awake while jobs are waiting or running. Closing the lid or shutting down still pauses scheduling.
+- The app shows the reason for SSH connection failures. After 30 minutes offline, ServerPilot checks the host every five minutes until it reconnects.
 
-- **Unattended job queue (`gpu_queue`).** Submit batches of background jobs to direct servers with `after` dependencies, `retries`, and optional `max_gpus` bounds; jobs run under `bash -l`, write logs to `serverpilot-logs/`, return leases automatically on exit, and recover cleanly across daemon restarts.
-- **Server-aware lane scheduling and queue reservation.** Independent jobs spread across free cards with fair project turns and conservative gap filling for duration-declared short jobs; cards needed by queued jobs are reserved so interactive `gpu_apply` requests that cannot finish in time receive `reserved_for_queue`.
-- **Tasks Gantt chart and unified typography.** Groups tasks by server with card rings, solid/projected progress bars, dashed queued windows, and one-click stop/cancel controls; unifies type sizes across the Tasks page and keeps bar labels inside chart bounds.
-- **Pin a specific server inside a group.** `server_id` now restricts claims and queued jobs to that exact grouped host (ideal when data or containers live on one machine) instead of silently falling back to peers, and rejects mismatched group/server pairs explicitly.
-- **Actionable SSH diagnostics and offline probe backoff.** Captures and surfaces real SSH error messages instead of bare exit code 255; servers unreachable for over 30 minutes back off to 5-minute probe intervals and resume normal polling immediately upon recovery.
-- **Keep Mac awake while jobs are active.** Holds off idle sleep with `caffeinate` while jobs are queued or running and releases it once the queue drains (closing the lid or shutting down still pauses until wake).
+**Upgrade**  Run `serverpilot mcp policy --install` and restart each MCP client to enable the fourth tool, `gpu_queue`. The daemon migrates the database on startup.
 
 ## 5.7.1 - 2026-11-29
 
