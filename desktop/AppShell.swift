@@ -67,7 +67,10 @@ struct NativeBrokerRoot: View {
                         store: store,
                         selectedSection: section,
                         manageGroups: { managingGroups = true },
-                        refresh: store.reload
+                        refresh: {
+                            if let id = section.groupID { store.refreshGroup(id) }
+                            else { store.reload() }
+                        }
                     )
                     .fixedSize(horizontal: false, vertical: true)
                     FeedbackBanner(store: store)
@@ -288,18 +291,22 @@ private struct AppToolbar: View {
                 .help(store.freshness == .fresh ? statusText : (store.errorMessage ?? statusText))
                 .padding(.leading, 6)
             Spacer(minLength: 14)
+            let collecting = selectedSection.groupID.map(store.collectingGroups.contains) ?? false
+            let refreshLabel = selectedSection.groupID == nil ? "更新资源数据" : "立即采集当前分组"
             Button(action: refresh) {
-                // Pulse refreshes every few seconds, so this must not react to
-                // a refresh a person did not ask for.
-                Image(systemName: "arrow.clockwise")
-                    .font(Typography.identity)
+                if collecting {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "arrow.clockwise")
+                        .font(Typography.identity)
+                }
             }
             .buttonStyle(IconActionButtonStyle())
-            .disabled(!store.canRefresh)
+            .disabled(!store.canRefresh || collecting)
             .keyboardShortcut("r", modifiers: [.command])
-            .help(store.canRefresh ? "更新资源数据" : "测试数据不能刷新")
+            .help(store.canRefresh ? refreshLabel : "测试数据不能刷新")
             .accessibilityLabel("更新资源数据")
-            .accessibilityValue(store.isRefreshing ? "正在更新" : (store.canRefresh ? "可以更新" : "测试数据"))
+            .accessibilityValue(collecting ? "正在采集" : (store.canRefresh ? "可以更新" : "测试数据"))
             if selectedSection == .servers || selectedSection.groupID != nil {
                 Button("管理分组", action: manageGroups)
                     .buttonStyle(PrimaryActionButtonStyle())

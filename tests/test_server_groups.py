@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 import pytest
@@ -1009,3 +1010,60 @@ def test_ungrouped_create_requires_workspace_and_typed_path_is_override(build_ap
     typed = stock.json()["endpoint"]
     assert typed["workspace_path_override"] == "/srv/serverpilot-workspace"
     assert typed["workspace_path"] == "/srv/serverpilot-workspace"
+
+
+def test_manual_refresh_only_probes_current_group(build_app) -> None:
+    seen = []
+
+    class Collector:
+        async def observe_and_ingest(self, service, endpoint):
+            seen.append(endpoint.id)
+            return {"error": "connect_timeout"} if endpoint.id == "small-a" else {}
+
+    app = build_app("refresh", inventory_config=grouped_inventory(), collector=Collector())
+    with TestClient(app) as client:
+        path = "/api/v2/collector/refresh"
+        headers = {"X-ServerPilot-Actor": "desktop", "Idempotency-Key": "refresh-group"}
+        assert client.post(path, headers=headers).status_code == 422
+        response = client.post(path, params={"group_id": "group-small"}, headers=headers)
+        assert response.json()["data"] == {"attempted": 2, "failed": 1}
+        assert sorted(seen) == ["small-a", "small-b"]
+        seen.clear()
+        headers["Idempotency-Key"] = "refresh-ungrouped"
+        assert client.post(path, params={"group_id": ""}, headers=headers).status_code == 200
+        assert seen == ["legacy-a"]
+
+
+def test_manual_success_resumes_periodic_probes_during_backoff(build_app, tmp_path, monkeypatch) -> None:
+    from serverpilot import api
+
+    inventory = grouped_inventory()
+    inventory.endpoints = inventory.endpoints[:1]
+    inventory.collector.enabled = True
+    monkeypatch.setattr(api, "LONG_FAILURE_SECONDS", 0)
+    monkeypatch.setattr(BrokerService, "collector_interval_seconds", lambda self: 0.1)
+    waiting = threading.Event()
+    resumed = threading.Event()
+
+    class Collector:
+        control_dir = tmp_path / "control"
+        attempts = 0
+
+        async def observe_and_ingest(self, service, endpoint):
+            self.attempts += 1
+            if self.attempts == 1:
+                waiting.set()
+                return {"error": "connect_timeout"}
+            if self.attempts >= 3:
+                resumed.set()
+            return {}
+
+    app = build_app("backoff", inventory_config=inventory, collector=Collector())
+    with TestClient(app) as client:
+        assert waiting.wait(3)
+        response = client.post(
+            "/api/v2/collector/refresh?group_id=group-small",
+            headers={"X-ServerPilot-Actor": "desktop", "Idempotency-Key": "recover"},
+        )
+        assert response.json()["data"] == {"attempted": 1, "failed": 0}
+        assert resumed.wait(3)

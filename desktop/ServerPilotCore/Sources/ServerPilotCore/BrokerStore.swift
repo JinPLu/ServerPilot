@@ -136,6 +136,7 @@ public final class BrokerStore: ObservableObject {
     @Published public private(set) var freshness: BrokerRefreshFreshness = .waiting
     @Published public private(set) var isConnected = false
     @Published public private(set) var isRefreshing = false
+    @Published public private(set) var collectingGroups: Set<String> = []
     @Published public private(set) var lastUpdated: Date?
     @Published public private(set) var serviceInfo: ServiceInfo?
     @Published public private(set) var observationProfiles: [ObservationProfileRecord] = ObservationProfileRecord.serverCatalogFallback
@@ -416,6 +417,32 @@ public final class BrokerStore: ObservableObject {
 
     public func reload() {
         requestRefresh()
+    }
+
+    public func refreshGroup(_ groupID: String) {
+        guard let baseURL, canRefresh else { return }
+        let url = baseURL.appendingPathComponent("api/v2/collector/refresh")
+            .appending(queryItems: [URLQueryItem(name: "group_id", value: groupID)])
+        guard collectingGroups.insert(groupID).inserted else { return }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 60
+        request.setValue(actorID, forHTTPHeaderField: "X-ServerPilot-Actor")
+        request.setValue(UUID().uuidString, forHTTPHeaderField: "Idempotency-Key")
+        Task {
+            defer {
+                collectingGroups.remove(groupID)
+                reload()
+            }
+            do {
+                let (_, response) = try await mutationSession.data(for: request)
+                guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+                    throw URLError(.badServerResponse)
+                }
+            } catch {
+                feedback = Feedback(.failure, "未能确认分组采集结果，请检查本机服务后重试。")
+            }
+        }
     }
 
     public func requestCollectorSettings() {

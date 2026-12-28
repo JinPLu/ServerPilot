@@ -1152,6 +1152,21 @@ def create_app(
         else:
             reconcile_failure_log.pop(endpoint.id, None)
 
+    # Serialize manual and periodic observations so a slow, older failure
+    # cannot overwrite a newer success. Retire the lock with its last user.
+    probe_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+    recovering: WeakValueDictionary[tuple[str, str | None], asyncio.Event] = WeakValueDictionary()
+
+    async def probe(endpoint: Any, *, manual: bool = False) -> dict[str, Any] | None:
+        async with probe_locks.setdefault(endpoint.id, asyncio.Lock()):
+            result = await shared_collector.observe_and_ingest(service, endpoint)
+            success = isinstance(result, dict) and "error" not in result
+            if manual and success:
+                event = recovering.get((endpoint.id, endpoint._record_version))
+                if event is not None:
+                    event.set()
+            return result if success else None
+
     async def observe_endpoint_forever(endpoint: Any) -> None:
         """One endpoint's own probe loop. Nothing here is shared with another.
 
@@ -1167,11 +1182,14 @@ def create_app(
         ) / 1000
         await asyncio.sleep(phase)
         failing_since: float | None = None
+        recovered = asyncio.Event()
+        recovering[endpoint.id, endpoint._record_version] = recovered
         while True:
-            result = await shared_collector.observe_and_ingest(service, endpoint)
-            failed = not isinstance(result, dict) or "error" in result
+            recovered.clear()
+            result = await probe(endpoint)
+            failed = result is None
             failing_since = (failing_since or time.monotonic()) if failed else None
-            if not failed:
+            if result is not None:
                 # A reconcile outlives the probe that noticed it needed doing.
                 # Awaited inline, a shutdown that cancels this probe loop would
                 # cancel a helper start already in flight, leaving a worker
@@ -1184,9 +1202,16 @@ def create_app(
                 keepalive_reconcile_tasks.add(task)
                 task.add_done_callback(keepalive_reconcile_tasks.discard)
             interval = service.collector_interval_seconds()
-            await asyncio.sleep(probe_delay(
-                interval, None if failing_since is None else time.monotonic() - failing_since,
-            ))
+            failing_for = None if failing_since is None else time.monotonic() - failing_since
+            delay = probe_delay(interval, failing_for)
+            if failing_for is not None and failing_for >= LONG_FAILURE_SECONDS:
+                try:
+                    await asyncio.wait_for(recovered.wait(), timeout=delay)
+                except TimeoutError:
+                    continue
+                failing_since = None
+                delay = probe_delay(interval, None)
+            await asyncio.sleep(delay)
 
     async def collector_supervisor() -> None:
         """Keep one probe task alive per endpoint, and prune the retired ones.
@@ -1489,6 +1514,19 @@ def create_app(
         return service.doctor(actor)
 
     # ---- REST mutation routes --------------------------------------------------
+
+    @app.post("/api/v2/collector/refresh")
+    async def refresh_group(
+        actor: ApiActor,
+        group_id: str,
+        idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+    ) -> dict[str, Any]:
+        """Probe current group members only. An explicit empty ID selects ungrouped hosts."""
+        _idempotency_key(idempotency_key)
+        endpoints = await service.in_domain(service.collector_endpoints)
+        selected = [endpoint for endpoint in endpoints if endpoint.server_group_id == (group_id or None)]
+        results = await asyncio.gather(*(probe(endpoint, manual=True) for endpoint in selected))
+        return {"schema_version": SCHEMA_VERSION, "data": {"attempted": len(results), "failed": results.count(None)}}
 
     @app.patch("/api/v2/settings/collector")
     def update_collector_settings(

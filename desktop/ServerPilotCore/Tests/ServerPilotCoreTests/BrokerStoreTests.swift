@@ -344,6 +344,29 @@ import Testing
         #expect(snapshot.summary.totalGPUs == 1)
     }
 
+    @Test func manualGroupRefreshTargetsOnlyOneGroupAndCoalescesClicks() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StateRouteURLProtocol.self]
+        let store = BrokerStore(actorID: "tester", refreshIntervalSeconds: 0,
+                                mutationSession: URLSession(configuration: configuration))
+        defer { StateRouteURLProtocol.reset() }
+        let snapshot = try Self.snapshot(named: "1")
+        store.connectForTesting(snapshotClient: RepeatingClient(snapshot), baseURL: URL(string: "http://broker.test/")!)
+        try await waitUntil { store.freshness == .fresh && !store.isRefreshing }
+        store.refreshGroup("lab-a")
+        store.refreshGroup("lab-a")
+        #expect(store.collectingGroups.contains("lab-a"))
+        try await waitUntil { store.collectingGroups.isEmpty && !store.isRefreshing }
+        let requests = StateRouteURLProtocol.requests.filter { $0.url?.path == "/api/v2/collector/refresh" }
+        #expect(requests.count == 1)
+        #expect(requests.first?.httpMethod == "POST")
+        #expect(requests.first?.url?.query == "group_id=lab-a")
+        #expect(requests.first?.value(forHTTPHeaderField: "Idempotency-Key") != nil)
+        store.refreshGroup("")
+        try await waitUntil { store.collectingGroups.isEmpty }
+        #expect(StateRouteURLProtocol.requests.last { $0.httpMethod == "POST" }?.url?.query == "group_id=")
+    }
+
     @Test func historyLoadsOnDemandAndEncodesSearchLiterally() async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [StateRouteURLProtocol.self]
