@@ -1146,3 +1146,117 @@ def test_edit_cannot_retarget_a_server_that_changed_during_handoff(queue):
     current = queue.jobs()["lr-1"]
     assert current["control_result"] == "job_changed" and current["pinned_server_id"] == "endpoint-a"
     assert not queue.fake.started("new")
+
+
+def test_complete_observation_releases_absent_queue_lease_cards(queue):
+    queue.cards(2, "endpoint-a")
+    queue.submit({"task": "j1", "command": "run 1", "gpu_count": 2, "server_id": "endpoint-a"})
+    queue.dispatch()
+    queue.fake.exit("run 1", 0)
+    # Give cards back to queue lease while a second job keeps the queue active.
+    queue.submit({"task": "j2", "command": "run 2", "gpu_count": 2, "server_id": "endpoint-a"})
+    queue.fake.host().refuse_launch = True
+    queue.dispatch()
+
+    def active_queue_lease_ids(session):
+        return [
+            lease.id
+            for lease in session.scalars(select(Lease).where(Lease.released_at.is_(None))).all()
+            if (lease.owner_session_id or "").startswith("queue:")
+        ]
+
+    before_ids = queue.service._read(active_queue_lease_ids)
+    assert len(before_ids) == 1
+
+    # Container restarts onto a new physical host with completely different GPU UUIDs.
+    queue.service.ingest_observation(
+        observation(endpoint_id="endpoint-a", gpu_uuids=["GPU-fresh-0", "GPU-fresh-1"])
+    )
+
+    assert queue.service._read(active_queue_lease_ids) == []
+    with queue.service.database.session() as session:
+        released = session.get(Lease, before_ids[0])
+        assert released is not None
+        assert released.state == "RELEASED"
+        assert released.release_reason == "gpu absent from endpoint inventory"
+    assert queue.service.queue_payload("endpoint-a")["payload"]["cards"] == []
+
+
+def test_deleting_unreachable_server_settles_queued_stopping_and_running_jobs(queue, admin_actor):
+    from serverpilot.models import ProviderState
+
+    queue.cards(2, "endpoint-a")
+    queue.cards(2, "endpoint-b")
+    queue.submit(
+        {"task": "run-b", "command": "run b", "gpu_count": 2, "server_id": "endpoint-b"},
+        {"task": "stop-wait-b", "command": "stop b", "gpu_count": 2, "server_id": "endpoint-b"},
+        {"task": "moving-b", "command": "move b", "gpu_count": 2},
+    )
+    queue.dispatch()
+    queue.cancel("stop-wait-b")
+
+    # Force moving-b onto endpoint-b (delivered) with a pending move to endpoint-a,
+    # matching the stuck-on-dead-server state.
+    def pin_moving_job(session):
+        job = session.scalar(select(Job).where(Job.task_ref == "moving-b"))
+        assert job is not None
+        job.endpoint_id = "endpoint-b"
+        job.delivered_hash = "sending"
+        job.moving_to = "endpoint-a"
+        job.state = "queued"
+
+    queue.service._write(pin_moving_job)
+
+    # While endpoint-b is still reachable, deletion refuses.
+    with pytest.raises(BrokerError) as live:
+        queue.service.delete_endpoint(admin_actor, "endpoint-b", idempotency_key="del-live")
+    assert live.value.code == "endpoint_has_active_jobs"
+
+    # Once endpoint-b is unreachable, deleting it settles leases, jobs, and ServerQueue.
+    queue.service.record_provider_failure("endpoint-b", "TimeoutError: SSH timed out")
+    with queue.service.database.session() as session:
+        state = session.scalar(select(ProviderState).where(ProviderState.endpoint_id == "endpoint-b"))
+        assert state is not None
+        state.last_success_at = utcnow() - timedelta(seconds=queue.service.collector.stale_after_seconds + 600)
+        session.commit()
+
+    deleted = queue.service.delete_endpoint(admin_actor, "endpoint-b", idempotency_key="del-dead")
+    assert deleted["changed"] is True
+    assert queue.service._read(lambda s: s.get(ServerQueue, "endpoint-b")) is None
+    with queue.service.database.session() as session:
+        by_task = {job.task_ref: job for job in session.scalars(select(Job)).all()}
+        assert by_task["run-b"].state == "lost" and by_task["run-b"].ended_at is not None
+        assert by_task["stop-wait-b"].state == "cancelled" and by_task["stop-wait-b"].ended_at is not None
+        assert by_task["moving-b"].state == "lost" and by_task["moving-b"].ended_at is not None
+        assert by_task["moving-b"].moving_to is None
+
+
+def test_cancel_waiting_succeeds_while_job_is_moving_between_servers(queue):
+    queue.cards(1, "endpoint-a")
+    queue.cards(1, "endpoint-b")
+    queue.submit(
+        {"task": "busy-a", "command": "run a", "gpu_count": 1, "server_id": "endpoint-a"},
+        {"task": "busy-b", "command": "run b", "gpu_count": 1, "server_id": "endpoint-b"},
+        {"task": "wait-a", "command": "wait a", "gpu_count": 1},
+    )
+    queue.dispatch()
+    original_server = queue.jobs()["wait-a"]["server_id"]
+    other_server = "endpoint-b" if original_server == "endpoint-a" else "endpoint-a"
+    other_cmd = "run b" if other_server == "endpoint-b" else "run a"
+    queue.fake.exit(other_cmd, 0)
+    queue.dispatch()
+    # Rebalance marks wait-a as moving to the newly free server if still waiting on original.
+    if queue.jobs()["wait-a"]["moving_to"] is None:
+        def mark_moving(session):
+            job = session.scalar(select(Job).where(Job.task_ref == "wait-a"))
+            assert job is not None
+            job.moving_to = other_server
+
+        queue.service._write(mark_moving)
+    assert queue.jobs()["wait-a"]["moving_to"] is not None
+    cancelled = queue.cancel("wait-a")["job"]
+    assert cancelled["state"] == "stopping"
+    assert cancelled["moving_to"] is None
+    queue.dispatch()
+    assert queue.jobs()["wait-a"]["state"] == "cancelled"
+

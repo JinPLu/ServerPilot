@@ -1355,30 +1355,71 @@ class BrokerService:
                 now=now,
             )
             settled.append(lease.id)
+        settled_jobs = False
         for job in session.scalars(select(Job).where(
-            Job.endpoint_id == endpoint_id,
             Job.ended_at.is_(None),
-            Job.state.in_(("starting", "running", "stopping")),
+            or_(
+                Job.endpoint_id == endpoint_id,
+                Job.pinned_endpoint_id == endpoint_id,
+                Job.moving_to == endpoint_id,
+            ),
         )).all():
             reason = "its server was deleted while unreachable"
-            job.attempts += 1
+            if job.endpoint_id != endpoint_id:
+                if job.moving_to == endpoint_id:
+                    job.moving_to = ""
+                    settled_jobs = True
+                if job.endpoint_id is None and job.pinned_endpoint_id == endpoint_id:
+                    if job.pending_edit_json:
+                        self._finish_edits(session, job.project_id, abort=True)
+                    job.state = "failed"
+                    job.ended_at = now
+                    job.end_reason = reason
+                    job.moving_to = None
+                    settled_jobs = True
+                    self._audit(
+                        session,
+                        actor_id=actor.id,
+                        action="job.failed",
+                        resource_type="job",
+                        resource_id=job.id,
+                        result="success",
+                        summary={"reason": reason, "endpoint_id": endpoint_id, "attempt": job.attempts},
+                        now=now,
+                    )
+                continue
+            job.moving_to = None
+            if job.pending_edit_json:
+                self._finish_edits(session, job.project_id, abort=True)
             if job.state == "stopping":
+                if job.started_at is not None:
+                    job.attempts += 1
                 job.state = "cancelled"
                 job.ended_at = now
                 job.end_reason = reason
                 action = "job.cancelled"
-            elif job.attempts <= job.retries and job.pinned_endpoint_id != endpoint_id:
-                job.state = "queued"
-                job.end_reason = f"attempt {job.attempts}: {reason}; queued again"[:500]
-                job.lease_id = job.endpoint_id = job.gpu_count = None
-                job.pid = job.boot_id = job.start_ticks = job.started_at = None
-                job.reported_progress = job.reported_progress_text = None
-                action = "job.retried"
-            else:
-                job.state = "lost"
+            elif job.state == "queued":
+                job.state = "lost" if job.delivered_hash is not None else "failed"
                 job.ended_at = now
                 job.end_reason = reason
-                action = "job.lost"
+                action = f"job.{job.state}"
+            elif job.state in ("starting", "running"):
+                job.attempts += 1
+                if job.attempts <= job.retries and job.pinned_endpoint_id != endpoint_id:
+                    job.state = "queued"
+                    job.end_reason = f"attempt {job.attempts}: {reason}; queued again"[:500]
+                    job.lease_id = job.endpoint_id = job.gpu_count = job.delivered_hash = None
+                    job.pid = job.boot_id = job.start_ticks = job.started_at = None
+                    job.reported_progress = job.reported_progress_text = None
+                    action = "job.retried"
+                else:
+                    job.state = "lost"
+                    job.ended_at = now
+                    job.end_reason = reason
+                    action = "job.lost"
+            else:
+                continue
+            settled_jobs = True
             self._audit(
                 session,
                 actor_id=actor.id,
@@ -1389,7 +1430,7 @@ class BrokerService:
                 summary={"reason": reason, "endpoint_id": endpoint_id, "attempt": job.attempts},
                 now=now,
             )
-        if settled:
+        if settled or settled_jobs:
             session.flush()
         return settled
 
@@ -1405,6 +1446,7 @@ class BrokerService:
                 LeaseEndpointCommitment.endpoint_id == endpoint_id
             )
         )
+        session.execute(delete(ServerQueue).where(ServerQueue.endpoint_id == endpoint_id))
         if gpu_ids:
             session.execute(delete(LeaseResource).where(LeaseResource.gpu_id.in_(gpu_ids)))
         session.flush()
@@ -5883,7 +5925,10 @@ class BrokerService:
         released_any = False
         for lease_id in resources_by_lease:
             lease = session.get(Lease, lease_id)
-            if lease is None or lease.kind != "keepalive" or lease.state in TERMINAL_LEASE_STATES:
+            if lease is None or lease.state in TERMINAL_LEASE_STATES:
+                continue
+            is_queue_lease = self._is_queue_lease(lease)
+            if lease.kind != "keepalive" and not is_queue_lease:
                 continue
             all_active = session.scalars(
                 select(LeaseResource).where(
@@ -5892,6 +5937,34 @@ class BrokerService:
                 )
             ).all()
             if not all_active:
+                continue
+            if is_queue_lease:
+                absent_cards = [
+                    resource
+                    for resource in all_active
+                    if (gpu := session.get(GPUDevice, resource.gpu_id)) is not None and not gpu.present
+                ]
+                if not absent_cards:
+                    continue
+                before = self._lease_dict(session, lease)
+                actor_id = f"collector:{sorted(endpoint_ids)[0]}"
+                reason = "gpu absent from endpoint inventory"
+                self._settle_cards(lease, absent_cards, reason=reason, released_by=actor_id, now=now)
+                session.flush()
+                self._settle_lease_cards(session, lease, now, ended_reason=reason)
+                self._audit(
+                    session,
+                    actor_id=actor_id,
+                    action="lease.released" if lease.state == "RELEASED" else "lease.resized",
+                    resource_type="lease",
+                    resource_id=lease.id,
+                    result="success",
+                    before=before,
+                    after=self._lease_dict(session, lease),
+                    summary={"reason": reason},
+                    now=now,
+                )
+                released_any = True
                 continue
             if any(
                 (gpu := session.get(GPUDevice, resource.gpu_id)) is None or gpu.present
@@ -7746,7 +7819,7 @@ class BrokerService:
             counter = idle if self._is_queue_lease(lease) else busy
             for card in self._active_cards(session, lease):
                 gpu = session.get(GPUDevice, card.gpu_id)
-                if gpu is not None:
+                if gpu is not None and gpu.present:
                     counter[gpu.endpoint_id] += 1
         return idle, busy
 
@@ -8132,10 +8205,11 @@ class BrokerService:
     @staticmethod
     def _guard_job(
         job: Job | None, *, job_id: str | None, attempt: int | None, version: str | None,
+        allow_moving: bool = False,
     ) -> Job:
         if (job is None or job.id != job_id or job.ended_at is not None
                 or job.attempts + 1 != attempt or str(job.queue_revision) != version
-                or job.pending_edit_json or job.moving_to is not None):
+                or job.pending_edit_json or (not allow_moving and job.moving_to is not None)):
             raise BrokerError(
                 "job_changed", "read the current job and confirm the action again", status_code=409,
             )
@@ -8255,6 +8329,7 @@ class BrokerService:
                 raise BrokerError("job_forbidden", "this job belongs to another project", status_code=403)
             job = self._guard_job(
                 self._active_job(session, project_id, task), job_id=job_id, attempt=attempt, version=version,
+                allow_moving=(action == "cancel_waiting"),
             )
             if job.state == "stopping" and self._job_action(job) == action:
                 return self._job_views(session, now, jobs=[job])[job.id]
@@ -8264,6 +8339,7 @@ class BrokerService:
                     details={"state": job.state, "action": action, "attempt": attempt},
                 )
             job.control_result = None
+            job.moving_to = None
             if job.state == "queued" and job.delivered_hash is None:
                 job.state = "cancelled"
                 job.ended_at = now
@@ -8615,7 +8691,7 @@ class BrokerService:
                     continue
                 for card in self._active_cards(session, lease):
                     gpu = session.get(GPUDevice, card.gpu_id)
-                    if gpu is None or gpu.endpoint_id != server_id or gpu.cuda_ordinal is None:
+                    if gpu is None or not gpu.present or gpu.endpoint_id != server_id or gpu.cuda_ordinal is None:
                         continue
                     cards.append({
                         "uuid": gpu.gpu_uuid, "ordinal": gpu.cuda_ordinal,
@@ -12108,8 +12184,10 @@ class BrokerService:
                 raise BrokerError("endpoint_not_found", "endpoint does not exist", status_code=404)
             self._require_endpoint_manager(actor, endpoint)
             self._check_version(endpoint, expected_version)
-            self._reject_assigned_job(session, endpoint_id)
             now = utcnow()
+            unreachable = self._endpoint_is_unreachable(session, endpoint.id, now)
+            if not unreachable:
+                self._reject_assigned_job(session, endpoint_id)
             unresolved = session.scalar(select(ResourceAllocation.id).where(
                 ResourceAllocation.endpoint_id == endpoint.id,
                 ResourceAllocation.provider_id != "builtin",
@@ -12117,7 +12195,6 @@ class BrokerService:
             ).limit(1))
             if unresolved is not None:
                 raise BrokerError("endpoint_has_active_allocations", "remote allocations are not yet confirmed returned, so the connection cannot be deleted", status_code=409)
-            unreachable = self._endpoint_is_unreachable(session, endpoint.id, now)
             held_by = set() if unreachable else self._endpoint_active_lease_kinds(session, endpoint.id)
             if "workload" in held_by:
                 raise BrokerError(

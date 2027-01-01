@@ -4,6 +4,12 @@
 
 [6.2](#624---2026-12-28) · [6.1](#614---2026-12-12) · [6.0](#600---2026-11-29) · [5.x](#571---2026-11-29) · [4.x](#420---2026-11-02) · [3.x](#310---2026-10-30) · [2.x](#240---2026-08-31) · [1.x](#191---2026-08-27)
 
+## Unreleased
+
+- Deleting an unreachable server now settles queued, stopping and running jobs left on it instead of blocking removal.
+- Waiting jobs being rebalanced to another server can now be cancelled directly.
+- Queue reservation leases now release cards that vanish from a server after a container restarts onto new GPUs.
+
 ## 6.2.4 - 2026-12-28
 
 Click Refresh or press ⌘R in a server group to probe every member immediately. Reconnected servers resume regular polling.
