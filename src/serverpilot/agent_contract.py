@@ -197,6 +197,10 @@ def policy_destination(client: str) -> Path | None:
         return Path.home() / ".claude" / "CLAUDE.md"
     if client in {"antigravity", "gemini"}:
         return Path.home() / ".gemini" / "GEMINI.md"
+    if client == "opencode":
+        xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+        base = Path(xdg).expanduser() if xdg else Path.home() / ".config"
+        return base / "opencode" / "AGENTS.md"
     return None
 
 

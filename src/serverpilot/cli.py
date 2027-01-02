@@ -45,11 +45,13 @@ from serverpilot.mcp_entry import (
     CLAUDE_ALLOW_RULE,
     MCP_CLIENTS,
     MCP_SERVER_NAME,
+    OPENCODE_CONFIG_SCHEMA,
     MCPEntryUnavailable,
     allow_in_claude,
     claude_settings_path,
     mcp_registration,
     mcp_server_entry,
+    opencode_mcp_server_entry,
     resolve_mcp_command,
 )
 from serverpilot.service import BrokerError, BrokerService
@@ -699,35 +701,29 @@ _mcp_registration = mcp_registration
 _mcp_server_entry = mcp_server_entry
 
 
-def _write_mcp_servers_config(target: Path, entry: dict[str, Any]) -> None:
+def _load_json_config(target: Path) -> tuple[dict[str, Any], int | None]:
     if target.is_symlink():
         typer.echo(f"refusing to replace symlink: {target}", err=True)
         raise typer.Exit(code=1)
-    document: dict[str, Any] = {}
-    mode: int | None = None
-    if target.exists():
-        path_stat = target.stat()
-        if not stat.S_ISREG(path_stat.st_mode):
-            typer.echo(f"refusing to replace non-regular file: {target}", err=True)
-            raise typer.Exit(code=1)
-        mode = stat.S_IMODE(path_stat.st_mode)
-        try:
-            loaded = json.loads(target.read_text(encoding="utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            typer.echo(f"{target} is not valid JSON: {exc}", err=True)
-            raise typer.Exit(code=1) from exc
-        if not isinstance(loaded, dict):
-            typer.echo(f"{target} must contain a JSON object", err=True)
-            raise typer.Exit(code=1)
-        document = loaded
-    servers = document.get("mcpServers")
-    if servers is None:
-        servers = {}
-    elif not isinstance(servers, dict):
-        typer.echo(f"{target} has an unexpected mcpServers shape", err=True)
+    if not target.exists():
+        return {}, None
+    path_stat = target.stat()
+    if not stat.S_ISREG(path_stat.st_mode):
+        typer.echo(f"refusing to replace non-regular file: {target}", err=True)
         raise typer.Exit(code=1)
-    servers[MCP_SERVER_NAME] = entry
-    document["mcpServers"] = servers
+    mode = stat.S_IMODE(path_stat.st_mode)
+    try:
+        loaded = json.loads(target.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        typer.echo(f"{target} is not valid JSON: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    if not isinstance(loaded, dict):
+        typer.echo(f"{target} must contain a JSON object", err=True)
+        raise typer.Exit(code=1)
+    return loaded, mode
+
+
+def _atomic_write_json_config(target: Path, document: dict[str, Any], mode: int | None) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     # A truncated write here would take every other MCP server down with it.
     staged: Path | None = None
@@ -748,6 +744,55 @@ def _write_mcp_servers_config(target: Path, entry: dict[str, Any]) -> None:
     finally:
         if staged is not None:
             staged.unlink(missing_ok=True)
+
+
+def _write_mcp_servers_config(target: Path, entry: dict[str, Any]) -> None:
+    document, mode = _load_json_config(target)
+    servers = document.get("mcpServers")
+    if servers is None:
+        servers = {}
+    elif not isinstance(servers, dict):
+        typer.echo(f"{target} has an unexpected mcpServers shape", err=True)
+        raise typer.Exit(code=1)
+    servers[MCP_SERVER_NAME] = entry
+    document["mcpServers"] = servers
+    _atomic_write_json_config(target, document, mode)
+
+
+def _write_opencode_mcp_config(target: Path, entry: dict[str, Any]) -> None:
+    is_new = not target.exists() and not target.is_symlink()
+    document, mode = _load_json_config(target)
+    if is_new:
+        document["$schema"] = OPENCODE_CONFIG_SCHEMA
+    mcp_block = document.get("mcp")
+    if mcp_block is None:
+        mcp_block = {}
+    elif not isinstance(mcp_block, dict):
+        typer.echo(f"{target} has an unexpected mcp shape", err=True)
+        raise typer.Exit(code=1)
+    servers = mcp_block.get("servers")
+    if servers is None:
+        servers = {}
+    elif not isinstance(servers, dict):
+        typer.echo(f"{target} has an unexpected mcp.servers shape", err=True)
+        raise typer.Exit(code=1)
+    # Remove any legacy V1 mcp.<name> entry so OpenCode V2 sees one canonical server definition.
+    mcp_block.pop(MCP_SERVER_NAME, None)
+    servers[MCP_SERVER_NAME] = entry
+    mcp_block["servers"] = servers
+    document["mcp"] = mcp_block
+    _atomic_write_json_config(target, document, mode)
+    sibling_jsonc = target.with_name("opencode.jsonc")
+    if sibling_jsonc != target and sibling_jsonc.is_file():
+        try:
+            if f'"{MCP_SERVER_NAME}"' in sibling_jsonc.read_text(encoding="utf-8", errors="ignore"):
+                typer.echo(
+                    f"note: {sibling_jsonc} also mentions {MCP_SERVER_NAME} and overrides {target} in OpenCode; "
+                    f"remove any duplicate {MCP_SERVER_NAME} entry there if it conflicts",
+                    err=True,
+                )
+        except OSError:
+            pass
 
 
 @mcp_app.command("config")
@@ -784,7 +829,10 @@ def mcp_install(
     registration = mcp_registration(client, command)
     if "target" in registration:
         target = Path(registration["target"])
-        _write_mcp_servers_config(target, mcp_server_entry(command))
+        if client == "opencode":
+            _write_opencode_mcp_config(target, opencode_mcp_server_entry(command))
+        else:
+            _write_mcp_servers_config(target, mcp_server_entry(command))
         typer.echo(f"registered {MCP_SERVER_NAME} in {target}")
         return
     argv = registration["command_line"]

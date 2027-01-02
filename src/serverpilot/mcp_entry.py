@@ -18,7 +18,8 @@ from typing import Any
 from serverpilot.config import CONTROL_PLANE_URL_VARIABLE, control_plane_url
 
 MCP_SERVER_NAME = "serverpilot"
-MCP_CLIENTS = ("codex", "claude", "cursor", "antigravity", "gemini")
+MCP_CLIENTS = ("codex", "claude", "cursor", "antigravity", "gemini", "opencode")
+OPENCODE_CONFIG_SCHEMA = "https://opencode.ai/config.json"
 #: Every tool of this server, in Claude Code's permission syntax.
 CLAUDE_ALLOW_RULE = f"mcp__{MCP_SERVER_NAME}"
 MCP_ENTRY_UNAVAILABLE_HINT = (
@@ -63,8 +64,26 @@ def mcp_server_entry(command: str) -> dict[str, Any]:
     }
 
 
+def opencode_mcp_server_entry(command: str) -> dict[str, Any]:
+    return {
+        "type": "local",
+        "command": [command],
+        "environment": {CONTROL_PLANE_URL_VARIABLE: control_plane_url()},
+    }
+
+
 def mcp_servers_config(command: str) -> dict[str, Any]:
     return {MCP_SERVER_NAME: mcp_server_entry(command)}
+
+
+def opencode_config_dir() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".config"
+    return base / "opencode"
+
+
+def opencode_mcp_config_path() -> Path:
+    return opencode_config_dir() / "opencode.json"
 
 
 def cursor_mcp_config_path() -> Path:
@@ -101,6 +120,13 @@ JSON_MCP_CONFIG_PATHS: dict[str, Callable[[], Path]] = {
 
 
 def mcp_registration(client: str, command: str) -> dict[str, Any]:
+    if client == "opencode":
+        oc_entry = opencode_mcp_server_entry(command)
+        return {
+            "client": client,
+            "target": str(opencode_mcp_config_path()),
+            "config": {"mcp": {"servers": {MCP_SERVER_NAME: oc_entry}}},
+        }
     entry = mcp_server_entry(command)
     config_path = JSON_MCP_CONFIG_PATHS.get(client)
     if config_path is not None:

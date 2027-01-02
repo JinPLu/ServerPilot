@@ -18,6 +18,7 @@ runner = CliRunner()
 def _set_temp_home(monkeypatch: pytest.MonkeyPatch, home: Path) -> None:
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -90,6 +91,23 @@ def test_gemini_registration_targets_settings_json(
 
     assert Path(registration["target"]) == tmp_path / ".gemini" / "settings.json"
     assert registration["config"]["mcpServers"]["serverpilot"]["command"] == resolved_command
+
+
+def test_opencode_registration_uses_v2_mcp_servers_and_respects_xdg_config_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resolved_command: str
+) -> None:
+    _set_temp_home(monkeypatch, tmp_path)
+    default_reg = cli._mcp_registration("opencode", resolved_command)
+    assert Path(default_reg["target"]) == tmp_path / ".config" / "opencode" / "opencode.json"
+    server = default_reg["config"]["mcp"]["servers"]["serverpilot"]
+    assert server["type"] == "local"
+    assert server["command"] == [resolved_command]
+    assert "SERVERPILOT_URL" in server["environment"]
+
+    xdg = tmp_path / "custom-xdg"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    xdg_reg = cli._mcp_registration("opencode", resolved_command)
+    assert Path(xdg_reg["target"]) == xdg / "opencode" / "opencode.json"
 
 
 def test_codex_and_claude_register_through_their_own_cli(resolved_command: str) -> None:
@@ -286,8 +304,82 @@ def test_cli_mcp_config_all_covers_all_clients_without_writing(
     assert result.exit_code == 0, result.output
     payload = json.loads(result.stdout)["data"]
     assert [item["client"] for item in payload] == list(cli.MCP_CLIENTS)
-    assert {"codex", "claude", "cursor", "antigravity", "gemini"} <= {item["client"] for item in payload}
+    assert {"codex", "claude", "cursor", "antigravity", "gemini", "opencode"} <= {
+        item["client"] for item in payload
+    }
     assert list(tmp_path.iterdir()) == []
+
+
+def test_cli_mcp_install_opencode_merges_v2_servers_drops_legacy_dup_and_preserves_others(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resolved_command: str
+) -> None:
+    _set_temp_home(monkeypatch, tmp_path)
+    config = tmp_path / ".config" / "opencode" / "opencode.json"
+    config.parent.mkdir(parents=True)
+    config.write_text(
+        json.dumps(
+            {
+                "$schema": "https://opencode.ai/config.json",
+                "model": "anthropic/claude-sonnet-5-5",
+                "mcp": {
+                    "serverpilot": {"type": "local", "command": ["old-serverpilot-mcp"]},
+                    "codegraph": {"type": "local", "command": ["codegraph", "serve", "--mcp"]},
+                    "servers": {
+                        "other": {"type": "remote", "url": "https://example.invalid/mcp"},
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = runner.invoke(cli.app, ["mcp", "install", "--client", "opencode"])
+
+    assert result.exit_code == 0, result.output
+    document = json.loads(config.read_text(encoding="utf-8"))
+    assert document["model"] == "anthropic/claude-sonnet-5-5"
+    assert "serverpilot" not in document["mcp"]
+    assert document["mcp"]["codegraph"] == {"type": "local", "command": ["codegraph", "serve", "--mcp"]}
+    assert document["mcp"]["servers"]["other"] == {"type": "remote", "url": "https://example.invalid/mcp"}
+    assert document["mcp"]["servers"]["serverpilot"]["type"] == "local"
+    assert document["mcp"]["servers"]["serverpilot"]["command"] == [resolved_command]
+    assert "SERVERPILOT_URL" in document["mcp"]["servers"]["serverpilot"]["environment"]
+
+
+def test_cli_mcp_install_opencode_creates_schema_and_warns_on_jsonc_shadow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resolved_command: str
+) -> None:
+    _set_temp_home(monkeypatch, tmp_path)
+    jsonc = tmp_path / ".config" / "opencode" / "opencode.jsonc"
+    jsonc.parent.mkdir(parents=True)
+    jsonc.write_text('{\n  // hand-edited\n  "mcp": { "serverpilot": { "disabled": true } }\n}\n', encoding="utf-8")
+
+    result = runner.invoke(cli.app, ["mcp", "install", "--client", "opencode"])
+
+    assert result.exit_code == 0, result.output
+    config = tmp_path / ".config" / "opencode" / "opencode.json"
+    document = json.loads(config.read_text(encoding="utf-8"))
+    assert document["$schema"] == mcp_entry.OPENCODE_CONFIG_SCHEMA
+    assert document["mcp"]["servers"]["serverpilot"]["command"] == [resolved_command]
+    assert "opencode.jsonc" in result.output
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["{not json", "[]", '{"mcp": []}', '{"mcp": {"servers": []}}', '{"mcp": {"servers": "bad"}}'],
+)
+def test_opencode_install_refuses_malformed_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resolved_command: str, content: str
+) -> None:
+    _set_temp_home(monkeypatch, tmp_path)
+    config = tmp_path / ".config" / "opencode" / "opencode.json"
+    config.parent.mkdir(parents=True)
+    config.write_text(content, encoding="utf-8")
+
+    result = runner.invoke(cli.app, ["mcp", "install", "--client", "opencode"])
+
+    assert result.exit_code == 1
+    assert config.read_text(encoding="utf-8") == content
 
 
 def test_cli_mcp_policy_install_deduplicates_shared_destination(

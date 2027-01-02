@@ -244,6 +244,7 @@ def test_cli_install_writes_the_file_clients_and_explains_the_rest(
     # installer write into the real home directory.
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
 
     result = runner.invoke(app, ["mcp", "policy", "--install"])
 
@@ -254,6 +255,29 @@ def test_cli_install_writes_the_file_clients_and_explains_the_rest(
     assert (tmp_path / ".claude" / "CLAUDE.md").read_text(encoding="utf-8") == installed
     if "antigravity" in MCP_CLIENTS or "gemini" in MCP_CLIENTS:
         assert (tmp_path / ".gemini" / "GEMINI.md").read_text(encoding="utf-8") == installed
+    assert (tmp_path / ".config" / "opencode" / "AGENTS.md").read_text(encoding="utf-8") == installed
+
+
+def test_opencode_policy_respects_xdg_config_home_and_preserves_other_blocks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    xdg = tmp_path / "xdg-config"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+
+    expected = xdg / "opencode" / "AGENTS.md"
+    assert policy_destination("opencode") == expected
+
+    expected.parent.mkdir(parents=True)
+    expected.write_text("<!-- OTHER_START -->\nKeep me.\n<!-- OTHER_END -->\n", encoding="utf-8")
+    policy = render_agent_policy()
+    assert install_policy("opencode", policy) == expected
+    first = expected.read_text(encoding="utf-8")
+    assert "<!-- OTHER_START -->" in first
+    assert POLICY_BLOCK_MARKERS[0] in first
+    assert install_policy("opencode", policy) == expected
+    assert expected.read_text(encoding="utf-8") == first
 
 
 def test_gemini_and_antigravity_share_gemini_md_idempotently(

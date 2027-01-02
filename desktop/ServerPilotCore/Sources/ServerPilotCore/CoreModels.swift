@@ -1635,6 +1635,7 @@ public struct LeaseRecord: Identifiable, Equatable, Sendable {
         case "claude-code": return "Claude"
         case "codex-mcp-client": return "Codex"
         case "cursor-vscode": return "Cursor"
+        case "opencode": return "OpenCode"
         default: return actorID
         }
     }

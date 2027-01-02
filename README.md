@@ -228,7 +228,7 @@ for the contract.
 ### 3. 🤖 Connect an agent
 
 ```bash
-serverpilot mcp install --client codex     # or claude, cursor, antigravity, gemini
+serverpilot mcp install --client codex     # or claude, cursor, antigravity, gemini, opencode
 serverpilot mcp policy --install --client codex
 ```
 
@@ -236,20 +236,23 @@ For Claude Code, `mcp install` asks whether agents may call these tools without
 stopping for approval, and `--allow-tools` answers yes. Without it, Claude Code
 can pause or, in auto mode, refuse a GPU release, which stalls unattended work.
 It adds only `mcp__serverpilot` to `~/.claude/settings.json`. Run it again on an
-existing install to change your mind. Codex, Cursor, Antigravity, and Gemini CLI
-keep their own approval settings, which ServerPilot does not touch.
+existing install to change your mind. Codex, Cursor, Antigravity, Gemini CLI, and
+OpenCode keep their own approval settings, which ServerPilot does not touch.
 
 `serverpilot mcp install` only writes the launch command: Codex and Claude Code
 get their `mcp add`, Cursor is merged into `~/.cursor/mcp.json`, Antigravity is
 merged into `~/.gemini/antigravity/mcp_config.json` (or
-`~/.gemini/config/mcp_config.json` when present/symlinked), and Gemini CLI is
-merged into `~/.gemini/settings.json` without disturbing existing servers or
-other settings. `serverpilot mcp policy --install` updates the managed block in
-`~/.gemini/GEMINI.md` for both Antigravity and Gemini CLI without touching
-unrelated rules. Installing does not refresh a client's cached tool list —
-reconnect or reload the server (Cursor: Disable → Enable or reload window;
-Antigravity: refresh/reconnect in **MCP Servers** or reload; Gemini CLI: restart
-and check `/mcp`) so it runs `tools/list` again.
+`~/.gemini/config/mcp_config.json` when present/symlinked), Gemini CLI is
+merged into `~/.gemini/settings.json`, and OpenCode is merged into
+`~/.config/opencode/opencode.json` (under `$XDG_CONFIG_HOME/opencode/opencode.json`
+when set, using `mcp.servers`) without disturbing existing servers or other
+settings. `serverpilot mcp policy --install` updates the managed block in
+`~/.gemini/GEMINI.md` for both Antigravity and Gemini CLI and in
+`~/.config/opencode/AGENTS.md` for OpenCode without touching unrelated rules.
+Installing does not refresh a client's cached tool list — reconnect or reload the
+server (Cursor: Disable → Enable or reload window; Antigravity: refresh/reconnect
+in **MCP Servers** or reload; Gemini CLI: restart and check `/mcp`; OpenCode:
+reloads live or run `/reload`) so it runs `tools/list` again.
 
 Clients without MCP `roots` or a workspace `cwd` (such as Antigravity's single
 global `serverpilot-mcp` running with `cwd=/`) resolve `project` on every call. Pass `project` explicitly in shared clients (each MCP

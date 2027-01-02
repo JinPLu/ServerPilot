@@ -143,13 +143,13 @@ App 里点「管理分组」查看说明和成员、删除空组。点开机器�
 ### 3. 🤖 接入 Agent
 
 ```bash
-serverpilot mcp install --client codex     # 或 claude、cursor、antigravity、gemini
+serverpilot mcp install --client codex     # 或 claude、cursor、antigravity、gemini、opencode
 serverpilot mcp policy --install --client codex
 ```
 
-Claude Code 安装时会询问是否允许 Agent 调用这些工具时不再确认，`--allow-tools` 表示同意。不放行时，Claude Code 可能暂停询问，或在 auto mode 下拒绝归还 GPU，让无人值守的任务卡住。它只向 `~/.claude/settings.json` 添加 `mcp__serverpilot`。已安装的用户重新运行即可。Codex、Cursor、Antigravity 和 Gemini CLI 使用各自的审批设置，ServerPilot 不改动。
+Claude Code 安装时会询问是否允许 Agent 调用这些工具时不再确认，`--allow-tools` 表示同意。不放行时，Claude Code 可能暂停询问，或在 auto mode 下拒绝归还 GPU，让无人值守的任务卡住。它只向 `~/.claude/settings.json` 添加 `mcp__serverpilot`。已安装的用户重新运行即可。Codex、Cursor、Antigravity、Gemini CLI 和 OpenCode 使用各自的审批设置，ServerPilot 不改动。
 
-`serverpilot mcp install` 只写启动命令：Codex 与 Claude Code 调用它们的 `mcp add`，Cursor 合并进 `~/.cursor/mcp.json`，Antigravity 合并进 `~/.gemini/antigravity/mcp_config.json`（若存在或指向 `~/.gemini/config/mcp_config.json` 则写入共享文件），Gemini CLI 合并进 `~/.gemini/settings.json`，都不会覆盖你已有的其他 server 或无关配置。`serverpilot mcp policy --install` 会为 Antigravity 和 Gemini CLI 更新共享的 `~/.gemini/GEMINI.md` 中 ServerPilot 受管块，不影响文件里的其他规则。安装不会刷新客户端已经缓存的工具列表；升级后要重连该 server（Cursor：Disable → Enable 或重载窗口；Antigravity：在 **MCP Servers** 中刷新/重连或重启；Gemini CLI：重启并用 `/mcp` 核对）才会重新 `tools/list`。
+`serverpilot mcp install` 只写启动命令：Codex 与 Claude Code 调用它们的 `mcp add`，Cursor 合并进 `~/.cursor/mcp.json`，Antigravity 合并进 `~/.gemini/antigravity/mcp_config.json`（若存在或指向 `~/.gemini/config/mcp_config.json` 则写入共享文件），Gemini CLI 合并进 `~/.gemini/settings.json`，OpenCode 合并进 `~/.config/opencode/opencode.json`（`mcp.servers`，遵循 `XDG_CONFIG_HOME`），都不会覆盖你已有的其他 server 或无关配置。`serverpilot mcp policy --install` 会更新 Antigravity / Gemini CLI 共用的 `~/.gemini/GEMINI.md` 以及 OpenCode 的 `~/.config/opencode/AGENTS.md` 中 ServerPilot 受管块，不影响文件里的其他规则。安装不会刷新客户端已经缓存的工具列表；升级后要重连该 server（Cursor：Disable → Enable 或重载窗口；Antigravity：在 **MCP Servers** 中刷新/重连或重启；Gemini CLI：重启并用 `/mcp` 核对；OpenCode 自动热重载或运行 `/reload`）才会重新 `tools/list`。
 
 如果客户端不提供 MCP 工作区根目录且启动目录为 `/`，每次调用都传入项目名。多项目共享客户端时不要在全局配置里固定 `SERVERPILOT_PROJECT`，以免不同窗口的任务混在一起。
 

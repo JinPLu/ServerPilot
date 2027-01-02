@@ -2,10 +2,11 @@
 
 [中文](CHANGELOG.md) · [Upgrade checklist (Chinese)](docs/UPGRADE_CHECKLIST_zh.md) · [GitHub Releases](https://github.com/JinPLu/ServerPilot/releases)
 
-[6.2](#624---2026-12-28) · [6.1](#614---2026-12-12) · [6.0](#600---2026-11-29) · [5.x](#571---2026-11-29) · [4.x](#420---2026-11-02) · [3.x](#310---2026-10-30) · [2.x](#240---2026-08-31) · [1.x](#191---2026-08-27)
+[6.2](#625---2027-01-02) · [6.1](#614---2026-12-12) · [6.0](#600---2026-11-29) · [5.x](#571---2026-11-29) · [4.x](#420---2026-11-02) · [3.x](#310---2026-10-30) · [2.x](#240---2026-08-31) · [1.x](#191---2026-08-27)
 
-## Unreleased
+## 6.2.5 - 2027-01-02
 
+- Added OpenCode client support: `serverpilot mcp install --client opencode` (writes OpenCode V2 `mcp.servers` into `~/.config/opencode/opencode.json`), `serverpilot mcp policy --install --client opencode` (updates `~/.config/opencode/AGENTS.md`), and OpenCode holder labeling in the desktop app.
 - Deleting an unreachable server now settles queued, stopping and running jobs left on it instead of blocking removal.
 - Waiting jobs being rebalanced to another server can now be cancelled directly.
 - Queue reservation leases now release cards that vanish from a server after a container restarts onto new GPUs.
