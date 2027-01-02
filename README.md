@@ -28,7 +28,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/serverpilot-workflow-cartoon.png" width="960" alt="ServerPilot turns scattered GPU servers into a coordinated pool for AI agents with real-time human oversight">
+  <img src="docs/assets/serverpilot-workflow-en.png" width="960" alt="ServerPilot turns scattered GPU servers into a coordinated pool for AI agents with real-time human oversight">
 </p>
 
 <p align="center"><sub>Conceptual workflow illustration — not a live resource screenshot.</sub></p>
