@@ -5,8 +5,8 @@
 <h1 align="center">ServerPilot</h1>
 
 <p align="center">
-  <strong>Let AI agents claim GPUs, queue overnight runs, and return cards — while you watch the whole fleet.</strong><br>
-  Local MCP Control Plane · Native macOS App · Offline Server Queues · Zero Remote Install
+  <strong>The server console built for AI agents — unify scattered GPUs, coordinate agents, queue overnight runs.</strong><br>
+  Multi-Host & Spare GPUs · Agent Sync · Offline Task Queues · Per-Card Standby · Native macOS App
 </p>
 
 <p align="center">
@@ -33,18 +33,18 @@
 
 <p align="center"><sub>Conceptual workflow illustration — not a live resource screenshot.</sub></p>
 
-> **Your AI agents already write code and run experiments on their own. Why are you still checking `nvidia-smi` and handing out GPUs by hand?**
+> **Your AI agents already write code and run experiments on their own. Why are you still SSH-hunting spare GPUs across servers and playing traffic cop by hand?**
 
-When multiple coding agents run in parallel across several GPU servers, manual allocation slows everything down—and letting agents SSH in freely causes GPU collisions and forgotten leases.
+When your compute is split across bare-metal boxes, spare GPUs, CPU workers, and Slurm clusters—and several coding agents are running in parallel—two headaches hit at once: hunting down which host still has free cards, and keeping parallel windows from colliding on the same GPU or stalling overnight.
 
-**ServerPilot** gives one local user a single control plane shared by the daemon, an 8-tool MCP server, and a native macOS app:
+**ServerPilot** is a **native macOS server console built for AI agents** (local-only, zero browser UI, zero config forms in the App) connecting the local control plane, an 8-tool MCP server, and a calm macOS desktop view to one committed snapshot:
 
-| What you get | How ServerPilot solves it |
+| Core pillar | How ServerPilot solves it |
 | --- | --- |
-| **Zero GPU collisions** | Agents check capacity, claim cards, and return leases through one committed control-plane snapshot—never racing over `nvidia-smi`. |
-| **Overnight offline queues** | Submit batches with dependencies (`after`) and retries (`retries`); a lightweight per-server queue keeps running after your Mac sleeps or disconnects. |
-| **One-glance macOS oversight** | Compare bare-metal GPU hosts, CPU-only nodes, and Slurm clusters in one native app, stepping in only when something needs correction. |
-| **Fail-closed safety + idle keepalive** | Stale telemetry or unknown processes automatically block allocation. Optional per-card keepalive holds idle GPUs on standby and yields on demand. |
+| **Multi-host & spare GPUs** | Pool bare-metal GPU hosts (zero remote install), CPU-only nodes, and Slurm clusters in one native table—see every free, busy, or standby card at a glance. |
+| **Agent collaboration** | 6 major AI clients share one live snapshot and per-project GPU quota, claiming and returning cards cleanly with zero collisions and zero cross-window amnesia. |
+| **Overnight task queues** | Submit batches with dependencies (`after`) and retries (`retries`); servers keep running after your Mac closes, and idle hosts automatically pick up waiting jobs. |
+| **Per-card standby (keepalive)** | Optional bonus for servers you administer: hold idle cards warm per card, yield only the claimed cards in a blink, restore on release, and never touch outside jobs. |
 
 ---
 
@@ -52,14 +52,14 @@ When multiple coding agents run in parallel across several GPU servers, manual a
 
 *Captured directly from the native macOS SwiftUI app using sanitized demo data (no browser UI).*
 
-### Servers — Live multi-host capacity, per-card load & ownership
+### Servers — Multi-host spare GPUs, per-card load & ownership at a glance
 
 <p align="center">
-  <img src="docs/assets/screenshot-servers.png" width="960" alt="ServerPilot Servers table showing grouped servers, per-card dots, owner labels, and utilization bars">
+  <img src="docs/assets/screenshot-servers.png" width="960" alt="ServerPilot Servers table showing bare-metal GPUs, spare cards, CPU node, Slurm cluster, per-card dots, and utilization bars">
 </p>
 
-- **Every card at a glance:** color-coded per-GPU dots, GPU / VRAM / CPU / RAM / temperature bars, and active task ownership (e.g. `Claude · project-a`).
-- **Heterogeneous fleets in one table:** mix multi-GPU bare-metal servers (read-only SSH probe, nothing installed remotely), CPU-only nodes, and shared clusters (via local v5 plugins such as `slurm-immediate`).
+- **Every card at a glance:** color-coded per-GPU dots, GPU / VRAM / CPU / RAM / temperature bars, standby indicators, and active task ownership (e.g. `Claude · vision-train`, `OpenCode · ablation-sweep`).
+- **Heterogeneous fleets, zero config forms:** mix multi-GPU bare-metal servers (fixed read-only SSH probe, nothing installed remotely), CPU-only nodes, and shared clusters (via local v5 plugins such as `slurm-immediate`). Drop an SSH line in chat and your agent registers the host and saves group environment notes automatically.
 
 ### Tasks — Per-server Gantt timeline, live progress & unattended queues
 
@@ -67,8 +67,8 @@ When multiple coding agents run in parallel across several GPU servers, manual a
   <img src="docs/assets/screenshot-tasks.png" width="960" alt="ServerPilot Tasks view showing per-server Gantt timeline, live running progress, and queued jobs">
 </p>
 
-- **Offline-ready execution:** queued jobs run sequentially on each server (`~/.serverpilot/queue/`) with `CUDA_VISIBLE_DEVICES`, `SERVERPILOT_GPU_COUNT`, and `SERVERPILOT_PROGRESS_FILE` set automatically; when your Mac reconnects, real start/end times and exit codes sync back.
-- **Human-in-the-loop override:** monitor live progress, inspect 24-hour history, or confirm a one-click **Stop** / **Cancel** only when an agent stalls or drifts.
+- **Offline-ready execution:** queued jobs run sequentially on each server (`~/.serverpilot/queue/`) with `CUDA_VISIBLE_DEVICES`, `SERVERPILOT_GPU_COUNT`, and `SERVERPILOT_PROGRESS_FILE` set automatically; when your Mac reconnects, real start/end times, progress, and exit codes sync back.
+- **Human-in-the-loop override:** monitor live progress, inspect 24-hour history, and step in with a safe **Cancel** (never kills a job that already started) or `pidfd`-verified **Stop** only when needed.
 
 ---
 
@@ -77,22 +77,22 @@ When multiple coding agents run in parallel across several GPU servers, manual a
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h3>🤖 Native MCP for 6 AI Clients</h3>
-      Works out of the box with <strong>Claude Code, Codex, Cursor, Antigravity, Gemini CLI, and OpenCode V2</strong>. Eight focused tools cover status checks, interactive claims, batch queuing, release, server registration, group guides, and per-project GPU budgets.
+      <h3>🧩 Multi-Host &amp; Spare GPU Console</h3>
+      Unify scattered A800 / RTX 4090 boxes, pure CPU containers, and Slurm clusters into one clean pool. Onboard new machines in one chat sentence with zero App forms and persistent group environment notes.
     </td>
     <td width="50%" valign="top">
-      <h3>🌙 Unattended Overnight Queues</h3>
-      Spread independent runs across every free card, chain stages with <code>after</code>, recover transient failures with <code>retries</code>, scale flexibly with <code>max_gpus</code>, and let idle servers pull waiting jobs—even while your laptop is closed.
+      <h3>🤖 Native MCP for 6 AI Clients</h3>
+      Works out of the box with <strong>Claude Code, Codex, Cursor, Antigravity, Gemini CLI, and OpenCode V2</strong>. Eight focused tools share one live snapshot and per-project GPU budget—zero collisions, zero cross-window amnesia.
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>🛡️ Fail-Closed by Default</h3>
-      Stale probes, SSH errors, or unmanaged foreign processes refuse allocation immediately. New SSH host keys require your explicit fingerprint confirmation in chat or the App, and stopping a run verifies process identity via Linux <code>pidfd</code>.
+      <h3>🌙 Unattended Overnight Queues</h3>
+      Fill every free card, chain stages with <code>after</code>, recover transient failures with <code>retries</code>, scale flexibly with <code>max_gpus</code>, and let idle servers pull waiting jobs—even while your MacBook is closed.
     </td>
     <td width="50%" valign="top">
-      <h3>🐶 Optional Per-Card Keepalive</h3>
-      Keep confirmed-idle GPUs (on servers you administer) warm at configurable GPU/VRAM/CPU/memory targets. Claiming a card yields only that card and restores it on release—never touching unknown or other users' jobs.
+      <h3>🐶 Per-Card Standby &amp; Safety Guardrails</h3>
+      Hold idle GPUs warm on servers you administer—yielding only claimed cards and restoring on release. Stale telemetry or unmanaged outside processes block allocation automatically; SSH keys and <code>pidfd</code>-verified stops require your explicit confirmation.
     </td>
   </tr>
 </table>

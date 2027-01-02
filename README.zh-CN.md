@@ -5,8 +5,8 @@
 <h1 align="center">ServerPilot</h1>
 
 <p align="center">
-  <strong>Agent 自己拿卡、排队跑实验，人类一屏监控全局。</strong><br>
-  本机 MCP 调度控制面 · 原生 macOS 桌面 App · 离线过夜队列 · 远端零安装
+  <strong>面向 Agent 的服务器管理台 — 多机碎卡一屏统管，AI 自己拿卡跑通宵。</strong><br>
+  碎卡 / 多机管理 · Agent 协作 · 离线任务排队 · 逐卡占卡 · 原生 macOS App
 </p>
 
 <p align="center">
@@ -33,18 +33,18 @@
 
 <p align="center"><sub>概念示意图，不代表真实资源状态或 App 页面。</sub></p>
 
-> 🤖 **AI Agent 已经会自己改代码、跑实验了，GPU 还要靠你一张张手工 `nvidia-smi` 分吗？**
+> 🤖 **手头一堆裸机碎卡、CPU 节点和 Slurm 集群，还要同时带几个 AI Agent 跑实验——为什么还要靠人逐台 `nvidia-smi` 当保姆？**
 
-同时开几个编程 Agent 窗口跑实验，手工查卡分卡太耗精力；直接放手让它们各自 SSH 抢卡，又容易撞卡或忘了归还。
+同时管着多台异构服务器，又开着好几个 Claude Code / Codex / OpenCode 窗口跑实验，最耗精力的从来不只是“防撞卡”：逐台 SSH 翻哪台还剩几张碎卡、给每个新对话重讲环境位置、防着多窗口撞在同一张卡上 OOM，以及过夜实验一批接一批盯着排。
 
-**一个本机用户，管理多台服务器与协作 Agent**——ServerPilot 用一套本机控制面把后台 daemon、8 工具 MCP 与原生 macOS App 连在同一份已提交快照上（无浏览器界面）：
+**ServerPilot** 是一个**面向 Agent 的原生 macOS 服务器管理台**（无浏览器界面，数据全在本机）——把后台服务、8 工具 MCP 与原生 macOS 桌面 App 接到同一份状态快照上，App 全程**零配置表单**，繁琐运维交给 Agent，人只看全局和拍板：
 
-| 核心价值 | ServerPilot 提供什么 |
+| 核心能力 | ServerPilot 解决什么 |
 | --- | --- |
-| **统一资源事实** | GUI、CLI 与 MCP 共用同一份本机快照，多窗口不再各自瞎猜或撞卡。 |
-| **Agent 自主办理** | 在项目授权的组与并发额度内，自主查卡、领卡、提交离线排队作业并按卡归还。 |
-| **人类实时监控** | 一屏查看裸机 GPU、纯 CPU 节点与共享集群的负载、甘特图与归属，异常时一键纠错。 |
-| **逐卡空闲占卡** | 可选占卡让空闲卡按目标待命；Agent 申请时只让出目标卡，归还后自动恢复，不碰他人任务。 |
+| **碎卡 / 多机管理** | 裸机（远端零安装）、容器 CPU 节点与共享集群（如 Slurm）收进同一块原生面板；每张卡空闲、跑满还是待命一眼看清，告别逐台 `nvidia-smi`。 |
+| **Agent 协作** | 6 大主流 AI 客户端共用同一份本机快照与项目并发额度，自主查卡、领卡、按卡归还；不撞卡，换窗口也能直接接手原任务。 |
+| **离线任务排队** | 一次交待多组带依赖（`after`）与重试（`retries`）的消融实验，Mac 合盖或离网照常跑完，哪台机先排空还自动跨机接走待跑作业。 |
+| **逐卡空闲占卡** | 可选彩蛋：仅用于你有管理权限的机器，按单卡目标待命；Agent 领卡瞬间只让出目标卡、归还后恢复待命，绝不碰他人任务。 |
 
 ---
 
@@ -52,14 +52,14 @@
 
 *以下截图均由原生 macOS SwiftUI App 基于脱敏演示数据直接渲染。*
 
-### 服务器 — 多机空闲卡、逐卡负载与归属一目了然
+### 服务器 — 多机碎卡、逐卡负载与归属一目了然
 
 <p align="center">
-  <img src="docs/assets/screenshot-servers.png" width="960" alt="ServerPilot 服务器页：分组比较空闲卡数与 GPU、显存、CPU、内存负载">
+  <img src="docs/assets/screenshot-servers.png" width="960" alt="ServerPilot 服务器页：多机碎卡、Slurm 集群、纯 CPU 节点、逐卡负载与占卡状态同屏展示">
 </p>
 
-- **逐卡状态与归属直观可读**：每张卡独立状态点、GPU / 显存 / CPU / 内存 / 温度条，以及当前持卡任务标签（如 `Claude · project-a`）。
-- **异构资源同屏纳管**：直连裸机（固定只读 SSH 探针，远端零安装）、纯 CPU 节点与共享集群（通过本地插件如 `slurm-immediate`）统一展示。
+- **逐卡状态与归属直观可读**：每张卡独立状态点（空闲 / 利用率低 / 接近满 / 已满 / 占卡）、GPU / 显存 / CPU / 内存 / 温度条，以及当前持卡任务标签（如 `Claude · vision-train`、`OpenCode · ablation-sweep`）。
+- **异构多机同屏纳管**：直连裸机（固定只读 SSH 探针，远端零安装）、纯 CPU 节点与共享集群（通过本地插件如 `slurm-immediate`）收进同一视图；新机器直接丢一句 SSH 给 Agent 自动登记建组，无需进后台填表。
 
 ### 任务 — 服务器甘特图、实时进度与离线无人值守队列
 
@@ -67,8 +67,8 @@
   <img src="docs/assets/screenshot-tasks.png" width="960" alt="ServerPilot 任务页：服务器甘特图、运行进度与排队作业">
 </p>
 
-- **Mac 合盖或离网照常续跑**：排队作业由目标服务器上的轻量循环（`~/.serverpilot/queue/`）按序拉起，自动注入 `CUDA_VISIBLE_DEVICES`、`SERVERPILOT_GPU_COUNT` 与 `SERVERPILOT_PROGRESS_FILE`，重连后自动回填真实起止时间与退出码。
-- **平时不打扰，异常秒介入**：实时看进度与预计开始时间，按需翻查近 24 小时历史；遇到卡死或归属异常时，确认后一键**停止**或**取消**。
+- **Mac 合盖或离网照常续跑**：排队作业由目标服务器上的轻量循环（`~/.serverpilot/queue/`）按序拉起，自动注入 `CUDA_VISIBLE_DEVICES`、`SERVERPILOT_GPU_COUNT` 与 `SERVERPILOT_PROGRESS_FILE`，重连后自动回填真实起止时间、进度与退出码。
+- **平时不打扰，异常秒介入**：实时看进度与预计开始时间，按需翻查近 24 小时历史；取消排队绝不误杀刚启动的运行中任务，真遇到卡死时确认后一键**停止**。
 
 ---
 
@@ -77,22 +77,22 @@
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h3>🤖 6 大主流 AI 客户端一键接入</h3>
-      原生支持 <strong>Claude Code、Codex、Cursor、Antigravity、Gemini CLI 与 OpenCode V2</strong>。8 个精炼 MCP 工具覆盖查容量、领卡、提交过夜队列、归还、登记机器、维护分组指引与项目额度委托。
+      <h3>🧩 碎卡 / 多机一屏统管（零填表）</h3>
+      把散落在实验室、云端和集群里的 A800 / 4090 / CPU 节点与 Slurm 聚成一个池子。聊一句 SSH 自动登记建组并记录组内环境踩坑，新对话直接读取，App 里没有繁琐配置表单。
     </td>
     <td width="50%" valign="top">
-      <h3>🌙 过夜队列，合盖不中断</h3>
-      支持无依赖单卡铺满全空卡、<code>after</code> 串行依赖、<code>retries</code> 失败自动重试、<code>max_gpus</code> 弹性多卡及空机自动接活；Mac 休眠或离开内网照常跑完一整夜实验。
+      <h3>🤖 6 大 AI 客户端无缝协作</h3>
+      原生支持 <strong>Claude Code、Codex、Cursor、Antigravity、Gemini CLI 与 OpenCode V2</strong>。8 个精炼 MCP 工具共享同一份快照和项目额度，不撞卡，换窗口、换工具也不失忆。
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>🛡️ 默认 Fail-Closed 安全护栏</h3>
-      采集过期、连接异常或检测到未知外部进程一律拒绝分配。新机器首次 SSH 指纹须由你确认；人工停止进程前通过 Linux <code>pidfd</code> 核验身份，不误杀无关进程。
+      <h3>🌙 过夜队列，合盖照跑 + 空机捡漏</h3>
+      支持无依赖单卡铺满全空卡、<code>after</code> 串行依赖、<code>retries</code> 自动重试、<code>max_gpus</code> 弹性多卡及空机自动跨机接活；合上 Mac 睡觉，明早直接在甘特图收菜。
     </td>
     <td width="50%" valign="top">
-      <h3>🐶 可选彩蛋：逐卡空闲占卡</h3>
-      仅用于你有管理权限的机器，可按服务器自定义 GPU / 显存 / CPU / 内存待命目标；领卡时只让出目标卡、归还后恢复待命，绝不碰未知或他人正在运行的任务。
+      <h3>🐶 逐卡占卡 + 严守安全边界</h3>
+      自有机器可按单卡自定义显存与负载待命，领卡秒让、用完恢复；遇到未知外部进程或采集过期一律自动避让拒绝分配，首次 SSH 指纹与 <code>pidfd</code> 核验停止均由人把关。
     </td>
   </tr>
 </table>
